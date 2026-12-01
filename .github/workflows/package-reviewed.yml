@@ -35,28 +35,41 @@ jobs:
           npm --prefix frontend ci --no-audit --fund=false
 
       - name: Validate, build and verify the release
+        id: build
         shell: pwsh
         run: |
           $revision = (git rev-parse HEAD)
           if ($revision -ne '2780fd8ab844363a0e120aa6d8d16aeae44582ec') { throw 'Unexpected source revision' }
           $env:TOPSIGNAL_TEST_PYTHON = (Get-Command python).Source
           $bundle = Join-Path $env:RUNNER_TEMP 'TopSignal-full-release'
-          python -B scripts/release.py package --output $bundle
+          python -B scripts/release.py package --workers 2 --output $bundle
+          $partial = Join-Path "$bundle-validation" 'partial.json'
+          if ($LASTEXITCODE -and (Test-Path -LiteralPath $partial)) {
+            Write-Output 'Retrying incomplete validation lanes from the recorded receipt'
+            $retry = "$bundle-retry"
+            python -B scripts/release.py package --workers 2 --output $retry --resume-tests $partial
+            if ($LASTEXITCODE -eq 0) {
+              $bundle = $retry
+            }
+          }
           if ($LASTEXITCODE) {
-            Get-ChildItem -LiteralPath "$bundle-validation" -Filter '*.log' | ForEach-Object {
+            Get-ChildItem -Path "$bundle*-validation/*.log" | ForEach-Object {
               Write-Output $_.Name
+              Select-String -LiteralPath $_.FullName -Pattern '^FAILED ' | ForEach-Object { $_.Line }
               Get-Content -LiteralPath $_.FullName -Tail 12
             }
             exit 1
           }
           python -B scripts/release.py verify --bundle $bundle
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "bundle=$bundle" >> $env:GITHUB_OUTPUT
 
       - uses: actions/upload-artifact@v4
         with:
           name: TopSignal-full-2780fd8
           path: |
-            ${{ runner.temp }}/TopSignal-full-release/manifest.json
-            ${{ runner.temp }}/TopSignal-full-release/source.zip
-            ${{ runner.temp }}/TopSignal-full-release/frontend.zip
+            ${{ steps.build.outputs.bundle }}/manifest.json
+            ${{ steps.build.outputs.bundle }}/source.zip
+            ${{ steps.build.outputs.bundle }}/frontend.zip
           if-no-files-found: error
           retention-days: 14
