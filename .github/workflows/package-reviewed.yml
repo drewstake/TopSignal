@@ -1,0 +1,62 @@
+name: Package reviewed TopSignal release
+
+on:
+  push:
+    branches:
+      - release-build/eval-xfa-2780fd8
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 2780fd8ab844363a0e120aa6d8d16aeae44582ec
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install reviewed dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --disable-pip-version-check -r backend/requirements-test.txt
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm ci --no-audit --fund=false
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm --prefix frontend ci --no-audit --fund=false
+
+      - name: Validate, build and verify the release
+        shell: pwsh
+        run: |
+          $revision = (git rev-parse HEAD)
+          if ($revision -ne '2780fd8ab844363a0e120aa6d8d16aeae44582ec') { throw 'Unexpected source revision' }
+          $env:TOPSIGNAL_TEST_PYTHON = (Get-Command python).Source
+          $bundle = Join-Path $env:RUNNER_TEMP 'TopSignal-full-release'
+          python -B scripts/release.py package --output $bundle
+          if ($LASTEXITCODE) {
+            Get-ChildItem -LiteralPath "$bundle-validation" -Filter '*.log' | ForEach-Object {
+              Write-Output $_.Name
+              Get-Content -LiteralPath $_.FullName -Tail 12
+            }
+            exit 1
+          }
+          python -B scripts/release.py verify --bundle $bundle
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TopSignal-full-2780fd8
+          path: |
+            ${{ runner.temp }}/TopSignal-full-release/manifest.json
+            ${{ runner.temp }}/TopSignal-full-release/source.zip
+            ${{ runner.temp }}/TopSignal-full-release/frontend.zip
+          if-no-files-found: error
+          retention-days: 14
