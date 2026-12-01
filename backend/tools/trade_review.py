@@ -16,7 +16,11 @@ import json
 from pathlib import Path
 import sqlite3
 import subprocess
+import sys
 from zoneinfo import ZoneInfo
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from topstep_products import evaluation_or_xfa
 
 ET = ZoneInfo('America/New_York')
 UTC = timezone.utc
@@ -205,6 +209,7 @@ def ledger(data,owner,cutoff,account_ids=None):
         p['close_et']=timestamp(p['close_utc']).astimezone(ET).isoformat()
         p['hold_seconds']=(timestamp(p['close_utc'])-timestamp(p['open_utc'])).total_seconds()
         a=accounts[p['account_id']]
+        p['account_product'] = evaluation_or_xfa(a.get('name')) if a.get('trade_data_source') == 'projectx' else None
         p['environment']='broker_simulated' if a.get('provider_simulated') is True else 'broker_live' if a.get('provider_simulated') is False else 'unknown'
         p['environment_basis']='account classification at capture; historical classification not independently verified'
         p['position_id']=sha256_text(json.dumps([owner,p['account_id'],p['contract'],p['fill_ids']],sort_keys=True))[:20]
@@ -417,6 +422,10 @@ def generate(args):
     summary['aggregate_note']='Combined profit withheld for unresolved source overlap, fill inventory or costs. Known net is a sum of available scoped rows and may double-count overlapping source accounts.' if summary['aggregate_net_pnl'] is None else 'Reconciled scoped closed-position net only; not current account equity.'
     summary['cashflows']=cashflows(data,args.owner,selected,first_session,args.end_session or session(cutoff),bool(args.accounts))
     summary['by_environment']={k:totals([p for p in positions if p['environment']==k]) for k in sorted({p['environment'] for p in positions})}
+    summary['by_account_product'] = {
+        product: totals([p for p in positions if p['account_product'] == product])
+        for product in ('Evaluation', 'XFA')
+    }
     summary['by_attribution']={k:totals([p for p in positions if p['attribution']==k]) for k in sorted({p['attribution'] for p in positions})}
     # Reconcile on the fill ledger separately from closed lifecycle metrics.
     summary['authoritative_fill_ledger']=dict(rows=len(fills),gross_reported=money(sum((number(f['pnl']) or 0 for f in fills),Decimal(0))),
@@ -427,7 +436,7 @@ def generate(args):
     output.mkdir(parents=True)
     def write(name,obj): (output/name).write_text(json.dumps(obj,indent=2,ensure_ascii=False,default=str),encoding='utf-8')
     write('coverage.json',coverage);write('summary.json',summary);write('positions.json',positions)
-    csv_file(output/'trades.csv',positions,['position_id','account_id','contract','side','qty_max','open_et','close_et','session','hold_seconds','gross','known_costs','fee_complete','net','attribution','bot_entry_ids','strategy_version','environment','fill_ids','flags','path'])
+    csv_file(output/'trades.csv',positions,['position_id','account_id','account_product','contract','side','qty_max','open_et','close_et','session','hold_seconds','gross','known_costs','fee_complete','net','attribution','bot_entry_ids','strategy_version','environment','fill_ids','flags','path'])
     csv_file(output/'fills.csv',fills,['id','user_id','account_id','source_trade_id','order_id','contract_id','side','size','price','trade_timestamp','pnl','known_costs','fee_complete','raw_payload'])
     prose=(f'# Trade review through {local_cutoff.isoformat()}\n\n'
         f'**{coverage["status"].replace("_"," ").capitalize()}; session state: {coverage["session_state"]}.** '
@@ -456,6 +465,9 @@ def generate(args):
     page+='<p>'+html.escape(summary['aggregate_note'])+'</p>'
     page+=f'<div class="cards"><div class="card">Closed positions<div class="num">{len(positions):,}</div></div><div class="card">Known net P&amp;L<div class="num">${summary["net_sum_known"]:,.2f}</div>{summary["net_known_positions"]} fee-complete positions</div><div class="card">Observed sessions<div class="num">{summary["sessions"]}</div></div></div>'
     page+='<h2>Actual closed-position results</h2>'+chart(positions)+table([dict(environment=k,**v) for k,v in summary['by_environment'].items()],['environment','positions','net_known_positions','net_sum_known','known_costs','fee_incomplete'])
+    page += '<h2>Evaluation and XFA results</h2><p>Grouped by provider account name at capture. Each copied position counts once per account.</p>' + table(
+        [dict(product=k, **v) for k, v in summary['by_account_product'].items()],
+        ['product', 'sessions', 'positions', 'net_known_positions', 'winners', 'losers', 'net_sum_known', 'fee_incomplete'])
     displayed_scopes=[dict(r,heartbeat=timestamp(r['heartbeat']).astimezone(ET).isoformat() if r.get('heartbeat') else None,error=r.get('error') or 'None reported') for r in scopes]
     page+='<h2>Recorder and history coverage</h2><p>Enrollment and heartbeat describe the capture time, not all historical sessions. Raw observations after exits remain preserved.</p>'+table(displayed_scopes,['account','enabled','heartbeat','error'])+table([{'path_state':k.replace('_',' '),'positions':v} for k,v in coverage['path_states'].items()],['path_state','positions'])
     page+='<h2>Exit-study inclusion</h2><p>'+html.escape(comparison.get('warning','Study not examined'))+'</p>'+table(comparison['groups'],fields)

@@ -82,7 +82,12 @@ After that window and destination verification, run from `backend`:
 .venv/Scripts/python.exe tools/sync_trade_history.py sync --owner $owner --accounts 29593203 29637287 29671908 29671939 29671977 29672001 29672024 --start 2026-11-11 --end 2026-11-12 --max-windows 20
 ```
 
-The persisted policy selects freshly discovered, visible, tradable, owned
+Use `--record-eval-xfa` to enroll visible Trading Combine and Express Funded
+accounts. Keep the owner's existing history start date and account cap when
+changing recording scope. The trade review compares Evaluation and XFA results
+in separate rows and includes the product and account ID in the trade CSV.
+
+The persisted policy selects freshly discovered, visible, owned
 ProjectX accounts with provider history enabled. Explicitly disabled recorder
 scopes stay opted out. Exceeding the account cap reports `capacity_review_required`
 and stops automatic enrollment/sync. Historical accounts are not all enrolled.

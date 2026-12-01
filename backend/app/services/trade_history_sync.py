@@ -14,6 +14,8 @@ import sqlite3
 from threading import Event, Thread
 import time as clock
 
+from topstep_products import evaluation_or_xfa
+
 from .probabilistic_shadow import cache_root
 
 log = logging.getLogger(__name__)
@@ -24,6 +26,7 @@ CREATE TABLE IF NOT EXISTS policies(owner TEXT PRIMARY KEY, start_date TEXT NOT 
  checked_at REAL, error TEXT);
 CREATE TABLE IF NOT EXISTS accounts(owner TEXT, account INTEGER, state TEXT NOT NULL,
  checked_at REAL NOT NULL, PRIMARY KEY(owner,account));
+CREATE TABLE IF NOT EXISTS eval_xfa_recording(owner TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS windows(owner TEXT, account INTEGER, day TEXT, state TEXT NOT NULL,
  fetched_start TEXT, fetched_end TEXT, checked_at REAL, next_retry REAL, attempts INTEGER NOT NULL,
  row_count INTEGER, error TEXT, failures INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(owner,account,day));
@@ -67,16 +70,22 @@ def state(*, write=False):
         db.close()
 
 
-def configure(owner, start_date, *, record_active=False, max_accounts=8, enabled=True):
+def configure(owner, start_date, *, record_active=False, record_eval_xfa=False, max_accounts=8, enabled=True):
     if not owner or not 1 <= max_accounts <= 32 or date.fromisoformat(start_date) > datetime.now(UTC).date():
         raise ValueError('Invalid explicit coverage policy')
-    if record_active:
+    if record_active and record_eval_xfa:
+        raise ValueError('Select one recording scope')
+    if record_active or record_eval_xfa:
         from .trade_progress_store import verify_destination
         verify_destination()
     with state(write=True) as db:
         db.execute('INSERT INTO policies VALUES(?,?,?,?,?,NULL,NULL) ON CONFLICT(owner) DO UPDATE SET '
                    'start_date=excluded.start_date,enabled=excluded.enabled,record_active=excluded.record_active,'
                    'max_accounts=excluded.max_accounts', (owner, start_date, int(enabled), int(record_active), max_accounts))
+        if record_eval_xfa:
+            db.execute('INSERT OR IGNORE INTO eval_xfa_recording VALUES(?)', (owner,))
+        else:
+            db.execute('DELETE FROM eval_xfa_recording WHERE owner=?', (owner,))
 
 
 class PartialHistory(ValueError):
@@ -214,8 +223,10 @@ class HistorySynchronizer:
         from ..models import Account
         from .projectx_accounts import sync_projectx_accounts
         from . import trade_progress_store as progress
-        with state() as db:
-            policies = [dict(r) for r in db.execute('SELECT * FROM policies WHERE enabled=1')]
+        with state(write=True) as db:
+            policies = [dict(r) for r in db.execute(
+                'SELECT p.*, f.owner IS NOT NULL AS record_eval_xfa FROM policies p '
+                'LEFT JOIN eval_xfa_recording f USING(owner) WHERE p.enabled=1')]
         for policy in policies:
             owner = policy['owner']
             try:
@@ -231,18 +242,28 @@ class HistorySynchronizer:
                 # Fresh owned visibility determines passive recording eligibility.
                 # A broker's trading permission is independent of observation.
                 eligible = [a for a in provider if a['id'] in permitted and a['is_visible']]
-                capacity = len(eligible) <= policy['max_accounts']
-                if capacity and policy['record_active']:
-                    capacity = progress.reconcile_policy(owner, [a['id'] for a in eligible], policy['max_accounts'])
+                limit = policy['max_accounts']
+                history_accounts = eligible
+                capacity = len(eligible) <= limit
+                if policy['record_eval_xfa']:
+                    products = [a for a in eligible if evaluation_or_xfa(a.get('name'))]
+                    if not capacity:
+                        history_accounts = products
+                    capacity = progress.reconcile_policy(owner, [a['id'] for a in products], limit)
+                elif capacity and policy['record_active']:
+                    capacity = progress.reconcile_policy(owner, [a['id'] for a in eligible], limit)
                 with state(write=True) as db:
                     for a in provider:
-                        classification = ('active_supported' if a in eligible else 'not_active_or_visible') if capacity else 'capacity_review_required'
+                        if a in eligible and (not capacity or a not in history_accounts):
+                            classification = 'capacity_review_required'
+                        else:
+                            classification = 'active_supported' if a in eligible else 'not_active_or_visible'
                         db.execute('INSERT OR REPLACE INTO accounts VALUES(?,?,?,?)', (owner, a['id'], classification, clock.time()))
                     db.execute('UPDATE policies SET checked_at=?,error=? WHERE owner=?',
-                               (clock.time(), None if capacity else 'capacity_review_required', owner))
+                               (clock.time(), None if capacity and len(history_accounts) == len(eligible) else 'capacity_review_required', owner))
                 if not capacity:
                     continue
-                for a in eligible:
+                for a in history_accounts:
                     if self.halt.is_set():
                         return
                     for day in due_days(owner,a['id'],policy['start_date'],datetime.now(UTC)):

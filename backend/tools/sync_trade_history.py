@@ -19,7 +19,10 @@ def main():
     p.add_argument('--start', type=date.fromisoformat)
     p.add_argument('--end', type=date.fromisoformat, help='Inclusive UTC date; sessions are filtered at report time')
     p.add_argument('--accounts', type=int, nargs='+')
-    p.add_argument('--record-active', action='store_true')
+    recording = p.add_mutually_exclusive_group()
+    recording.add_argument('--record-active', action='store_true')
+    recording.add_argument('--record-eval-xfa', action='store_true',
+                           help='Enroll visible Trading Combine and Express Funded accounts only')
     p.add_argument('--disable', action='store_true', help='Disable the history policy; recorder enrollments remain explicit')
     p.add_argument('--max-accounts', type=int, default=8)
     p.add_argument('--max-windows', type=int, default=20)
@@ -30,12 +33,17 @@ def main():
         if not sync.path().exists():
             print(json.dumps({'state':'not_configured'})); return
         with sync.state() as db:
-            print(json.dumps({t:[dict(r) for r in db.execute(f'SELECT * FROM {t} WHERE owner=?',(a.owner,))]
-                              for t in ('policies','accounts','windows')}, indent=2)); return
+            result = {t: [dict(r) for r in db.execute(f'SELECT * FROM {t} WHERE owner=?', (a.owner,))]
+                      for t in ('policies', 'accounts', 'windows')}
+            has_filter = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='eval_xfa_recording'").fetchone()
+            result['record_eval_xfa'] = bool(has_filter and db.execute(
+                'SELECT 1 FROM eval_xfa_recording WHERE owner=?', (a.owner,)).fetchone())
+            print(json.dumps(result, indent=2)); return
     if not a.start:
         p.error('--start is required for policy/sync')
     if a.action == 'policy':
-        sync.configure(a.owner,a.start.isoformat(),record_active=a.record_active,max_accounts=a.max_accounts,enabled=not a.disable)
+        sync.configure(a.owner,a.start.isoformat(),record_active=a.record_active,record_eval_xfa=a.record_eval_xfa,
+                       max_accounts=a.max_accounts,enabled=not a.disable)
         print(json.dumps({'state':'configured','owner':a.owner})); return
     if not a.accounts or not 1 <= a.max_windows <= 200:
         p.error('sync requires explicit --accounts and --max-windows 1..200')

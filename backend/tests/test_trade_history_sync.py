@@ -133,3 +133,30 @@ def test_active_coverage_policy_discovers_accounts_preserves_optouts_and_caps_gr
         assert db.execute('select error from policies').fetchone()[0]=='capacity_review_required'
     with progress.connect() as db:
         assert db.execute('select count(*) from trade_progress_scopes where account=13').fetchone()[0]==0
+
+
+def test_eval_xfa_discovery_enrolls_new_products_and_keeps_manual_preferences(local, monkeypatch):
+    from app.services import trade_progress_store as progress
+    monkeypatch.setattr(progress, 'verify_destination', lambda: {})
+    monkeypatch.setattr(sync, 'due_days', lambda *args: [])
+    progress.enroll('a', 1, True)
+    progress.enroll('a', 6, False)
+    sync.configure('a', '2026-11-12', record_eval_xfa=True, max_accounts=4)
+
+    class Client:
+        timeout_seconds = 10
+        names = {1: 'PRAC-1', 2: '250KTC-LABS002-2', 3: 'PRAC-3', 4: 'LIVE-4', 6: 'EXPRESS-6'}
+
+        def list_accounts(self, **kwargs):
+            return [dict(id=i, name=name, can_trade=False, is_visible=True) for i, name in self.names.items()]
+
+    client = Client()
+    worker = sync.HistorySynchronizer(local, lambda db, *, user_id: client)
+    worker.cycle()
+    assert set(progress.scopes()) == {('a', 1), ('a', 2)}
+    client.names[5] = 'EXPRESS-V2-5'
+    worker.cycle()
+    assert set(progress.scopes()) == {('a', 1), ('a', 2), ('a', 5)}
+    del client.names[2]
+    worker.cycle()
+    assert set(progress.scopes()) == {('a', 1), ('a', 5)}

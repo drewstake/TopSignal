@@ -53,6 +53,15 @@ def test_unknown_attribution_is_not_manual():
     assert ledger([fill(1,'BUY',None),fill(2,'SELL',10)])[0][0]['attribution']=='not_bot'
 
 
+@pytest.mark.parametrize(('name', 'product'), [('250KTC-LABS002', 'Evaluation'),
+    ('EXPRESS-V2', 'XFA'), ('50KXFA-1', 'XFA'), ('PRAC-V2', None), ('LIVE-1', None)])
+def test_product_comparison_uses_provider_name(name, product):
+    evidence = data([fill(1, 'BUY', None), fill(2, 'SELL', 10)])
+    evidence['accounts'][0].update(name=name, display_name='EXPRESS-custom', trade_data_source='projectx')
+    positions, *_ = review.ledger(evidence, 'a', datetime(2026,11,13,tzinfo=timezone.utc))
+    assert positions[0]['account_product'] == product
+
+
 def test_source_alias_warning_does_not_merge_accounts():
     accounts={10:dict(name='Account',trade_data_source='csv_import'),20:dict(name='Account',trade_data_source='projectx')}
     assert review.source_overlaps(accounts,{10,20})[0]['accounts']==[10,20]
