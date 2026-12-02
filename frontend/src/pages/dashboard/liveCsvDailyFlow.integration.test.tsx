@@ -2,6 +2,7 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { useState } from "react";
 import { Outlet, RouterProvider, createMemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -380,20 +381,18 @@ function installStatefulAccountsApi(accounts: AccountInfo[] = [liveAccount]) {
 
 function mountDailyFlow(accounts: AccountInfo[] = [liveAccount]) {
   const api = installStatefulAccountsApi(accounts);
+  function AccountOutlet() {
+    const [rows, setRows] = useState(accounts);
+    return <Outlet context={{
+      accounts: rows, accountsLoading: false, accountsError: null, selectedAccountId: LIVE_ACCOUNT_ID,
+      updateLiveCsvAccount: (updated: AccountInfo) => setRows(current => current.map(row => row.id === updated.id ? updated : row)),
+    }} />;
+  }
   const router = createMemoryRouter(
     [
       {
         path: "/",
-        element: (
-          <Outlet
-            context={{
-              accounts,
-              accountsLoading: false,
-              accountsError: null,
-              selectedAccountId: LIVE_ACCOUNT_ID,
-            }}
-          />
-        ),
+        element: <AccountOutlet />,
         children: [
           { path: "dashboard", element: <DashboardPage /> },
           { path: "trades", element: <TradesPage /> },

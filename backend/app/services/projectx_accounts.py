@@ -170,13 +170,16 @@ def sync_projectx_accounts(
         refreshed_accounts.append(row)
         if payload["balance"] is not None:
             row.balance = payload["balance"]
+        # When displaying a previously saved balance, retain the time at
+        # which ProjectX confirmed it. History discovery uses this writer too.
+        if payload["balance"] is not None or row.balance is None:
+            row.last_seen_at = now
         row.account_state = payload["account_state"]
         row.can_trade = payload["can_trade"]
         row.is_visible = payload["is_visible"]
         if isinstance(payload["provider_simulated"], bool):
             row.provider_simulated = payload["provider_simulated"]
             row.provider_classification_observed_at = now
-        row.last_seen_at = now
         if row.first_seen_at is None:
             row.first_seen_at = now
         if row.account_state != ACCOUNT_STATE_MISSING:

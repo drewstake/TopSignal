@@ -35,7 +35,6 @@ import {
 import { getAccountRiskRuleForAccount } from "../../lib/accountRiskRules";
 import {
   describeAccountProviderSync,
-  describeProviderRefreshException,
   formatAccountBalance,
   formatProviderLastSeen,
   getAvailableAccountBalance,
@@ -60,6 +59,7 @@ import {
   computeStabilityScoreFromWorstDayPercent,
 } from "../../utils/metrics";
 import { computeSustainability, hasPerformanceSample, PERFORMANCE_SAMPLE_MINIMUM, type SustainabilityLabel } from "../../utils/sustainability";
+import { useAccountRefresh } from "../../lib/useAccountRefresh";
 import type { AppShellOutletContext } from "../../app/AppShell";
 import { TradingSamplePanel } from "./components/TradingSamplePanel";
 import { CompactDashboardSkeleton, CompactDashboardView } from "./components/CompactDashboardView";
@@ -769,7 +769,8 @@ export function DashboardPage() {
   const compactMode = shellContext?.compactMode ?? standaloneCompactMode;
   const shellAccountsError = shellContext?.accountsError ?? null;
   const reloadShellAccounts = shellContext?.reloadAccounts;
-  const usingShellAccounts = compactMode.enabled && shellContext != null;
+  const updateShellCsvAccount = shellContext?.updateLiveCsvAccount;
+  const usingShellAccounts = shellContext != null;
   const accountFromQuery = parseAccountId(searchParams.get(ACCOUNT_QUERY_PARAM));
   const { demoModeEnabled } = useDemoInteractionPolicy();
 
@@ -777,8 +778,6 @@ export function DashboardPage() {
   const [accountsLoading, setAccountsLoading] = useState(true);
   const [importBalanceRefresh, setImportBalanceRefresh] = useState<{ accountId: number; pending: boolean; error: string | null } | null>(null);
   const [compactAccountsError, setCompactAccountsError] = useState<string | null>(null);
-  const [providerAccountsRefreshing, setProviderAccountsRefreshing] = useState(false);
-  const [providerRefreshError, setProviderRefreshError] = useState<string | null>(null);
   const [copyTradeSettings, setCopyTradeSettings] = useState<CopyTradeSettings>(() => readStoredCopyTradeSettings());
   const [copyTradeTogglePending, setCopyTradeTogglePending] = useState(false);
   const [copyTradeConfirmationAccountId, setCopyTradeConfirmationAccountId] = useState<number | null>(null);
@@ -890,10 +889,11 @@ export function DashboardPage() {
         account,
         ...current.filter((candidate) => candidate.id !== account.id),
       ]);
+      updateShellCsvAccount?.(account);
       setActiveAccount(account.id);
       setTradeDataSourceFeedback(null);
     },
-    [setActiveAccount],
+    [setActiveAccount, updateShellCsvAccount],
   );
 
   useEffect(() => {
@@ -1006,39 +1006,13 @@ export function DashboardPage() {
     [orderedAccounts],
   );
 
-  useEffect(() => {
-    if (usingShellAccounts || demoModeEnabled || selectedAccount?.trade_data_source !== "projectx") {
-      return;
-    }
-
-    const isCurrent = beginProviderAccountsRequest();
-    setProviderAccountsRefreshing(true);
-    setProviderRefreshError(null);
-
-    void accountsApi
-      .getSelectableAccounts({ refreshProvider: true })
-      .then((payload) => {
-        if (isCurrent()) {
-          setAccounts(payload);
-        }
-      })
-      .catch((error) => {
-        if (isCurrent()) {
-          setProviderRefreshError(describeProviderRefreshException(error));
-        }
-      })
-      .finally(() => {
-        if (isCurrent()) {
-          setProviderAccountsRefreshing(false);
-        }
-      });
-  }, [
-    beginProviderAccountsRequest,
-    demoModeEnabled,
-    selectedAccount?.id,
-    selectedAccount?.trade_data_source,
-    usingShellAccounts,
-  ]);
+  const { refresh: refreshAccounts, refreshing: providerAccountsRefreshing, error: providerRefreshError } = useAccountRefresh({
+    accounts,
+    enabled: !usingShellAccounts && !accountsLoading && !demoModeEnabled && selectedAccount?.trade_data_source === "projectx",
+    fetchAccounts: accountsApi.getSelectableAccounts,
+    setAccounts,
+    beginRequest: beginProviderAccountsRequest,
+  });
 
   const copyTradeModeConfigured =
     copyTradeSettings.modeEnabled && !selectedAccountIsCsvImport && !selectedAccountIsPractice && !demoModeEnabled;
@@ -1426,12 +1400,13 @@ export function DashboardPage() {
     const accountId = selectedAccountId;
     const isCurrent = beginAccountsRequest();
     setImportBalanceRefresh({ accountId, pending: true, error: null });
-    reloadShellAccounts?.();
     let error: string | null = null;
     try {
       const refreshedAccounts = await accountsApi.getSelectableAccountsLocalFirst();
       if (!isCurrent()) return;
       setAccounts(refreshedAccounts);
+      const imported = refreshedAccounts.find(account => account.id === accountId);
+      if (imported) updateShellCsvAccount?.(imported);
     } catch {
       error = "Trades were imported, but the updated balance could not be loaded. Refresh the page to retry.";
     }
@@ -1443,7 +1418,7 @@ export function DashboardPage() {
     }
     await reloadDashboard();
     if (isCurrent()) setImportBalanceRefresh({ accountId, pending: false, error });
-  }, [beginAccountsRequest, reloadDashboard, reloadShellAccounts, selectedAccountId]);
+  }, [beginAccountsRequest, reloadDashboard, selectedAccountId, updateShellCsvAccount]);
 
   useEffect(() => {
     void loadSummaryAndCalendar();
@@ -3409,8 +3384,11 @@ export function DashboardPage() {
           role={providerRefreshError || providerSyncNotice?.tone === "error" ? "alert" : "status"}
           aria-live="polite"
         >
+          {!usingShellAccounts && !demoModeEnabled && selectedAccount?.trade_data_source === "projectx" ? (
+            <Button variant="secondary" disabled={providerAccountsRefreshing} onClick={() => void refreshAccounts()}>Refresh accounts</Button>
+          ) : null}
           {providerRefreshError
-            ? `${providerRefreshError} Saved account data remains available.`
+            ? `${providerRefreshError} Saved account data remains available. ${formatProviderLastSeen(selectedAccount?.last_seen_at ?? null)}.`
             : providerAccountsRefreshing
               ? "Refreshing ProjectX accounts… Saved accounts remain available while this finishes."
               : providerSyncNotice?.message}
@@ -3585,7 +3563,7 @@ export function DashboardPage() {
           accountId={selectedAccountId}
           tradeDataSource={selectedAccount?.trade_data_source ?? null}
           liveAccounts={liveCsvAccounts}
-          accountsLoading={accountsLoading}
+          accountsLoading={activeAccountsLoading}
           accountSetupRequest={liveAccountSetupRequest}
           onImportComplete={handleImportComplete}
           onAccountCreated={handleLiveImportAccountCreated}

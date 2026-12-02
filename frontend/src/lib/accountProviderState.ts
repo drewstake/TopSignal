@@ -10,6 +10,7 @@ const providerLastSeenFormatter = new Intl.DateTimeFormat("en-US", {
   day: "numeric",
   hour: "numeric",
   minute: "2-digit",
+  second: "2-digit",
   timeZone: "America/New_York",
 });
 
@@ -271,11 +272,11 @@ export function describeProviderRefreshException(error: unknown): string {
 
 export function formatProviderLastSeen(lastSeenAt: string | null): string {
   if (!lastSeenAt) {
-    return "Last seen time unavailable";
+    return "ProjectX confirmation time unavailable";
   }
   const date = new Date(lastSeenAt);
   if (Number.isNaN(date.getTime())) {
-    return "Last seen time unavailable";
+    return "ProjectX confirmation time unavailable";
   }
-  return `Last seen ${providerLastSeenFormatter.format(date)} ET`;
+  return `Last confirmed by ProjectX ${providerLastSeenFormatter.format(date)} ET`;
 }

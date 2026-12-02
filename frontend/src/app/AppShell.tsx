@@ -1,4 +1,4 @@
-import { Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Link, Outlet, useLocation, useNavigate } from "react-router-dom";
 
 import { DashboardAccountPicker } from "./DashboardAccountPicker";
@@ -34,11 +34,11 @@ import { canApplyAccountScopedResult } from "../lib/appShellRequests";
 import { sortAccountsForActiveSelection } from "../lib/accountOrdering";
 import {
   describeAccountProviderSync,
-  describeProviderRefreshException,
   formatProviderLastSeen,
   summarizeAccountProviderSync,
   useAccountProviderFreshness,
 } from "../lib/accountProviderState";
+import { useAccountRefresh } from "../lib/useAccountRefresh";
 import { useCompactMode, type CompactModeController } from "../lib/compactMode";
 import { getDemoAccountLabel, getDemoUserEmail, subscribeToDemoModeChanges, useDemoMode } from "../lib/demoMode";
 import { DEMO_AS_OF_LABEL } from "../lib/demoScenario";
@@ -56,6 +56,7 @@ export interface AppShellOutletContext {
   accountsLoading: boolean;
   accountsError: string | null;
   reloadAccounts: () => void;
+  updateLiveCsvAccount: (account: AccountInfo) => void;
   selectedAccountId: number | null;
   compactMode: CompactModeController;
 }
@@ -94,8 +95,6 @@ export function AppShell() {
   const [accounts, setAccounts] = useState<AccountInfo[]>([]);
   const [accountsLoading, setAccountsLoading] = useState(true);
   const [accountsError, setAccountsError] = useState<string | null>(null);
-  const [providerAccountsRefreshing, setProviderAccountsRefreshing] = useState(false);
-  const [providerRefreshError, setProviderRefreshError] = useState<string | null>(null);
   const [accountsReloadVersion, setAccountsReloadVersion] = useState(0);
   const [syncing, setSyncing] = useState(false);
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
@@ -109,7 +108,12 @@ export function AppShell() {
   const beginSyncRequest = useLatestRequestGuard();
   const activeSyncAccountIdRef = useRef<number | null>(null);
   const activeLifecycleAccountIdRef = useRef<number | null>(null);
-  const localStartupRefreshAttempted = useRef(false);
+  const providerRevision = useRef(0);
+  const applyProviderRows = useCallback((rows: AccountInfo[]) => {
+    providerRevision.current++;
+    setAccounts(rows);
+    setAccountsError(null);
+  }, []);
   const appHeaderRef = useRef<HTMLElement | null>(null);
   const locationRef = useRef(location);
   locationRef.current = location;
@@ -170,21 +174,20 @@ export function AppShell() {
 
     async function loadAccounts() {
       const isCurrent = beginAccountsRequest();
+      const providerAtStart = providerRevision.current;
       setAccountsLoading(true);
       setAccountsError(null);
-      setProviderRefreshError(null);
 
       try {
         const payload = await getSelectableAccountsLocalFirst();
-        if (!isMounted || !isCurrent()) {
+        if (!isMounted || !isCurrent() || providerRevision.current !== providerAtStart) {
           return;
         }
         setAccounts(payload);
       } catch (err) {
-        if (!isMounted || !isCurrent()) {
+        if (!isMounted || !isCurrent() || providerRevision.current !== providerAtStart) {
           return;
         }
-        setAccounts([]);
         setAccountsError(err instanceof Error ? err.message : "Failed to load accounts");
       } finally {
         if (isMounted && isCurrent()) {
@@ -194,13 +197,12 @@ export function AppShell() {
     }
 
     void loadAccounts();
-    function handleMainAccountUpdated() {
-      void loadAccounts();
-    }
-    function handleAccountDisplayNameUpdated() {
+    function handleAccountMetadataUpdated() {
+      beginProviderAccountsRequest();
       void loadAccounts();
     }
     function handleAccountListChanged(event: Event) {
+      beginProviderAccountsRequest();
       const detail = (event as CustomEvent<AccountListChangedDetail>).detail;
       if (
         detail?.action === "archived" &&
@@ -222,19 +224,19 @@ export function AppShell() {
       void loadAccounts();
     }
     if (typeof window !== "undefined") {
-      window.addEventListener(MAIN_ACCOUNT_UPDATED_EVENT, handleMainAccountUpdated);
-      window.addEventListener(ACCOUNT_DISPLAY_NAME_UPDATED_EVENT, handleAccountDisplayNameUpdated);
+      window.addEventListener(MAIN_ACCOUNT_UPDATED_EVENT, handleAccountMetadataUpdated);
+      window.addEventListener(ACCOUNT_DISPLAY_NAME_UPDATED_EVENT, handleAccountMetadataUpdated);
       window.addEventListener(ACCOUNT_LIST_CHANGED_EVENT, handleAccountListChanged);
     }
     return () => {
       isMounted = false;
       if (typeof window !== "undefined") {
-        window.removeEventListener(MAIN_ACCOUNT_UPDATED_EVENT, handleMainAccountUpdated);
-        window.removeEventListener(ACCOUNT_DISPLAY_NAME_UPDATED_EVENT, handleAccountDisplayNameUpdated);
+        window.removeEventListener(MAIN_ACCOUNT_UPDATED_EVENT, handleAccountMetadataUpdated);
+        window.removeEventListener(ACCOUNT_DISPLAY_NAME_UPDATED_EVENT, handleAccountMetadataUpdated);
         window.removeEventListener(ACCOUNT_LIST_CHANGED_EVENT, handleAccountListChanged);
       }
     };
-  }, [accountsReloadVersion, beginAccountsRequest, navigate]);
+  }, [accountsReloadVersion, beginAccountsRequest, beginProviderAccountsRequest, navigate]);
 
   const accountQueryValues = new URLSearchParams(location.search).getAll(ACCOUNT_QUERY_PARAM);
   const hasAccountQuery = accountQueryValues.length > 0;
@@ -291,48 +293,17 @@ export function AppShell() {
     captureLiveModeReturnSnapshot(location, selectedAccountId);
   }, [demoMode.enabled, location, selectedAccountId]);
 
-  useEffect(() => {
-    if (demoMode.enabled || accountsLoading || accountsError) {
-      return;
-    }
-    const connectedLocal = import.meta.env.VITE_LOCAL_PROJECTX === "true";
-    if (connectedLocal) {
-      // Discover accounts even on a fresh local database. One attempt per app
-      // opening avoids polling or refreshing again on selection/navigation.
-      if (localStartupRefreshAttempted.current) return;
-      localStartupRefreshAttempted.current = true;
-    } else if (selectedAccount?.trade_data_source !== "projectx") {
-      return;
-    }
-
-    const isCurrent = beginProviderAccountsRequest();
-    setProviderAccountsRefreshing(true);
-    setProviderRefreshError(null);
-
-    void getSelectableAccounts({ refreshProvider: true })
-      .then((payload) => {
-        if (isCurrent()) {
-          setAccounts(payload);
-        }
-      })
-      .catch((error) => {
-        if (isCurrent()) {
-          setProviderRefreshError(describeProviderRefreshException(error));
-        }
-      })
-      .finally(() => {
-        if (isCurrent()) {
-          setProviderAccountsRefreshing(false);
-        }
-      });
-  }, [
-    accountsError,
-    accountsLoading,
-    beginProviderAccountsRequest,
-    demoMode.enabled,
-    selectedAccount?.id,
-    selectedAccount?.trade_data_source,
-  ]);
+  const canRefreshAccounts = !demoMode.enabled && (
+    import.meta.env.VITE_LOCAL_PROJECTX === "true" || accounts.some(account => account.trade_data_source === "projectx")
+  );
+  const { refresh: refreshAccounts, refreshing: providerAccountsRefreshing, error: providerRefreshError } = useAccountRefresh({
+    accounts,
+    enabled: canRefreshAccounts && !accountsLoading,
+    automatic: import.meta.env.VITE_LOCAL_PROJECTX === "true" || selectedAccount?.trade_data_source === "projectx",
+    fetchAccounts: getSelectableAccounts,
+    setAccounts: applyProviderRows,
+    beginRequest: beginProviderAccountsRequest,
+  });
 
   useEffect(() => {
     activeSyncAccountIdRef.current = selectedAccountId;
@@ -374,7 +345,12 @@ export function AppShell() {
       accounts: orderedAccounts,
       accountsLoading,
       accountsError,
-      reloadAccounts: () => setAccountsReloadVersion((version) => version + 1),
+      reloadAccounts: () => setAccountsReloadVersion(version => version + 1),
+      updateLiveCsvAccount: (account) => {
+        if (account.trade_data_source === "csv_import") {
+          setAccounts(current => [account, ...current.filter(row => row.id !== account.id)]);
+        }
+      },
       selectedAccountId,
       compactMode: {
         enabled: compactMode.enabled,
@@ -627,6 +603,12 @@ export function AppShell() {
                         ? "Syncing..."
                         : "Sync Latest Trades"}
                 </Button>
+                {canRefreshAccounts ? (
+                  <Button variant="secondary" className="h-11 shrink-0 whitespace-nowrap sm:h-9"
+                    disabled={accountsLoading || providerAccountsRefreshing} onClick={() => void refreshAccounts()}>
+                    Refresh accounts
+                  </Button>
+                ) : null}
                 {isDashboardRoute ? (
                   <div className="flex flex-wrap items-center gap-2 self-end">
                     <Toggle
@@ -665,9 +647,10 @@ export function AppShell() {
                 <p className="text-xs text-app-muted" role="status" aria-live="polite">
                   Refreshing ProjectX accounts… Saved accounts remain available while this finishes.
                 </p>
-              ) : providerRefreshError ? (
+              ) : null}
+              {providerRefreshError ? (
                 <p className="text-xs text-app-negative" role="alert">
-                  {providerRefreshError} Saved account data remains available.
+                  {providerRefreshError} Saved account data remains available. {formatProviderLastSeen(providerSyncSummary?.lastSuccessfulRefreshAt ?? null)}.
                 </p>
               ) : providerSyncNotice ? (
                 <p

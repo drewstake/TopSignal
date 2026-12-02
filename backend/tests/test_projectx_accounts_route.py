@@ -1,7 +1,9 @@
 import io
 import logging
 import os
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from threading import Event
 
 import pytest
 from fastapi import HTTPException, UploadFile
@@ -38,6 +40,7 @@ from app.projectx_schemas import (
     TopstepLiveAccountCreateIn,
 )
 from app.services.projectx_accounts import LOCAL_LIVE_ACCOUNT_ID_MIN
+from app.services import account_refresh_requests
 
 
 @pytest.fixture()
@@ -1502,12 +1505,15 @@ def test_local_only_origins_do_not_enable_shared_credentials_in_authenticated_ru
 
 
 def test_accounts_route_serves_last_known_local_balance_during_provider_outage(db_session, monkeypatch):
+    confirmed = datetime.now(timezone.utc) - timedelta(minutes=83)
     db_session.add(
         Account(
             provider="projectx",
             external_id="7102",
             name="Cached Account",
             balance=12345.67,
+            last_seen_at=confirmed,
+            can_trade=False,
             account_state="ACTIVE",
             is_main=True,
         )
@@ -1525,6 +1531,11 @@ def test_accounts_route_serves_last_known_local_balance_during_provider_outage(d
 
     assert [int(row["id"]) for row in payload] == [7102]
     assert payload[0]["balance"] == pytest.approx(12345.67)
+    assert payload[0]["provider_sync_status"] == "cached_fallback"
+    assert payload[0]["provider_last_successful_refresh_at"] == confirmed
+    assert payload[0]["can_trade"] is False
+    saved = list_projectx_accounts(refresh_provider=False, db=db_session)[0]
+    assert saved["last_seen_at"] == confirmed
     assert payload[0]["provider_data_stale"] is True
 
 
@@ -1555,6 +1566,7 @@ def test_accounts_route_preserves_unknown_balance_during_provider_outage(db_sess
 
 
 def test_account_sync_does_not_erase_last_known_balance_when_provider_omits_it(db_session, monkeypatch):
+    confirmed = datetime.now(timezone.utc) - timedelta(minutes=83)
     class StubClient:
         def list_accounts(self, *, only_active_accounts=True):
             assert only_active_accounts is False
@@ -1574,6 +1586,7 @@ def test_account_sync_does_not_erase_last_known_balance_when_provider_omits_it(d
             external_id="7104",
             name="Cached Account",
             balance=45678.9,
+            last_seen_at=confirmed,
             account_state="ACTIVE",
             is_main=True,
         )
@@ -1584,8 +1597,56 @@ def test_account_sync_does_not_erase_last_known_balance_when_provider_omits_it(d
     payload = list_projectx_accounts(show_inactive=False, show_missing=False, db=db_session)
 
     assert payload[0]["balance"] == pytest.approx(45678.9)
+    assert payload[0]["provider_last_successful_refresh_at"] == confirmed
+    assert payload[0]["provider_sync_status"] == "cached_fallback"
+
     stored_balance = db_session.query(Account).filter(Account.external_id == "7104").one().balance
     assert float(stored_balance) == pytest.approx(45678.9)
+
+
+def test_account_refresh_joins_same_owner_only(monkeypatch):
+    joined = Event()
+    fetching = Event()
+    release = Event()
+    requests = account_refresh_requests.AccountRefreshRequests()
+
+    class ObservedFuture(Future):
+        def result(self, *args, **kwargs):
+            joined.set()
+            return super().result(*args, **kwargs)
+
+    def fetch():
+        fetching.set()
+        assert release.wait(5)
+        return [7104]
+
+    monkeypatch.setattr(account_refresh_requests, "Future", ObservedFuture)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(requests.run, "a", fetch)
+        assert fetching.wait(5)
+        second = pool.submit(requests.run, "a", lambda: pytest.fail("duplicate provider request"))
+        assert joined.wait(5)
+        assert requests.run("b", lambda: [8205]) == [8205]
+        release.set()
+        assert first.result() == second.result() == [7104]
+
+
+def test_rate_limit_blocks_provider_retries_for_retry_after(monkeypatch):
+    requests = account_refresh_requests.AccountRefreshRequests()
+    clock = [1000.0]
+    monkeypatch.setattr(account_refresh_requests, "monotonic", lambda: clock[0])
+
+    def limited():
+        raise main_module.ProjectXClientError("Limited", status_code=429, retry_after_seconds=600)
+
+    with pytest.raises(main_module.ProjectXClientError):
+        requests.run("a", limited)
+    clock[0] += 599
+    with pytest.raises(main_module.ProjectXClientError) as exc:
+        requests.run("a", lambda: pytest.fail("provider contacted during Retry-After"))
+    assert exc.value.retry_after_seconds == 1
+    clock[0] += 1
+    assert requests.run("a", lambda: [7104]) == [7104]
 
 
 def test_accounts_route_never_masks_unavailable_stored_credentials_with_local_env_fallback(

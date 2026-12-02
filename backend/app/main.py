@@ -30,6 +30,7 @@ from sqlalchemy.engine import make_url
 from cryptography.fernet import Fernet
 from urllib.parse import urlsplit
 
+from .services.account_refresh_requests import AccountRefreshRequests
 from .services.readiness_schema import schema_cache
 from .database_errors import install_database_error_handlers
 
@@ -1803,6 +1804,9 @@ def refresh_projectx_account_automation_classification(account_id: int):
     )
 
 
+_account_refresh_requests = AccountRefreshRequests()
+
+
 @app.get("/api/accounts", response_model=list[ProjectXAccountOut])
 def list_projectx_accounts(
     show_inactive: bool = False,
@@ -1817,7 +1821,6 @@ def list_projectx_accounts(
         show_inactive = not only_active_accounts
         show_missing = not only_active_accounts
 
-    rows = get_projectx_account_rows(db, user_id=user_id)
     # `refresh_provider=True` is an explicit request to contact ProjectX even
     # when the local snapshot currently contains only Live CSV rows. Skipping
     # that request would make first-time ProjectX discovery impossible and
@@ -1826,14 +1829,14 @@ def list_projectx_accounts(
     provider_accounts: list[dict[str, object]] = []
     provider_error: ProjectXClientError | HTTPException | None = None
     if provider_sync_required:
-        try:
+        def refresh():
             client = _projectx_client_for_user_without_open_transaction(db, user_id=user_id)
-            provider_accounts = client.list_accounts(only_active_accounts=False)
+            accounts = client.list_accounts(only_active_accounts=False)
             provider_refreshed_at = datetime.now(timezone.utc)
             with serialize_account_main_mutation(db, user_id=user_id):
                 refreshed_accounts = sync_projectx_accounts(
                     db,
-                    provider_accounts,
+                    accounts,
                     user_id=user_id,
                     now_utc=provider_refreshed_at,
                     missing_buffer=timedelta(
@@ -1849,10 +1852,14 @@ def list_projectx_accounts(
                 "projectx_account_sync_succeeded",
                 extra={
                     "provider_sync_status": "provider_fresh",
-                    "provider_account_count": len(provider_accounts),
+                    "provider_account_count": len(accounts),
                     "last_successful_refresh_at": provider_refreshed_at.isoformat(),
                 },
             )
+            return accounts
+
+        try:
+            provider_accounts = _account_refresh_requests.run(user_id, refresh)
         except ProjectXClientError as exc:
             db.rollback()
             provider_error = exc
@@ -1946,16 +1953,22 @@ def list_projectx_accounts(
             provider_error=provider_error,
             provider_snapshot_freshness=provider_snapshot_freshness,
         )
+        missing_balance = (
+            provider_payload is not None and provider_payload.get("balance") is None
+            and row.balance is not None and row.trade_data_source == TRADE_DATA_SOURCE_PROJECTX
+        )
         payload.append(
             _serialize_projectx_account(
                 row,
                 account_id=account_id,
                 last_trade_at=last_trade_by_account_id.get(account_id),
-                provider_payload=provider_payload,
                 provider_snapshot_freshness=provider_snapshot_freshness,
-                provider_sync_status=provider_sync_status,
-                provider_sync_error_code=provider_error_code,
-                provider_sync_error_message=provider_error_message,
+                provider_sync_status="cached_fallback" if missing_balance else provider_sync_status,
+                provider_sync_error_code="projectx_balance_unavailable" if missing_balance else provider_error_code,
+                provider_sync_error_message=(
+                    "ProjectX omitted the balance. The last confirmed balance is shown."
+                    if missing_balance else provider_error_message
+                ),
                 csv_import_current_balance=csv_import_current_balances.get(account_id),
             )
         )
@@ -4903,6 +4916,8 @@ def _projectx_sync_failure_metadata(
     error: ProjectXClientError | HTTPException,
 ) -> tuple[str, str]:
     if isinstance(error, ProjectXClientError):
+        if error.status_code == 429:
+            return "projectx_rate_limited", "ProjectX is rate limiting account refreshes. TopSignal will retry automatically."
         code = projectx_error_reason_code(error)
     else:
         detail = error.detail
@@ -5020,7 +5035,6 @@ def _serialize_projectx_account(
     account_id: int,
     last_trade_at: datetime | None,
     provider_snapshot_freshness: _ProjectXAccountSnapshotFreshness,
-    provider_payload: dict[str, object] | None = None,
     provider_sync_status: str | None = None,
     provider_sync_error_code: str | None = None,
     provider_sync_error_message: str | None = None,
@@ -5034,15 +5048,6 @@ def _serialize_projectx_account(
         }
         else TRADE_DATA_SOURCE_PROJECTX
     )
-    use_provider_payload = (
-        trade_data_source == TRADE_DATA_SOURCE_PROJECTX
-        and isinstance(provider_payload, dict)
-    )
-    effective_provider_payload = provider_payload if use_provider_payload else {}
-    provider_balance = effective_provider_payload.get("balance")
-    provider_can_trade = effective_provider_payload.get("can_trade")
-    provider_is_visible = effective_provider_payload.get("is_visible")
-
     provider_name = resolve_projectx_account_provider_name(
         row.name,
         account_id=account_id,
@@ -5072,34 +5077,17 @@ def _serialize_projectx_account(
         "name": effective_name,
         "provider_name": provider_name,
         "custom_display_name": row.display_name,
-        # Local Live accounts use their stored opening balance plus all-time
-        # imported net P&L. Provider-backed accounts continue to prefer the
-        # provider's current balance.
-        "balance": csv_import_current_balance
-        if is_csv_import
-        else (
-            float(provider_balance)
-            if provider_balance is not None
-            else (float(row.balance) if row.balance is not None else None)
+        # Return the committed snapshot so its values and confirmation time
+        # still agree if history discovery completed during this request.
+        "balance": csv_import_current_balance if is_csv_import else (
+            float(row.balance) if row.balance is not None else None
         ),
         "status": account_state,
         "account_state": account_state,
         "is_main": bool(row.is_main),
         "is_archived": row.archived_at is not None,
-        "can_trade": None
-        if is_csv_import
-        else (
-            provider_can_trade
-            if isinstance(provider_can_trade, bool)
-            else row.can_trade
-        ),
-        "is_visible": None
-        if is_csv_import
-        else (
-            provider_is_visible
-            if isinstance(provider_is_visible, bool)
-            else row.is_visible
-        ),
+        "can_trade": None if is_csv_import else row.can_trade,
+        "is_visible": None if is_csv_import else row.is_visible,
         "provider_simulated": None if is_csv_import else row.provider_simulated,
         "provider_classification_observed_at": (
             _as_utc(row.provider_classification_observed_at)

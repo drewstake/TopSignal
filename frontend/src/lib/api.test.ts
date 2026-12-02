@@ -261,7 +261,7 @@ describe("accountsApi", () => {
 
     await expect(accountsApi.getSelectableAccountsLocalFirst()).resolves.toEqual([
       liveAccount,
-      refreshedExpressAccount,
+      { ...refreshedExpressAccount, provider_sync_status: "cache_fresh" },
     ]);
     expect(fetch).toHaveBeenCalledTimes(2);
 
@@ -334,49 +334,25 @@ describe("accountsApi", () => {
     expect(fetch).toHaveBeenCalledTimes(2);
   });
 
-  it("does not let an older provider refresh overwrite the local cache lane", async () => {
+  it("joins overlapping forced searches and only reports provider success to their callers", async () => {
     installDemoModeStorage(false);
     vi.mocked(getAccessToken).mockResolvedValue(jwt("provider-refresh-race"));
-    const pendingResponses: Array<(response: Response) => void> = [];
-    const fetchMock = vi.fn(
-      () => new Promise<Response>((resolve) => pendingResponses.push(resolve)),
-    );
-    vi.stubGlobal("fetch", fetchMock);
-
-    const olderAccount = {
-      id: 77003,
-      name: "Older Express Snapshot",
-      account_state: "ACTIVE",
-      trade_data_source: "projectx",
-      is_archived: false,
-      provider_data_stale: false,
-      provider_sync_status: "provider_fresh",
+    let finish!: (response: Response) => void;
+    vi.mocked(fetch).mockImplementationOnce(() => new Promise<Response>(resolve => { finish = resolve; }));
+    const account = {
+      id: 77003, account_state: "ACTIVE", trade_data_source: "projectx", provider_sync_status: "provider_fresh",
       provider_last_successful_refresh_at: "2026-07-29T14:00:00Z",
     };
-    const newerAccount = {
-      ...olderAccount,
-      name: "Newer Express Snapshot",
-      provider_last_successful_refresh_at: "2026-07-29T15:00:00Z",
-    };
-
-    const olderRequest = accountsApi.getSelectableAccounts({
-      refreshProvider: true,
-      bypassCache: true,
-    });
-    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
-    const newerRequest = accountsApi.getSelectableAccounts({
-      refreshProvider: true,
-      bypassCache: true,
-    });
-    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
-
-    pendingResponses[1](jsonResponse([newerAccount]));
-    await expect(newerRequest).resolves.toEqual([newerAccount]);
-    pendingResponses[0](jsonResponse([olderAccount]));
-    await expect(olderRequest).resolves.toEqual([olderAccount]);
-
-    await expect(accountsApi.getSelectableAccountsLocalFirst()).resolves.toEqual([newerAccount]);
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const options = { refreshProvider: true, bypassCache: true };
+    const first = accountsApi.getSelectableAccounts(options);
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
+    const second = accountsApi.getSelectableAccounts(options);
+    finish(jsonResponse([account]));
+    await expect(Promise.all([first, second])).resolves.toEqual([[account], [account]]);
+    const saved = { ...account, provider_sync_status: "cache_fresh" };
+    await expect(accountsApi.getSelectableAccountsLocalFirst()).resolves.toEqual([saved]);
+    await expect(accountsApi.getSelectableAccounts()).resolves.toEqual([saved]);
+    expect(fetch).toHaveBeenCalledTimes(1);
   });
 
   it("does not start provider discovery when the saved selectable snapshot is empty", async () => {

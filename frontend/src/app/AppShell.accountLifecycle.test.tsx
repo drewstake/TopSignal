@@ -3,7 +3,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { StrictMode } from "react";
 import userEvent from "@testing-library/user-event";
-import { RouterProvider, createMemoryRouter } from "react-router-dom";
+import { RouterProvider, createMemoryRouter, useOutletContext } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { accountsApi } from "../lib/api";
@@ -27,7 +27,7 @@ vi.mock("../lib/appShellApi", () => ({
   refreshTrades: refreshTradesMock,
 }));
 
-import { AppShell } from "./AppShell";
+import { AppShell, type AppShellOutletContext } from "./AppShell";
 import { dispatchAccountListChanged } from "../lib/accountSelection";
 
 function account(
@@ -69,6 +69,7 @@ afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
+  vi.useRealTimers();
   window.localStorage.clear();
   getSelectableAccountsLocalFirstMock.mockReset();
   getSelectableAccountsMock.mockReset();
@@ -76,6 +77,71 @@ afterEach(() => {
 });
 
 describe("AppShell account lifecycle reconciliation", () => {
+  it.each(["network", "cached fallback"])("retains the stale snapshot on %s failure and recovers in the same tab", async failure => {
+    Element.prototype.scrollIntoView = vi.fn();
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-02T00:11:00Z"));
+    const saved: AccountInfo = {
+      ...account(7101, "Practice", "projectx", true),
+      balance: 49876, can_trade: false, last_seen_at: "2026-12-01T22:48:00Z",
+      provider_sync_status: "cache_stale", provider_data_stale_at: "2026-12-01T23:03:00Z",
+    };
+    const confirmed: AccountInfo = {
+      ...saved, balance: 50123, can_trade: true, last_seen_at: "2026-12-02T00:11:00Z",
+      provider_data_stale: false, provider_sync_status: "provider_fresh", provider_data_stale_at: "2026-12-02T00:26:00Z",
+    };
+    let visible = false;
+    vi.spyOn(document, "visibilityState", "get").mockImplementation(() => visible ? "visible" : "hidden");
+    getSelectableAccountsLocalFirstMock.mockResolvedValue([saved]);
+    const first = deferred<AccountInfo[]>();
+    getSelectableAccountsMock.mockReturnValueOnce(first.promise).mockResolvedValueOnce([confirmed]);
+    function AccountValues() {
+      const { accounts: [row] } = useOutletContext<AppShellOutletContext>();
+      return row && <span>{row.balance} · {row.can_trade ? "enabled" : "locked"}</span>;
+    }
+    const router = createMemoryRouter([{
+      path: "/", element: <AppShell />, children: [{ index: true, element: <AccountValues /> }],
+    }], { initialEntries: ["/?account=7101"] });
+    await act(async () => { render(<StrictMode><RouterProvider router={router} /></StrictMode>); });
+    expect(getSelectableAccountsMock).not.toHaveBeenCalled();
+    expect(screen.getByText(/Showing aged saved ProjectX account data/).textContent).toContain("Last confirmed by ProjectX Dec 1, 5:48:00 PM ET");
+    visible = true;
+    await act(async () => {
+      document.dispatchEvent(new Event("visibilitychange"));
+      window.dispatchEvent(new Event("focus"));
+      screen.getByRole("button", { name: "Refresh accounts" }).click();
+    });
+    expect(getSelectableAccountsMock).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      if (failure === "network") first.reject(new TypeError("network unavailable"));
+      else first.resolve([{ ...saved, provider_sync_status: "cached_fallback", provider_sync_error_message: "ProjectX unavailable." }]);
+    });
+    expect(screen.getByRole("alert").textContent).toContain("Last confirmed by ProjectX Dec 1, 5:48:00 PM ET");
+    expect(screen.getByText("49876 · locked")).toBeTruthy();
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    expect(getSelectableAccountsMock).toHaveBeenCalledTimes(1);
+    await act(async () => { screen.getByRole("button", { name: "Refresh accounts" }).click(); });
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByText(/Last confirmed by ProjectX Dec 1, 7:11:00 PM ET/)).toBeTruthy();
+    expect(screen.getByText("50123 · enabled")).toBeTruthy();
+    expect(router.state.location.search).toBe("?account=7101");
+
+    getSelectableAccountsMock.mockResolvedValue([{ ...confirmed, last_seen_at: "2026-12-02T00:16:00Z" }]);
+    await act(async () => { await vi.advanceTimersByTimeAsync(299_999); });
+    expect(getSelectableAccountsMock).toHaveBeenCalledTimes(2);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    expect(getSelectableAccountsMock).toHaveBeenCalledTimes(3);
+    visible = false;
+    await act(async () => {
+      document.dispatchEvent(new Event("visibilitychange"));
+      await vi.advanceTimersByTimeAsync(900_000);
+    });
+    expect(getSelectableAccountsMock).toHaveBeenCalledTimes(3);
+    visible = true;
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    expect(getSelectableAccountsMock).toHaveBeenCalledTimes(4);
+  });
+
   it("renames and sets Main from Dashboard without changing account scope", async () => {
     Element.prototype.scrollIntoView = vi.fn();
     const user = userEvent.setup();
@@ -165,7 +231,7 @@ describe("AppShell account lifecycle reconciliation", () => {
     expect(router.state.location.search).toBe("?account=7102");
     await act(async () => { await router.navigate("/health?account=7102"); });
     expect((screen.getByRole("combobox", { name: "Active Account" }) as HTMLSelectElement).value).toBe("7102");
-    expect(getSelectableAccountsMock).toHaveBeenCalledExactlyOnceWith({ refreshProvider: true });
+    expect(getSelectableAccountsMock).toHaveBeenCalledExactlyOnceWith({ refreshProvider: true, bypassCache: true });
   });
 
   it("keeps saved local accounts usable when the one startup refresh fails", async () => {
@@ -403,8 +469,8 @@ describe("AppShell account lifecycle reconciliation", () => {
 
     render(<RouterProvider router={router} />);
     const accountSelect = await screen.findByRole("button", { name: /^Active Account:/ });
-    await waitFor(() => expect(getSelectableAccountsMock).toHaveBeenCalledWith({ refreshProvider: true }));
-    expect(screen.getByRole("status").textContent).toContain("Refreshing ProjectX accounts");
+    await waitFor(() => expect(getSelectableAccountsMock).toHaveBeenCalledWith({ refreshProvider: true, bypassCache: true }));
+    expect(screen.getByText(/Refreshing ProjectX accounts/)).not.toBeNull();
 
     fireEvent.click(accountSelect);
     fireEvent.click(screen.getByRole("button", { name: /^Live Selected/ }));

@@ -139,6 +139,7 @@ interface TimedCachedRequestOptions<T> {
   load: () => Promise<T>;
   bypassCache?: boolean;
   shouldCache?: (value: T) => boolean;
+  cacheValue?: (value: T) => T;
   onCurrentResult?: (value: T) => void;
 }
 
@@ -180,7 +181,7 @@ function getTimedCachedRequest<T>(options: TimedCachedRequestOptions<T>): Promis
       onCurrentResult?.(value);
       if (shouldCache(value)) {
         cache.set(cacheKey, {
-          value,
+          value: options.cacheValue ? options.cacheValue(value) : value,
           expiresAtMs: Date.now() + ttlMs,
         });
       }
@@ -462,6 +463,7 @@ export async function requestJson<T>(path: string, options: RequestJsonOptions =
     headers: Object.keys(headers).length === 0 ? undefined : headers,
     body: body === undefined ? undefined : JSON.stringify(body),
     signal: demoGuard.signal,
+    cache: method === "GET" && tracksLiveMutation ? "no-store" : undefined,
   });
   logApiPerfEnd(perfContext, response);
 
@@ -759,6 +761,12 @@ function accountResponseUsedCachedFallback(accounts: readonly AccountInfo[]): bo
   );
 }
 
+function asSavedAccountRows(accounts: AccountInfo[]): AccountInfo[] {
+  return accounts.map(account => account.provider_sync_status === "provider_fresh"
+    ? { ...account, provider_sync_status: "cache_fresh" }
+    : account);
+}
+
 function replaceAccountListCachesAfterProviderSuccess(
   cacheScope: string,
   currentCacheKey: string,
@@ -777,7 +785,7 @@ function replaceAccountListCachesAfterProviderSuccess(
     }
   }
   accountsCacheByQuery.set(localCacheKey, {
-    value: accounts,
+    value: asSavedAccountRows(accounts),
     expiresAtMs: Date.now() + ACCOUNTS_CACHE_TTL_MS,
   });
 }
@@ -789,11 +797,15 @@ async function getAccountsFromApi(options: Required<GetAccountsOptions>, operati
   const unscopedCacheKey = accountsQueryCacheKey(options);
   const cacheKey = `${unscopedCacheKey}|scope:${auth.cacheScope}`;
   const localCacheKey = `${accountsQueryCacheKey({ ...options, refreshProvider: false })}|scope:${auth.cacheScope}`;
+  // A forced refresh skips completed cache entries but can join the same live account search.
+  const pending = options.refreshProvider && !operation && inFlightAccountsByQuery.get(cacheKey);
+  if (pending) return reclassifyAccountListProviderFreshness(await pending);
   return getTimedCachedRequest({
     cache: accountsCacheByQuery,
     inFlight: inFlightAccountsByQuery,
     cacheKey,
     ttlMs: ACCOUNTS_CACHE_TTL_MS,
+    cacheValue: asSavedAccountRows,
     bypassCache: options.bypassCache,
     shouldCache: (accounts) => !accountResponseUsedCachedFallback(accounts),
     onCurrentResult: (accounts) => {
