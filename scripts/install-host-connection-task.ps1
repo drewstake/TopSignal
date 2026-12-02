@@ -13,7 +13,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 function New-HostConnectionAction($InstallPath, $RemoteTarget, $KeyPath, $FrontendPort, $ApiPort, $RemoteFrontendPort, $RemoteApiPort) {
-    $pythonw = (Get-Command pythonw.exe -CommandType Application -ErrorAction Stop).Path
+    $pythonw = Get-Command pythonw.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1 -ExpandProperty Path
     # A Windows PowerShell child can inherit a newer shell's module search path.
     Import-Module (Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Security/Microsoft.PowerShell.Security.psd1')
     if ((Get-AuthenticodeSignature -LiteralPath $pythonw).Status -ne 'Valid') {
