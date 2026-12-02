@@ -765,6 +765,7 @@ class BotWorkerRuntime:
             dom_run = str(config.strategy_type) == "topbot_adaptive" and dom_selected(config.strategy_params)
             profit_guard_live = dom_run and not bool(run.dry_run)
             dom_params = dict(config.strategy_params or {})
+            trading_hours = (config.trading_start_time, config.trading_end_time)
             last_dom_episode = state.get("dom_episode_evaluated")
             resume_pending = state.get("practice_auto_resume_pending") is True
             db.commit()
@@ -826,7 +827,7 @@ class BotWorkerRuntime:
                     # and the next worker pass reads the broker again.
                     return {"evaluated": False, "provider_ok": True}
             from .services.topbot_session import runner_entry_pause_reason
-            if runner_entry_pause_reason(now, symbol=archive_contract or "MNQ"):
+            if runner_entry_pause_reason(now, symbol=archive_contract or "MNQ", trading_hours=trading_hours):
                 # Scheduled downtime is idle, not a rejected BUY/SELL. Keep the
                 # run armed and leave qualifying episodes unconsumed. Position
                 # reconciliation and profit protection still run independently.

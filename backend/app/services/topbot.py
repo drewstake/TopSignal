@@ -18,7 +18,7 @@ from .bot_service import (
     update_bot_config,
 )
 from .projectx_client import ProjectXClient
-from .topbot_session import RUNNER_CLOSE, RUNNER_OPEN
+from .topbot_session import RUNNER_CLOSE, RUNNER_OPEN, runner_open_time
 from .topbot_strategy import normalize_params, require_configured
 
 
@@ -103,6 +103,8 @@ def prepare_topbot(
     # This account's explicit preferences survive Stop / Start and rolls.
     from .topbot_strategy import selected
     if existing is not None and selected(existing.strategy_params):
+        opens = runner_open_time((existing.trading_start_time, existing.trading_end_time))
+        values["trading_start_time"] = opens.isoformat(timespec="minutes")
         values["strategy_params"]["practice_auto_resume"] = existing.strategy_params.get("practice_auto_resume") is True
         values["strategy_params"]["daily_entry_limit_enabled"] = existing.strategy_params.get("daily_entry_limit_enabled") is not False
         saved = normalize_params(existing.strategy_params)

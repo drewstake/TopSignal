@@ -118,6 +118,20 @@ def test_account_and_user_isolation(db):
     assert first.execution_mode == "dry_run"
 
 
+def test_midnight_window_survives_restart_only_for_the_selected_account(db, monkeypatch):
+    from app.bot_schemas import BotConfigUpdateIn
+    monkeypatch.setattr(main, "get_authenticated_user_id", lambda: USER)
+    current = prepare_topbot(db, user_id=USER, account_id=101, dry_run=True, contract_id="CON.F.US.MNQ.U26")
+    legacy = prepare_topbot(db, user_id=USER, account_id=102, dry_run=True, contract_id="CON.F.US.MNQ.U26")
+    legacy.trading_start_time, legacy.trading_end_time = "00:00", "23:59"
+    db.commit()
+    saved = main.update_trading_bot(current.id, BotConfigUpdateIn(trading_start_time="00:00", trading_end_time="14:30"), db)
+    assert saved["enabled"] is False
+    for account, start in [(101, "00:00"), (102, "09:30")]:
+        bot = prepare_topbot(db, user_id=USER, account_id=account, dry_run=True, contract_id="CON.F.US.MNQ.Z26")
+        assert (bot.trading_start_time, bot.trading_end_time) == (start, "14:30")
+
+
 def test_fixed_exit_preference_survives_stop_start_and_contract_roll_without_crossing_accounts(db):
     config = prepare_topbot(db, user_id=USER, account_id=101, dry_run=True, contract_id="CON.F.US.MNQ.U26")
     config.strategy_params = {**config.strategy_params, "exit_mode": "fixed", "imbalance_direction": "following",

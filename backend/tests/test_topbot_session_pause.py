@@ -56,6 +56,34 @@ def test_qualified_depth_holds_during_session_pause(value, paused, imbalance):
         assert signal.candle_timestamp is None
 
 
+@pytest.mark.parametrize("clock,expected", [
+    ("2026-07-06T23:59:59", "HOLD"), ("2026-07-07T00:00", "BUY"),
+    ("2026-12-03T00:00", "BUY"), ("2026-12-03T14:29:59", "BUY"),
+    ("2026-12-03T14:30", "HOLD"), ("2026-12-05T00:00", "HOLD"),
+    ("2026-12-25T00:00", "HOLD"), ("2026-11-26T12:58", "HOLD"),
+])
+def test_midnight_window_reaches_strategy_through_account_config(monkeypatch, clock, expected):
+    from app.services.bot_candle_acquisition import acquire_and_evaluate_strategy
+    at = datetime.fromisoformat(clock).replace(tzinfo=ET)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return at.astimezone(tz) if tz else at.replace(tzinfo=None)
+
+    monkeypatch.setattr(topbot_strategy, "datetime", Clock)
+    monkeypatch.setattr(topbot_depth.feed, "ensure", lambda *a, **kw: None)
+    monkeypatch.setattr(topbot_depth.feed, "snapshot", lambda *a, **kw: observation(at, .2))
+    config = SimpleNamespace(strategy_type="topbot_adaptive", contract_id="CON.F.US.MNQ.Z26",
+        strategy_params={**topbot_strategy.DEFAULTS, "imbalance_direction": "following",
+                         "entry_imbalance_threshold": .2, "exit_mode": "fixed", "take_profit_points": 37.5},
+        trading_start_time="00:00", trading_end_time="14:30")
+    _, signal = acquire_and_evaluate_strategy(None, user_id="test", config=config, client=None)
+    assert signal.action == expected
+    if expected == "BUY":
+        assert signal.raw_payload["take_profit_ticks"] == 150
+
+
 def test_closed_session_evaluation_does_not_record_a_blocked_trade(db_session, monkeypatch):
     from app.services import bot_service
     from test_bot_execution_safety import USER_A, RecordingClient, _add_account_and_config
@@ -82,15 +110,17 @@ def test_closed_session_evaluation_does_not_record_a_blocked_trade(db_session, m
     assert client.place_order_calls == []
 
 
+@pytest.mark.parametrize("start,before_open", [("09:30", "2026-11-04T09:29:59"), ("00:00", "2026-11-03T23:59:59")])
 @pytest.mark.parametrize("dry_run", [True, False])
 def test_worker_stays_armed_and_resumes_without_consuming_closed_session_episodes(
-    session_factory, monkeypatch, dry_run,
+    session_factory, monkeypatch, dry_run, start, before_open,
 ):
     _seed_run(session_factory, dry_run=dry_run)
     with session_factory() as db:
         config = db.get(BotConfig, 1)
         config.strategy_type = "topbot_adaptive"
         config.strategy_params = dict(topbot_strategy.DEFAULTS)
+        config.trading_start_time, config.trading_end_time = start, "14:30"
         run = db.get(BotRun, 1)
         run.raw_state = {**run.raw_state, "dom_episode_evaluated": "previous-episode"}
         db.commit()
@@ -111,10 +141,11 @@ def test_worker_stays_armed_and_resumes_without_consuming_closed_session_episode
         evaluations.append(kwargs["run"].id)
         return SimpleNamespace(run=kwargs["run"], risk_events=[], status="held")
     monkeypatch.setattr(worker, "evaluate_bot_config", evaluate)
-    for value in ["2026-11-03T14:30", "2026-11-03T20:00", "2026-11-04T09:29:59", "2026-11-04T09:30"]:
+    opens = f"2026-11-04T{start}"
+    for value in ["2026-11-03T14:30", "2026-11-03T20:00", before_open, opens]:
         now = datetime.fromisoformat(value).replace(tzinfo=ET)
         monkeypatch.setattr(topbot_depth.feed, "snapshot", lambda *a, **kw: observation(now))
-        reopened = now.hour == 9 and now.minute == 30
+        reopened = value == opens
         result = runtime._process_run(run_id=1, now=now, startup_recovery=False,
                                      blocked_accounts=set(), probe_provider=False, probed_users=set())
         assert result["evaluated"] is reopened

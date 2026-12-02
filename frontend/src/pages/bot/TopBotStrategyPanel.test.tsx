@@ -66,13 +66,15 @@ it("shows the saved entry-limit preference", async () => {
 });
 it("shows persistent fixed exits and keeps an open trade's saved protection separate", async () => {
   vi.mocked(botsApi.getTopBotStatistics).mockResolvedValue({ ...stats, exit_settings: {
-    future_entries: { ...fixedFuture, persistent: true, take_profit_points: 40 },
+    future_entries: { ...fixedFuture, persistent: true, take_profit_points: 40,
+      trading_start_time: "00:00", trading_end_time: "14:30" },
     open_trades: [{ entry_id: 188, exit_mode: "fixed", take_profit_points: 25, initial_stop_points: 25, confirmed_stop: 28373, confirmed_target: 28323 }],
     as_of: "2026-11-04T15:00:00Z" } });
   render(<TopBotStrategyPanel accountId={123}
     bot={{ id: 39, strategy_params: { exit_mode: "fixed", fixed_bracket_session: "2026-11-04" } } as BotConfig}
     demoMode={false} />);
   expect(await screen.findByText(/New entries: Fixed stop 25 pts · Take-profit 40 pts · No trailing/)).toBeTruthy();
+  expect(screen.getByText(/TopBot trades from 00:00 to 14:30 New York time/)).toBeTruthy();
   expect(screen.getByText(/Open entry 188: saved fixed take-profit 25 \/ stop 25 pts · broker-confirmed stop 28373, target 28323/)).toBeTruthy();
   expect(screen.getByText(/Fixed exits stay selected across sessions and restarts/)).toBeTruthy();
   expect(screen.queryByText(/Trailing exits resume/)).toBeNull();

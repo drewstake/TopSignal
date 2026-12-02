@@ -4312,10 +4312,11 @@ def evaluate_sma_cross(
     )
 
 
-def evaluate_topbot_adaptive(candles, *, strategy_params=None, owner=None, contract_id=None) -> SignalResult:
+def evaluate_topbot_adaptive(candles, *, strategy_params=None, owner=None, contract_id=None, trading_hours=None) -> SignalResult:
     """Dispatch only to the user's replacement strategy, including saved revisions."""
     from . import topbot_strategy
-    return topbot_strategy.evaluate(candles, strategy_params=strategy_params, owner=owner, contract_id=contract_id)
+    return topbot_strategy.evaluate(candles, strategy_params=strategy_params, owner=owner, contract_id=contract_id,
+                                    trading_hours=trading_hours)
 
 
 def evaluate_ema_scalping(
@@ -11503,14 +11504,15 @@ def evaluate_risk_gates(
     latest_candle_age_seconds = _candle_delivery_delay_seconds(latest_candle, symbol=symbol or contract_id, now=now)
     if dom_strategy and not position_reducing:
         from .topbot_depth import feed, utc
-        from .topbot_session import runner_entry_boundary_reason
+        from .topbot_session import RUNNER_CLOSE, runner_open_time, runner_entry_boundary_reason
         depth = feed.snapshot(user_id, contract_id, now=depth_check_clock)
         now = utc(depth["checked_at"]) if depth.get("checked_at") else depth_check_clock or datetime.now(timezone.utc)
-        boundary = runner_entry_boundary_reason(now, symbol=symbol or "MNQ")
+        trading_hours = (config.trading_start_time, config.trading_end_time)
+        boundary = runner_entry_boundary_reason(now, symbol=symbol or "MNQ", trading_hours=trading_hours)
         if boundary:
             additional_blocks.append(RiskBlock(
                 code=boundary,
-                message="TopBot trades from 9:30 a.m. to 2:30 p.m. New York time, with an earlier cutoff on exchange early closes.",
+                message=f"TopBot trades from {runner_open_time(trading_hours):%H:%M} to {RUNNER_CLOSE:%H:%M} New York time, with an earlier cutoff on exchange early closes.",
             ))
         signal_depth = (decision.raw_payload or {}).get("depth_entry", {}) if decision is not None else {}
         latest_candle_age_seconds = (now-utc(depth["observed_at"])).total_seconds() if depth.get("ready") else None

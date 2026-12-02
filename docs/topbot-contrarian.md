@@ -15,8 +15,10 @@ observed book is not claimed to be a certified complete exchange snapshot.
 Unchanged qualifying episodes use a stable order-idempotency key. A later entry
 requires a new qualifying episode; the previous position must reconcile flat.
 
-TopBot can open MNQ positions from 9:30 a.m. until 2:30 p.m. New York time on
-open trading days. It uses the same local hours during daylight and standard
+TopBot can open MNQ positions from the account's scheduled start until 2:30 p.m.
+New York time on open trading days. A saved window of 00:00–14:30 starts at
+midnight. The default and older presets start at 9:30 a.m. The start is inclusive
+and the cutoff is exclusive. TopBot uses the same local hours during daylight and standard
 time. An earlier exchange close moves the cutoff to two minutes before that
 close. The worker and broker submission path enforce the window for existing
 and new runs. Outside the window the worker stays armed without

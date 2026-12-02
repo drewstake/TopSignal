@@ -337,16 +337,20 @@ def test_entry_withheld_after_cutoff_keeps_run_armed(db_session, monkeypatch, op
     assert result.order_attempt.raw_request["entryEvidence"]["dispatch"]["failed_checks"] == ["outside_session"]
 
 
-@pytest.mark.parametrize("prepared_hour,cutoff_hour,cutoff_minute", [(15, 19, 30), (6, 6, 0)])
-def test_legacy_runner_closes_owned_position_at_new_cutoff(db_session, dom_entry, monkeypatch,
-                                                         prepared_hour, cutoff_hour, cutoff_minute):
+@pytest.mark.parametrize("prepared_hour,end_time,cutoff_hour,cutoff_minute", [
+    (15, "23:59", 19, 30), (6, "23:59", 6, 0), (6, "14:30", 19, 30),
+])
+def test_runner_closes_owned_position_at_saved_session_cutoff(db_session, dom_entry, monkeypatch,
+                                                              prepared_hour, end_time, cutoff_hour, cutoff_minute):
     result, client, token = dom_entry
     entry = result.order_attempt
     prepared = datetime(2026, 12, 2, prepared_hour, tzinfo=timezone.utc)
     cutoff = prepared.replace(hour=cutoff_hour, minute=cutoff_minute)
     old_plan = {**entry.raw_request["timeExit"], "prepared_at": prepared.isoformat(),
                 "deadline": prepared.replace(hour=21, minute=8).isoformat()}
-    entry.raw_request = {**entry.raw_request, "timeExit": old_plan}
+    snapshot = entry.raw_request["strategySnapshot"]
+    limits = {**snapshot["risk_limits"], "trading_start_time": "00:00", "trading_end_time": end_time}
+    entry.raw_request = {**entry.raw_request, "timeExit": old_plan, "strategySnapshot": {**snapshot, "risk_limits": limits}}
     db_session.commit()
     monkeypatch.setattr("app.services.topbot_session.runner_window", runner_window)
     client.positions = [dict(account_id=9001, contract_id=CONTRACT_ID, signed_size=1)]
@@ -360,30 +364,34 @@ def test_legacy_runner_closes_owned_position_at_new_cutoff(db_session, dom_entry
     assert not client.positions and not client.open_orders
 
 
-@pytest.mark.parametrize("value,expected", [
-    ("2026-11-01T18:00", "outside_session"),
-    ("2026-11-02T02:00", "outside_session"),
-    ("2026-11-02T09:29:59", "outside_session"),
-    ("2026-11-02T09:30", None),
-    ("2026-11-02T09:34", None),
-    ("2026-11-02T14:29:59", None),
-    ("2026-11-02T14:30", "outside_session"),
-    ("2026-11-02T16:45", "outside_session"),
-    ("2026-11-02T17:30", "exchange_session_closed"),
-    ("2026-11-02T18:00", "outside_session"),
-    ("2026-11-26T12:57:59", None),
-    ("2026-11-26T12:58", "outside_session"),
-    ("2026-11-07T10:00", "exchange_session_closed"),
+@pytest.mark.parametrize("end_time", ["23:59", "14:30"])
+@pytest.mark.parametrize("value,daytime,midnight", [
+    ("2026-11-01T18:00", "outside_session", "outside_session"),
+    ("2026-11-01T23:59:59", "outside_session", "outside_session"),
+    ("2026-11-02T00:00", "outside_session", None),
+    ("2026-11-02T02:00", "outside_session", None),
+    ("2026-11-02T09:29:59", "outside_session", None),
+    ("2026-11-02T09:30", None, None),
+    ("2026-11-02T09:34", None, None),
+    ("2026-11-02T14:29:59", None, None),
+    ("2026-11-02T14:30", "outside_session", "outside_session"),
+    ("2026-11-02T16:45", "outside_session", "outside_session"),
+    ("2026-11-02T17:30", "exchange_session_closed", "exchange_session_closed"),
+    ("2026-11-02T18:00", "outside_session", "outside_session"),
+    ("2026-11-26T12:57:59", None, None),
+    ("2026-11-26T12:58", "outside_session", "outside_session"),
+    ("2026-11-07T00:00", "exchange_session_closed", "exchange_session_closed"),
+    ("2026-11-07T10:00", "exchange_session_closed", "exchange_session_closed"),
 ])
-def test_dom_entry_session_risk_gate(db_session, monkeypatch, value, expected):
+def test_dom_entry_session_risk_gate(db_session, monkeypatch, value, daytime, midnight, end_time):
     from zoneinfo import ZoneInfo
     from app.services.trading_day import futures_session_is_open
     now = datetime.fromisoformat(value).replace(tzinfo=ZoneInfo("America/New_York"))
     account, config = _add_account_and_config(db_session)
     config.strategy_type = "topbot_adaptive"
     config.strategy_params = dict(strategy.DEFAULTS)
-    # Existing configurations still contain the former overnight preset.
-    config.trading_start_time, config.trading_end_time = "00:00", "23:59"
+    config.trading_start_time, config.trading_end_time = "00:00", end_time
+    expected = midnight if end_time == "14:30" else daytime
     observed = observation(now, -.2)
     monkeypatch.setattr(feed, "snapshot", lambda *a, **kw: observed)
     monkeypatch.setattr(bot_service, "futures_session_is_open", futures_session_is_open)

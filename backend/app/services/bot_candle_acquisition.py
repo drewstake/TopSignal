@@ -67,11 +67,13 @@ def acquire_and_evaluate_strategy(
 
     if strategy_type == "topbot_adaptive":
         from .topbot_strategy import CONFIGURED, selected
+        trading_hours = None
         if CONFIGURED and selected(strategy_params):
             from .topbot_depth import feed
+            trading_hours = (config.trading_start_time, config.trading_end_time)
             feed.ensure(user_id, config.contract_id, client, strategy_params["imbalance_threshold"])
         return [], service.evaluate_topbot_adaptive([], strategy_params=strategy_params,
-                                                   owner=user_id, contract_id=config.contract_id)
+                                                   owner=user_id, contract_id=config.contract_id, trading_hours=trading_hours)
 
     if strategy_type == "delayed_orb_confirmation":
         candle_sets = service.fetch_and_store_delayed_orb_candles(

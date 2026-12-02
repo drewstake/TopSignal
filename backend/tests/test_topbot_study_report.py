@@ -145,12 +145,15 @@ def test_states_denominators_and_isolation_across_accounts_and_owners(db_session
 def test_exit_settings_distinguish_future_entries_from_open_trade_protection(db_session, cache):
     db_session.add(BotConfig(user_id=OWNER_A, account_id=5, name="t", provider="projectx", contract_id=CONTRACT, symbol="MNQ",
                              strategy_type="topbot_adaptive", execution_mode="live", enabled=True,
+                             trading_start_time="00:00", trading_end_time="14:30",
                              strategy_params={"revision": "dom_contrarian_v1", "exit_mode": "fixed"}))
     db_session.commit()
     items = [{"entry_id": 1, "entry_at": NOW.isoformat(), "stats_status": "open", "exit_mode": "trailing",
               "take_profit_points": None, "initial_stop_points": 25, "confirmed_stop": 19975.}]
     settings = report.exit_settings(db_session, OWNER_A, 5, items)
     assert settings["future_entries"]["exit_mode"] == "fixed"
+    assert settings["future_entries"]["trading_start_time"] == "00:00"
+    assert settings["future_entries"]["trading_end_time"] == "14:30"
     assert settings["future_entries"]["take_profit_points"] == 25 and settings["future_entries"]["initial_stop_points"] == 25
     assert settings["open_trades"][0]["exit_mode"] == "trailing" and settings["open_trades"][0]["confirmed_stop"] == 19975.
     assert report.exit_settings(db_session, OWNER_A, 6, [])["future_entries"] is None

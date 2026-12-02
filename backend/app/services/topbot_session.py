@@ -10,6 +10,13 @@ RUNNER_OPEN = time(9, 30)
 RUNNER_CLOSE = time(14, 30)
 
 
+def runner_open_time(trading_hours: tuple[str | None, str | None] | None) -> time:
+    # Older configs saved 00:00–23:59 while the runner enforced the daytime window.
+    if trading_hours == ("00:00", RUNNER_CLOSE.isoformat(timespec="minutes")):
+        return time.min
+    return RUNNER_OPEN
+
+
 def flat_deadline(now: datetime, *, symbol: str = "MNQ") -> datetime:
     day = trading_day_date(now)
     holiday = futures_holiday_schedule(day, symbol=symbol)
@@ -19,27 +26,27 @@ def flat_deadline(now: datetime, *, symbol: str = "MNQ") -> datetime:
     return datetime.combine(day, min(close, TOPSTEP_FLAT_TIME), TRADING_TZ).astimezone(timezone.utc)
 
 
-def runner_window(now: datetime, *, symbol: str = "MNQ") -> tuple[datetime, datetime]:
+def runner_window(now: datetime, *, symbol: str = "MNQ", trading_hours=None) -> tuple[datetime, datetime]:
     """Return today's New York entry window and flatten cutoff in UTC."""
     day = as_utc(now).astimezone(TRADING_TZ).date()
-    opens = datetime.combine(day, RUNNER_OPEN, TRADING_TZ).astimezone(timezone.utc)
+    opens = datetime.combine(day, runner_open_time(trading_hours), TRADING_TZ).astimezone(timezone.utc)
     closes = datetime.combine(day, RUNNER_CLOSE, TRADING_TZ).astimezone(timezone.utc)
     return opens, min(closes, flat_deadline(now, symbol=symbol) - CLOSE_BUFFER)
 
 
-def runner_entry_boundary_reason(now: datetime, *, symbol: str = "MNQ") -> str | None:
+def runner_entry_boundary_reason(now: datetime, *, symbol: str = "MNQ", trading_hours=None) -> str | None:
     now = as_utc(now)
-    opens, closes = runner_window(now, symbol=symbol)
+    opens, closes = runner_window(now, symbol=symbol, trading_hours=trading_hours)
     if not opens <= now < closes:
         return "outside_session"
     return None
 
 
-def runner_entry_pause_reason(now: datetime, *, symbol: str = "MNQ") -> str | None:
+def runner_entry_pause_reason(now: datetime, *, symbol: str = "MNQ", trading_hours=None) -> str | None:
     """Skip signal generation during scheduled downtime, before entry risk checks."""
     if not futures_session_is_open(now, symbol=symbol):
         return "exchange_session_closed"
-    return runner_entry_boundary_reason(now, symbol=symbol)
+    return runner_entry_boundary_reason(now, symbol=symbol, trading_hours=trading_hours)
 
 
 def entry_boundary_reason(now: datetime, *, decision_at: datetime | None = None,

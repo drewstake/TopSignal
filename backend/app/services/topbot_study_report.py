@@ -72,6 +72,7 @@ def exit_settings(db, owner, account, items, now=None):
     from ..models import BotConfig
     from .topbot_strategy import exit_mode, selected
     from .topbot_runner import runner_plan
+    from .topbot_session import RUNNER_CLOSE, runner_open_time
     now = now or datetime.now(timezone.utc)
     config = db.query(BotConfig).filter_by(user_id=owner, account_id=account,
                strategy_type="topbot_adaptive").order_by(BotConfig.id.desc()).first()
@@ -80,7 +81,9 @@ def exit_settings(db, owner, account, items, now=None):
         params = config.strategy_params or {}
         mode = exit_mode(params, now)
         plan = runner_plan(now, exit_mode=mode, params=params)["runner"]
+        opens = runner_open_time((config.trading_start_time, config.trading_end_time))
         future = {"exit_mode": mode, "take_profit_points": plan["take_profit_points"],
+                  "trading_start_time": opens.isoformat(timespec="minutes"), "trading_end_time": RUNNER_CLOSE.isoformat(timespec="minutes"),
                   "initial_stop_points": plan["initial_stop_points"],
                   "trail_activation_points": plan["activation_points"] if mode == "trailing" else None,
                   "trail_points": plan["trail_points"] if mode == "trailing" else None,

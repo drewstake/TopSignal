@@ -16,6 +16,7 @@ type RunnerTrade = {
   attempt_status?: string; display_status?: { kind: string; label: string; reason: string | null };
 };
 export type FutureExitSettings = { exit_mode: "fixed" | "trailing"; take_profit_points: number | null; initial_stop_points: number;
+  trading_start_time?: string; trading_end_time?: string;
   trail_activation_points: number | null; trail_points: number | null; persistent: boolean; fixed_bracket_session: string | null;
   bot_enabled: boolean; source: string };
 export type OpenTradeProtection = { entry_id: number; side?: string; exit_mode?: string; take_profit_points?: number | null;
@@ -113,7 +114,9 @@ export function TopBotStrategyPanel({ accountId, bot, demoMode, versionLabels }:
     {stats?.exit_settings?.open_trades.map(trade => <p key={trade.entry_id} className="topbot-muted">{protectionLabel(trade)}</p>)}
     <p className="topbot-muted">Daily profit target +${dailyLimit} · Daily loss stop −${bot?.max_daily_loss ?? dailyLimit} · Either threshold closes the TopBot position and pauses entries until the next trading session. Includes unrealized P&amp;L. Resets at 18:00 New York.</p>
     {fixed && <p className="topbot-muted">{persistentFixed ? "Fixed exits stay selected across sessions and restarts. Open trades keep their saved exit settings." : "Applies to new entries. Trailing exits resume for new entries next session; open trades keep their saved exit settings."}</p>}
-    <p className="topbot-muted">TopBot trades from 9:30 a.m. to 2:30 p.m. New York time. At the cutoff it stops entering and closes any open TopBot position. Exchange early closes can shorten the window.</p>
+    <p className="topbot-muted">{future?.trading_start_time && future.trading_end_time &&
+      `TopBot trades from ${future.trading_start_time} to ${future.trading_end_time} New York time. `}
+      At the cutoff it stops entering and closes any open TopBot position. Exchange early closes can shorten the window.</p>
     {stats?.depth && <p className="topbot-muted">Entry check: {stats.depth.ready
       ? `${stats.depth.bid_total} bid / ${stats.depth.ask_total} ask · ${((stats.depth.imbalance ?? 0) * 100).toFixed(1)}% imbalance · ${(stats.depth.persistence_seconds ?? 0).toFixed(0)}s sustained`
       : stats.depth.reason}</p>}

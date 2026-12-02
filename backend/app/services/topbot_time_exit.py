@@ -69,9 +69,11 @@ def process_time_exit(db, *, entry_id, client, worker_lease_token, now=None):
     if is_runner:
         from .topbot_audit import record, scope, client_for
         from .topbot_session import runner_window
-        # Pending older plans may still carry the former overnight schedule.
+        # Manage this entry using its saved hours, even after an account settings change.
+        limits = (request.get("strategySnapshot") or {}).get("risk_limits") or {}
+        trading_hours = (limits.get("trading_start_time"), limits.get("trading_end_time"))
         prepared = service._as_utc(datetime.fromisoformat(plan["prepared_at"]))
-        opens, closes = runner_window(prepared, symbol=entry.contract_id)
+        opens, closes = runner_window(prepared, symbol=entry.contract_id, trading_hours=trading_hours)
         cutoff = prepared if prepared < opens else closes
         if cutoff < service._as_utc(datetime.fromisoformat(plan["deadline"])):
             plan["deadline"] = cutoff.isoformat()
