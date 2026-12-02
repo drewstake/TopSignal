@@ -87,6 +87,27 @@ accounts. Keep the owner's existing history start date and account cap when
 changing recording scope. The trade review compares Evaluation and XFA results
 in separate rows and includes the product and account ID in the trade CSV.
 
+On **Recorders**, open **Entry plan** on an enrolled account before entering.
+Save the setup, intended prices, size and any known loss or drawdown room. The
+plan applies to the next matching opening fill within one hour. Cancel it if the
+setup expires sooner. A shared decision ID records an explicitly declared copy
+group. Verified ProjectX copy tags also link a follower order to the exact
+leader order on another owned account. A fill without attribution stays unknown.
+
+**Review path** shows broker fills, any matching plans, order updates and
+available bid/ask observations. Historical order snapshots retain their source.
+A quote must precede the event on the provider clock and be at most two seconds
+old. Unavailable quotes, original brackets and historical intentions stay unknown.
+A broker-confirmed simple round trip can link an anonymous opening fragment to
+its identified continuation. The review preserves gaps and excludes observations
+after the broker exit. For historical ENQ observations the review can derive
+dollars from captured points, quantity and the NQ multiplier.
+
+History sync queues a final check through the UTC day when a previously visible
+account disappears. The queue survives restarts and retries inaccessible days.
+The recorder status compares live fill IDs with history for enrolled intervals.
+The offline trade CSV includes entry plans, copy attribution and decision IDs.
+
 The persisted policy selects freshly discovered, visible, owned
 ProjectX accounts with provider history enabled. Explicitly disabled recorder
 scopes stay opted out. Exceeding the account cap reports `capacity_review_required`

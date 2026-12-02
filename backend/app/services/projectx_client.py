@@ -689,6 +689,7 @@ class ProjectXClient:
                     "price": _safe_float(_first_value(row, ["price", "fillPrice", "averagePrice"])),
                     "timestamp": timestamp,
                     "fees": _safe_float(_first_value(row, ["fees", "commission", "totalFees"])),
+                    **({"commissions": _safe_float(row["commissions"], default=None)} if row.get("commissions") is not None else {}),
                     "pnl": _safe_float(pnl_raw) if pnl_raw is not None else None,
                     "order_id": order_id_text,
                     "source_trade_id": source_trade_id_text,

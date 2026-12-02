@@ -13,7 +13,7 @@ from pathlib import Path
 from threading import BoundedSemaphore
 from time import perf_counter
 from typing import Literal, NamedTuple
-from uuid import uuid4
+from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
@@ -64,6 +64,9 @@ from .bot_worker import (
     continuous_start_availability,
     inspect_bot_runtime,
 )
+from .services import trade_capture as capture
+from .services.trade_capture import EntryPlan
+from trade_path_evidence import verified_split
 from .manual_order_schemas import ManualOrderTestIn
 from .services.manual_order_tests import get_manual_order_test_state, submit_manual_order_test
 from .expense_schemas import (
@@ -4092,7 +4095,8 @@ def get_trade_progress_status(account_id: int, db: Session = Depends(get_db)):
     _require_owned_projectx_account(db, user_id=owner, account_id=account_id)
     from .services import trade_progress_store as progress
     try:
-        return progress.status(owner, account_id)
+        return dict(progress.status(owner,account_id),pending_plans=capture.pending_plans(owner,account_id),
+                    fill_check=capture.fill_status(owner,account_id))
     except (OSError, sqlite3.Error):
         raise HTTPException(status_code=503, detail="Local trade progress storage is unavailable.")
 
@@ -4115,6 +4119,34 @@ def get_trade_history_status(account_id: int, db: Session = Depends(get_db)):
         raise HTTPException(status_code=503,detail="Local history synchronization state is unavailable.")
 
 
+@app.put("/api/accounts/{account_id}/trade-progress/plans")
+def put_recording_plan(account_id: int, plan: EntryPlan, db: Session = Depends(get_db)):
+    owner = get_authenticated_user_id()
+    account = _require_owned_projectx_account(db,user_id=owner,account_id=account_id)
+    if account.trade_data_source != "projectx":
+        raise HTTPException(status_code=409, detail="Recording requires a connected ProjectX account.")
+    try:
+        from .services.instruments import build_point_value_lookup,load_instrument_specs,recording_point_value
+        point_value=recording_point_value(symbol=None,contract_id=plan.contract,
+            point_value_by_symbol=build_point_value_lookup(load_instrument_specs(db)))
+        return capture.save_plan(owner,account_id,plan,point_value)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except (OSError,sqlite3.Error):
+        raise HTTPException(status_code=503,detail="Recording storage unavailable.")
+
+
+@app.delete("/api/accounts/{account_id}/trade-progress/plans/{decision}")
+def cancel_recording_plan(account_id: int, decision: UUID, db: Session = Depends(get_db)):
+    owner = get_authenticated_user_id()
+    _require_owned_projectx_account(db,user_id=owner,account_id=account_id)
+    try:
+        capture.cancel_plan(owner,account_id,decision)
+    except (OSError,sqlite3.Error):
+        raise HTTPException(status_code=503,detail="Recording storage unavailable.")
+    return {"cancelled":True}
+
+
 @app.put("/api/accounts/{account_id}/trade-progress/enrollment")
 def set_trade_progress_enrollment(account_id: int, enabled: bool, db: Session = Depends(get_db)):
     owner = get_authenticated_user_id()
@@ -4132,7 +4164,7 @@ def set_trade_progress_enrollment(account_id: int, enabled: bool, db: Session = 
 
 
 @app.get("/api/accounts/{account_id}/trades/{trade_id}/progress")
-def get_trade_progress(account_id: int, trade_id: int, db: Session = Depends(get_db)):
+def get_trade_progress(account_id: int, trade_id: int, db: Session = Depends(get_db), after: int = 0):
     owner = get_authenticated_user_id()
     _require_owned_projectx_account(db, user_id=owner, account_id=account_id)
     row = db.query(ProjectXTradeEvent).filter(ProjectXTradeEvent.id==trade_id,
@@ -4143,12 +4175,37 @@ def get_trade_progress(account_id: int, trade_id: int, db: Session = Depends(get
     from .services.trade_progress import timestamp
     try:
         end = timestamp(row.trade_timestamp)
-        matches = progress.candidates(owner, account_id, row.contract_id, end, end)
+        if after<0:
+            raise HTTPException(status_code=422,detail="Invalid sample cursor.")
+        from .services.projectx_trades import _non_voided_trade_event_expr
+        lifecycle = derive_trade_execution_lifecycles(db,user_id=owner,account_id=account_id,
+            closed_rows=[row]).get(trade_id) if row.pnl is not None else None
+        start = min((timestamp(t) for t,_,_ in lifecycle.entry_legs),default=end) if lifecycle else end
+        legs = db.query(ProjectXTradeEvent).filter(ProjectXTradeEvent.user_id==owner,
+            ProjectXTradeEvent.account_id==account_id,ProjectXTradeEvent.contract_id==row.contract_id,
+            ProjectXTradeEvent.trade_timestamp>=datetime.fromtimestamp(start,timezone.utc),
+            ProjectXTradeEvent.trade_timestamp<=row.trade_timestamp,_non_voided_trade_event_expr()).order_by(
+                ProjectXTradeEvent.trade_timestamp,ProjectXTradeEvent.id).limit(1001).all()
+        evidence = capture.execution_review(owner,account_id,row.contract_id,legs[:1000],start,end)
+        evidence['truncated'] |= len(legs)>1000
+        matches = progress.candidates(owner, account_id, row.contract_id, start, end)
+        linked = None
+        if (len(legs)==2 and legs[0].pnl is None and legs[1].id==trade_id and legs[0].side!=row.side
+            and legs[0].size==row.size and lifecycle and len(lifecycle.entry_legs)==1):
+            size = float(row.size)*(1 if legs[0].side=='BUY' else -1)
+            price = float(legs[0].price)
+            single = (len(matches)==1 and matches[0].get('identity') and abs(matches[0]['opened']-start)<=1
+                      and matches[0]['quantity']==size and matches[0]['average_entry']==price
+                      and matches[0].get('ended') is not None and abs(matches[0]['ended']-end)<=16)
+            if single or verified_split(matches,start,end,size,price):
+                linked = capture.linked_timeline(owner,account_id,matches,start,end,after)
+                linked.update(fills=evidence['fills'],fills_truncated=evidence['truncated'])
         # This is a position review, not an allocation of a whole path to a
         # partial fill. Never choose a nearest or ambiguous lifecycle silently.
         return dict(matches=[dict(id=s["id"], opened=s["opened"], ended=s["ended"],
                     direction="long" if s["quantity"]>0 else "short", reasons=s["reasons"]) for s in matches],
-                    status=progress.status(owner, account_id), scope="position", matching="contract_and_time_candidate")
+                    status=progress.status(owner, account_id), scope="position", evidence=evidence,linked_timeline=linked,
+                    matching=("broker_linked_fragments" if len(matches)>1 else "broker_linked_position") if linked else "contract_and_time_candidate")
     except (OSError, sqlite3.Error):
         raise HTTPException(status_code=503, detail="Local trade progress storage is unavailable.")
 

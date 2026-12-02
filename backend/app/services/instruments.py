@@ -128,6 +128,13 @@ def resolve_point_value(
     return None
 
 
+def recording_point_value(*, symbol, contract_id, point_value_by_symbol):
+    value = resolve_point_value(symbol=symbol, contract_id=contract_id, point_value_by_symbol=point_value_by_symbol)
+    if value is None and str(contract_id).upper().startswith("CON.F.US.ENQ."):
+        return point_value_by_symbol.get("NQ")
+    return value
+
+
 def symbol_candidates(*, symbol: str | None, contract_id: str | None) -> list[str]:
     candidates: list[str] = []
     for raw in [symbol, contract_id]:

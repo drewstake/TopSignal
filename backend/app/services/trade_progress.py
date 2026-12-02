@@ -8,9 +8,12 @@ import json
 from hashlib import sha256
 import math
 import uuid
+from collections import deque
+
+from .trade_capture import execution_event, user_event, write_execution_events
 
 from . import trade_progress_store as store
-from .instruments import resolve_point_value
+from .instruments import recording_point_value
 from .streaming_pnl_tracker import parse_position_update, parse_quote_trade
 
 CADENCE = store.SAMPLE_INTERVAL_SECONDS
@@ -37,11 +40,24 @@ def number(value):
         return None
 
 
+def paired_quote(payload,ts,received):
+    bid = next((number(payload[k]) for k in ("bestBid","bid","bidPrice","bestBidPrice") if payload.get(k) is not None),None)
+    ask = next((number(payload[k]) for k in ("bestAsk","ask","askPrice","bestAskPrice") if payload.get(k) is not None),None)
+    if ts <= received and bid is not None and ask is not None and 0 < bid <= ask:
+        return dict(bid=bid,ask=ask,timestamp=ts,received=received)
+    return None
+
+
 class ProgressEngine:
     def __init__(self, owner, account, points, *, clock=store.now):
         self.owner, self.account, self.points, self.clock = owner, account, points, clock
         self.active, self.cursors, self.prices = {}, {}, {}
         self.dirty, self.samples, self.fills = {}, [], []
+        self.events = []
+        self.books = {}
+        self.shared_quote = None
+        self.working_orders = {}
+
         self.connected = {"market": False, "user": False}
         self.reconciled = False
         with store.connect(write=True) as db:
@@ -60,6 +76,7 @@ class ProgressEngine:
     def gap(self, reason, at, *, since=None):
         self.reconciled = False
         self.prices.clear()
+        self.books.clear()
         for state in self.active.values():
             self.reason(state, reason)
             self.sample(state, "gap", at, issue=reason, gap_start=since or state["last_recorded"])
@@ -67,6 +84,8 @@ class ProgressEngine:
     def connection(self, stream, connected, at):
         self.connected[stream] = connected
         if not connected:
+            if stream=="user":
+                self.working_orders.clear()
             self.gap(stream + "_disconnected", at)
 
     def quote(self, payload, at):
@@ -74,6 +93,11 @@ class ProgressEngine:
         if update is None:
             return
         ts = update.timestamp.timestamp()
+        quote = paired_quote(payload,ts,at)
+        if quote is not None:
+            book = self.books.setdefault(update.contract_id, deque(maxlen=256))
+            if not book or ts >= book[-1]["timestamp"]:
+                book.append(quote)
         previous = self.prices.get(update.contract_id)
         if ts > at or (previous and (ts < previous["timestamp"] or (ts == previous["timestamp"] and update.mark_price == previous["price"]))):
             return
@@ -125,6 +149,9 @@ class ProgressEngine:
         self.dirty[state["id"]] = state
 
     def position(self, payload, at, *, snapshot=False):
+        payload = user_event(payload,self.account,"position")
+        if payload is None:
+            return False
         if number(payload.get("size")) == 0:
             # Flat notifications may omit type/average entry; the outer hub has
             # already identified this as a position event, never an order.
@@ -185,7 +212,7 @@ class ProgressEngine:
                     provider_id=provider_id or None, identity=identity, provider_created=created or at,
                     opened=opened, first_observed=at, ended=None, exit_time=None,
                     quantity=update.net_qty, average_entry=update.avg_price, basis_since=event_at or at,
-                    point_value=resolve_point_value(symbol=update.symbol, contract_id=contract, point_value_by_symbol=self.points),
+                    point_value=recording_point_value(symbol=update.symbol, contract_id=contract, point_value_by_symbol=self.points),
                     best=None, worst=None, best_dollars=None, worst_dollars=None, reasons=[],
                     last_recorded=at, last_periodic=at, last_event_received=at)
                 self.active[contract] = state
@@ -256,13 +283,38 @@ class ProgressEngine:
             for state in self.active.values():
                 self.sample(state, "coverage_resumed", at)
 
+    def execution_quote(self, contract, event_time, received):
+        if self.shared_quote:
+            return self.shared_quote(contract,event_time,received)
+        return next((q for q in reversed(self.books.get(contract, ()))
+                     if q["received"]<=received and 0 <= event_time-q["timestamp"] <= 2),None)
+
+    def order(self,payload,at):
+        payload = user_event(payload,self.account,"order")
+        if not payload or not payload.get("contractId") or payload.get("id") is None:
+            return
+        ts = timestamp(payload.get("updateTimestamp")) or timestamp(payload.get("creationTimestamp"))
+        if ts is None:
+            return
+        contract = payload["contractId"]
+        order_id = str(payload["id"])
+        if str(payload.get("status")).lower() in {"1","6","open","pending"}:
+            self.working_orders[order_id] = contract
+        else:
+            self.working_orders.pop(order_id,None)
+        created = timestamp(payload.get("creationTimestamp"))
+        self.events.append(execution_event("order",payload,ts,at,self.execution_quote(contract,ts,at),
+            submission_quote=self.execution_quote(contract,created,at) if created is not None else None))
+
     def fill(self, payload, at):
-        if payload.get("accountId") != self.account:
+        payload = user_event(payload,self.account,"trade")
+        if not payload:
             return
         trade, contract = payload.get("id"), payload.get("contractId")
         ts = timestamp(payload.get("creationTimestamp"))
         if trade is None or not contract or ts is None:
             return
+        self.events.append(execution_event("fill",payload,ts,at,self.execution_quote(contract,ts,at)))
         # Corrected and voided legs replace the same scoped ID; never add an
         # unproven cumulative realized number to unrealized P&L.
         self.fills.append(dict(trade_id=str(trade), contract=contract, ts=ts,
@@ -276,12 +328,14 @@ class ProgressEngine:
     def tick(self, at):
         for state in self.active.values():
             elapsed = at-state["last_periodic"]
-            if elapsed >= CADENCE:
+            due = state.get("next_periodic",state["last_periodic"] + CADENCE)
+            if at >= due:
                 if elapsed > CADENCE*2:
                     self.reason(state, "sampling_gap")
                     self.sample(state, "gap", at, issue="sampling_gap", gap_start=state["last_periodic"])
                 self.sample(state, "periodic", at)
                 state["last_periodic"] = at
+                state["next_periodic"] = due + (math.floor((at-due)/CADENCE)+1)*CADENCE
 
     def flush(self, *, error=None, diagnostics=None):
         with store.connect(write=True) as db:
@@ -297,6 +351,7 @@ class ProgressEngine:
             [(s["position_id"], s["ts"], s["kind"], store.encode(s)) for s in self.samples])
         for contract, cursor in self.cursors.items():
             db.execute("INSERT OR REPLACE INTO trade_progress_cursors VALUES(?,?,?,?)", (self.owner,self.account,contract,store.encode(cursor)))
+        write_execution_events(db,[(self.owner,self.account,*event) for event in self.events])
         for fill in self.fills:
             key = fill["trade_id"]
             encoded = store.encode(fill)
@@ -340,3 +395,4 @@ class ProgressEngine:
         self.dirty.clear()
         self.samples.clear()
         self.fills.clear()
+        self.events.clear()

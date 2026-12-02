@@ -21,6 +21,7 @@ from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from topstep_products import evaluation_or_xfa
+from trade_path_evidence import copy_decisions, historical_dollars, verified_split
 
 ET = ZoneInfo('America/New_York')
 UTC = timezone.utc
@@ -165,7 +166,7 @@ def ledger(data,owner,cutoff,account_ids=None):
                 continue  # Never turn a missing entry into a fabricated opening.
             if current is None:
                 current=dict(account_id=account,contract=contract,side='LONG' if signed>0 else 'SHORT',
-                    open_utc=f['trade_timestamp'],close_utc=None,qty_max=Decimal(0),fill_ids=[],orders=set(),
+                    open_utc=f['trade_timestamp'],entry_order=str(f['order_id']),entry_price=float(price),close_utc=None,qty_max=Decimal(0),fill_ids=[],orders=set(),
                     gross=Decimal(0),known_costs=Decimal(0),fee_complete=True,flags=[],source='provider_legs')
             closing=quantity*signed<0
             if closing and abs(signed)>abs(quantity):
@@ -232,25 +233,43 @@ def paths(bundle,owner,positions):
         db.row_factory=sqlite3.Row
         scopes=[dict(r) for r in db.execute('SELECT * FROM trade_progress_scopes WHERE owner=?',(owner,))]
         enrolled={r['account']:r for r in scopes}
+        has_plans = db.execute("SELECT 1 FROM sqlite_master WHERE name='trade_progress_plans'").fetchone()
         for p in positions:
+            if has_plans:
+                plans = [dict(json.loads(r[0]),recorded_at=r[1]) for leg in p['fill_ids'] for r in db.execute(
+                    "SELECT payload,created FROM trade_progress_plans WHERE owner=? AND account=? AND entry_trade=?",
+                    (owner,p['account_id'],leg))]
+                p['entry_plans'] = plans
+                p['broker_decisions'] = copy_decisions(db,owner,p['account_id'],p['contract'],
+                    [p['entry_order']] if p.get('entry_order') else [])
+                p['decision_ids'] = sorted({link['decision_id'] for link in p['broker_decisions']}
+                                           or {plan['decision_id'] for plan in plans})
             start,end=timestamp(p['open_utc']).timestamp(),timestamp(p['close_utc']).timestamp()
             candidates=db.execute('SELECT id,state FROM trade_progress_positions WHERE owner=? AND account=? AND contract=? '
                 'AND opened<=? AND (ended IS NULL OR ended>=?)',(owner,p['account_id'],p['contract'],end,start)).fetchall()
             state='not_enrolled' if p['account_id'] not in enrolled else 'no_matching_recording'
             p['path']={'state':state,'candidate_ids':[r['id'] for r in candidates]}
-            if len(candidates)!=1:
+            records=[json.loads(r['state']) for r in candidates]
+            split=(len(p.get('fill_ids',[]))==2 and not p.get('flags') and
+                   verified_split(records,start,end,float(p['qty_max'])*(1 if p['side']=='LONG' else -1),
+                                  p.get('entry_price')))
+            if len(candidates)!=1 and not split:
                 if candidates: p['path']['state']='ambiguous_or_split_recordings'
                 continue
-            record=json.loads(candidates[0]['state'])
-            observed=[json.loads(r[0]) for r in db.execute('SELECT payload FROM trade_progress_samples WHERE position=? AND ts>=? AND ts<=? ORDER BY ts,id',
-                (candidates[0]['id'],start,end))]
+            ids = [r['id'] for r in candidates]
+            placeholders = ','.join('?' for _ in ids)
+            observed=[historical_dollars(json.loads(r[0])) for r in db.execute(
+                f'SELECT payload FROM trade_progress_samples WHERE position IN ({placeholders}) AND ts>=? AND ts<=? ORDER BY ts,id',
+                (*ids,start,end))]
             usable=[r for r in observed if not r.get('issue') and r.get('points') is not None and
                     r.get('mark_timestamp') is not None and start<=r['mark_timestamp']<=end]
-            p['path']=dict(state='partially_recorded',candidate_ids=[record['id']],samples=len(observed),valid_marks=len(usable),
+            p['path']=dict(state='partially_recorded',candidate_ids=ids,broker_linked_fragments=split,samples=len(observed),valid_marks=len(usable),
                 first_mark_delay_seconds=usable[0]['ts']-start if usable else None,
                 observed_best_points=max((r['points'] for r in usable),default=None),
                 observed_worst_points=min((r['points'] for r in usable),default=None),
-                flags=record.get('reasons',[]),basis='One-second valuation marks within broker entry/exit; not executable prices; raw post-exit samples preserved')
+                observed_best_dollars=max((r['unrealized_dollars'] for r in usable if r.get('unrealized_dollars') is not None),default=None),
+                observed_worst_dollars=min((r['unrealized_dollars'] for r in usable if r.get('unrealized_dollars') is not None),default=None),
+                flags=sorted({flag for record in records for flag in record.get('reasons',[])}),basis='One-second valuation marks within broker entry/exit; not executable prices; raw post-exit samples preserved')
     return scopes
 
 
@@ -422,6 +441,9 @@ def generate(args):
     summary['aggregate_note']='Combined profit withheld for unresolved source overlap, fill inventory or costs. Known net is a sum of available scoped rows and may double-count overlapping source accounts.' if summary['aggregate_net_pnl'] is None else 'Reconciled scoped closed-position net only; not current account equity.'
     summary['cashflows']=cashflows(data,args.owner,selected,first_session,args.end_session or session(cutoff),bool(args.accounts))
     summary['by_environment']={k:totals([p for p in positions if p['environment']==k]) for k in sorted({p['environment'] for p in positions})}
+    linked_positions = [p for p in positions if p.get('decision_ids')]
+    summary['recorded_decisions'] = dict(unique=len({d for p in linked_positions for d in p['decision_ids']}),
+        linked_positions=len(linked_positions),unknown_positions=len(positions)-len(linked_positions))
     summary['by_account_product'] = {
         product: totals([p for p in positions if p['account_product'] == product])
         for product in ('Evaluation', 'XFA')
@@ -436,7 +458,7 @@ def generate(args):
     output.mkdir(parents=True)
     def write(name,obj): (output/name).write_text(json.dumps(obj,indent=2,ensure_ascii=False,default=str),encoding='utf-8')
     write('coverage.json',coverage);write('summary.json',summary);write('positions.json',positions)
-    csv_file(output/'trades.csv',positions,['position_id','account_id','account_product','contract','side','qty_max','open_et','close_et','session','hold_seconds','gross','known_costs','fee_complete','net','attribution','bot_entry_ids','strategy_version','environment','fill_ids','flags','path'])
+    csv_file(output/'trades.csv',positions,['position_id','account_id','account_product','decision_ids','broker_decisions','entry_plans','contract','side','qty_max','open_et','close_et','session','hold_seconds','gross','known_costs','fee_complete','net','attribution','bot_entry_ids','strategy_version','environment','fill_ids','flags','path'])
     csv_file(output/'fills.csv',fills,['id','user_id','account_id','source_trade_id','order_id','contract_id','side','size','price','trade_timestamp','pnl','known_costs','fee_complete','raw_payload'])
     prose=(f'# Trade review through {local_cutoff.isoformat()}\n\n'
         f'**{coverage["status"].replace("_"," ").capitalize()}; session state: {coverage["session_state"]}.** '

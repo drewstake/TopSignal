@@ -160,3 +160,34 @@ def test_eval_xfa_discovery_enrolls_new_products_and_keeps_manual_preferences(lo
     del client.names[2]
     worker.cycle()
     assert set(progress.scopes()) == {('a', 1), ('a', 5)}
+
+
+def test_final_history_catches_fills_after_account_disappears(local,monkeypatch):
+    today=datetime.now(timezone.utc).date()
+    yesterday=today-timedelta(days=1)
+    sync.configure('a',yesterday.isoformat())
+    class Client:
+        timeout_seconds=15
+        visible=True
+        def list_accounts(self,**kwargs):
+            return [dict(id=10,name='50KTC-10',is_visible=True,can_trade=True)] if self.visible else []
+        def fetch_trade_history(self,account,start,end,**kwargs):
+            if start.date()==yesterday:
+                return [dict(event(),timestamp=start+timedelta(minutes=1))]
+            return []
+    client=Client()
+    worker=sync.HistorySynchronizer(local,lambda db,*,user_id:client)
+    monkeypatch.setattr(sync,'due_days',lambda *args: [])
+    monkeypatch.setattr(worker,'wait',lambda _:None)
+    worker.cycle()
+    client.visible=False
+    worker.cycle()
+    with local() as db:
+        assert db.query(ProjectXTradeEvent).count()==1
+    with sync.state() as db:
+        assert db.execute('select state from windows where day=?',(yesterday.isoformat(),)).fetchone()[0]=='response_covered'
+        assert db.execute('select day from final_history').fetchone()[0]==today.isoformat()
+    worker.cycle()
+    with sync.state() as db:
+        assert db.execute('select state from windows where day=?',(today.isoformat(),)).fetchone()[0]=='provisional'
+        assert db.execute('select next_check from final_history').fetchone()[0]>datetime.now(timezone.utc).timestamp()

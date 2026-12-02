@@ -27,9 +27,15 @@ CREATE TABLE IF NOT EXISTS policies(owner TEXT PRIMARY KEY, start_date TEXT NOT 
 CREATE TABLE IF NOT EXISTS accounts(owner TEXT, account INTEGER, state TEXT NOT NULL,
  checked_at REAL NOT NULL, PRIMARY KEY(owner,account));
 CREATE TABLE IF NOT EXISTS eval_xfa_recording(owner TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS final_history(owner TEXT, account INTEGER, day TEXT, through_day TEXT,
+ next_check REAL NOT NULL, PRIMARY KEY(owner,account));
 CREATE TABLE IF NOT EXISTS windows(owner TEXT, account INTEGER, day TEXT, state TEXT NOT NULL,
  fetched_start TEXT, fetched_end TEXT, checked_at REAL, next_retry REAL, attempts INTEGER NOT NULL,
  row_count INTEGER, error TEXT, failures INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(owner,account,day));
+CREATE TABLE IF NOT EXISTS order_history_checks(owner TEXT,account INTEGER,day TEXT,signature TEXT,state TEXT,retry REAL,
+ PRIMARY KEY(owner,account,day));
+CREATE TABLE IF NOT EXISTS fill_checks(owner TEXT,account INTEGER,day TEXT,checked_at REAL,report TEXT,
+ PRIMARY KEY(owner,account,day));
 CREATE TABLE IF NOT EXISTS revisions(owner TEXT, account INTEGER, trade TEXT, digest TEXT,
  first_seen REAL NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(owner,account,trade,digest));
 CREATE TABLE IF NOT EXISTS prior_heads(owner TEXT, account INTEGER, trade TEXT, digest TEXT,
@@ -161,6 +167,7 @@ def sync_day(sessions, client, owner, account, day, *, now=None, wait=clock.slee
     attempts = (old[0] if old else 0)+1
     status, error, count, retry = 'failed', None, None, None
     failures = 0
+    comparison = None
     try:
         events = fetch_window(client, account, start, end, wait=wait)
         # Append evidence BEFORE merging current heads. A crash can retry safely;
@@ -186,6 +193,10 @@ def sync_day(sessions, client, owner, account, day, *, now=None, wait=clock.slee
             # Raw provider content stays untouched in the revision journal.
             store_trade_events(db, [dict(e, correction=True) for e in events], user_id=owner)
             db.commit()
+        from .trade_capture import compare_recorded_fills, reconcile_plans, recover_order_snapshot
+        comparison = compare_recorded_fills(owner,account,start.timestamp(),end.timestamp(),events)
+        reconcile_plans(owner,account,events)
+        recover_order_snapshot(client,owner,account,start,end,events,comparison)
         status, count = ('provisional' if end < start+timedelta(days=1) else 'response_covered'), len(events)
         retry = now.timestamp()+300 if status == 'provisional' else None
     except Exception as exc:
@@ -195,6 +206,9 @@ def sync_day(sessions, client, owner, account, day, *, now=None, wait=clock.slee
         retry = now.timestamp()+min(21600, 60*2**min(failures-1, 9))
         log.warning('history_sync_failed category=%s error_type=%s', status, error)
     with state(write=True) as local:
+        if comparison is not None:
+            local.execute('INSERT OR REPLACE INTO fill_checks VALUES(?,?,?,?,?)',
+                          (owner,account,day.isoformat(),now.timestamp(),json.dumps(comparison)))
         local.execute('INSERT INTO windows VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(owner,account,day) DO UPDATE SET '
                       'state=excluded.state,fetched_start=excluded.fetched_start,fetched_end=excluded.fetched_end,'
                       'checked_at=excluded.checked_at,next_retry=excluded.next_retry,attempts=excluded.attempts,'
@@ -253,6 +267,21 @@ class HistorySynchronizer:
                 elif capacity and policy['record_active']:
                     capacity = progress.reconcile_policy(owner, [a['id'] for a in eligible], limit)
                 with state(write=True) as db:
+                    # Complete the final UTC day even when discovery hides or drops an account.
+                    # Keep a durable day cursor across restarts and provider outages.
+                    visible = {a['id'] for a in eligible}
+                    now = datetime.now(UTC)
+                    for old in db.execute("SELECT account,checked_at FROM accounts WHERE owner=? AND state='active_supported'", (owner,)).fetchall():
+                        account = old['account']
+                        if account in visible or account not in permitted:
+                            continue
+                        previous = datetime.fromtimestamp(old['checked_at'], UTC).date()
+                        first = max(date.fromisoformat(policy['start_date']), previous - timedelta(days=1))
+                        db.execute('INSERT INTO final_history VALUES(?,?,?,?,0) ON CONFLICT(owner,account) '
+                                   'DO UPDATE SET through_day=max(through_day,excluded.through_day)',
+                                   (owner,account,first.isoformat(),now.date().isoformat()))
+                        db.execute("UPDATE accounts SET state='not_active_or_visible',checked_at=? WHERE owner=? AND account=?",
+                                   (now.timestamp(),owner,account))
                     for a in provider:
                         if a in eligible and (not capacity or a not in history_accounts):
                             classification = 'capacity_review_required'
@@ -261,6 +290,28 @@ class HistorySynchronizer:
                         db.execute('INSERT OR REPLACE INTO accounts VALUES(?,?,?,?)', (owner, a['id'], classification, clock.time()))
                     db.execute('UPDATE policies SET checked_at=?,error=? WHERE owner=?',
                                (clock.time(), None if capacity and len(history_accounts) == len(eligible) else 'capacity_review_required', owner))
+                with state() as db:
+                    pending = db.execute('SELECT * FROM final_history WHERE owner=? AND next_check<=? '
+                                         'ORDER BY next_check,account LIMIT 2',(owner,clock.time())).fetchall()
+                for item in pending:
+                    if self.halt.is_set():
+                        return
+                    account, day = item['account'], date.fromisoformat(item['day'])
+                    if account not in permitted:
+                        with state(write=True) as db:
+                            db.execute('UPDATE final_history SET next_check=? WHERE owner=? AND account=?',
+                                       (clock.time()+21600,owner,account))
+                        continue
+                    result = sync_day(self.sessions,client,owner,account,day,wait=self.wait)
+                    with state(write=True) as db:
+                        if result['state']=='response_covered' and item['day']==item['through_day']:
+                            db.execute('DELETE FROM final_history WHERE owner=? AND account=?',(owner,account))
+                        else:
+                            following = day + timedelta(days=1) if result['state']=='response_covered' else day
+                            window = db.execute('SELECT next_retry FROM windows WHERE owner=? AND account=? AND day=?',
+                                                (owner,account,item['day'])).fetchone()
+                            db.execute('UPDATE final_history SET day=?, next_check=? WHERE owner=? AND account=?',
+                                       (following.isoformat(),window[0] or clock.time(),owner,account))
                 if not capacity:
                     continue
                 for a in history_accounts:

@@ -66,6 +66,18 @@ describe("trade progress", () => {
     render(<TradeProgressChart data={{...timeline([sample(10)]),source:"reconstruction"}}/>);
     expect(screen.getByText(/Reconstructed history/)).toBeTruthy();
   });
+  it("shows broker-linked fragments and copy attribution without a second position request", async () => {
+    HTMLDialogElement.prototype.showModal=function () { this.open=true; };
+    vi.mocked(requestJson).mockResolvedValue({matches:[{id:"early"},{id:"confirmed"}],status:{enrolled:true},
+      linked_timeline:timeline([sample(20)]),evidence:{fills:[],orders:[],plans:[],live_checked:true,
+        missing_live_fill_ids:["37"],broker_decisions:[{order_id:"9",decision_id:"decision-1",role:"copy_follower",
+          leader_account:101,leader_order:"8"}]}});
+    render(<TradeProgressReview trade={{id:1,account_id:2} as AccountTrade} onClose={()=>{}}/>);
+    expect(await screen.findByText(/Both path fragments are linked/)).toBeTruthy();
+    expect(screen.getByText(/Copy follower · leader account 101/)).toBeTruthy();
+    expect(screen.getByText(/missing from the live recorder/)).toBeTruthy();
+    expect(vi.mocked(requestJson)).toHaveBeenCalledTimes(1);
+  });
   it("does not pick an ambiguous position", async () => {
     HTMLDialogElement.prototype.showModal=function () { this.open=true; };
     vi.mocked(requestJson).mockResolvedValue({ matches:[{ id:"one",opened:10,direction:"long" },{ id:"two",opened:20,direction:"short" }],status:{ enrolled:true } });

@@ -12,6 +12,8 @@ import shutil
 import sqlite3
 import threading
 
+from trade_path_evidence import historical_dollars
+
 from .probabilistic_shadow import cache_root
 
 FLOOR = 10_000_000_000
@@ -58,6 +60,17 @@ CREATE INDEX IF NOT EXISTS trade_progress_scope ON trade_progress_positions(owne
 CREATE TABLE IF NOT EXISTS trade_progress_samples(
  id INTEGER PRIMARY KEY, position TEXT NOT NULL, ts REAL NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS trade_progress_timeline ON trade_progress_samples(position,id);
+CREATE TABLE IF NOT EXISTS trade_progress_execution_events(
+ owner TEXT,account INTEGER,contract TEXT,kind TEXT,broker_id TEXT,digest TEXT,ts REAL,received REAL,payload TEXT,
+ PRIMARY KEY(owner,account,contract,kind,broker_id,digest));
+CREATE INDEX IF NOT EXISTS trade_progress_execution_time ON trade_progress_execution_events(owner,account,contract,ts);
+CREATE TABLE IF NOT EXISTS trade_progress_copy_links(
+ owner TEXT,account INTEGER,contract TEXT,child TEXT,leader INTEGER,parent TEXT,side INTEGER,
+ PRIMARY KEY(owner,account,contract,child,leader,parent,side));
+CREATE INDEX IF NOT EXISTS trade_progress_copy_leader ON trade_progress_copy_links(owner,leader,contract,parent);
+CREATE TABLE IF NOT EXISTS trade_progress_plans(
+ owner TEXT,account INTEGER,decision TEXT,contract TEXT,side TEXT,created REAL,closed_at REAL,
+ entry_trade TEXT,entry_ts REAL,payload TEXT,PRIMARY KEY(owner,account,decision));
 CREATE TABLE IF NOT EXISTS trade_progress_cursors(
  owner TEXT NOT NULL, account INTEGER NOT NULL, contract TEXT NOT NULL, payload TEXT NOT NULL,
  PRIMARY KEY(owner,account,contract));
@@ -275,7 +288,9 @@ def timeline(owner, account, position, *, after=0, limit=5000):
         if row is None:
             return None
         state = json.loads(row[0])
-        samples = [dict(id=r["id"], **json.loads(r["payload"])) for r in db.execute(
+        for key in ("best","worst"):
+            state[key] = historical_dollars(state.get(key))
+        samples = [dict(id=r["id"], **historical_dollars(json.loads(r["payload"]))) for r in db.execute(
             "SELECT id,payload FROM trade_progress_samples WHERE position=? AND id>? ORDER BY id LIMIT ?",
             (position, after, limit+1))]
         fills = [json.loads(r[0]) for r in db.execute(

@@ -4,6 +4,8 @@ import { Button } from "../../components/ui/Button";
 import type { AccountTrade } from "../../lib/types";
 import { chartSegments, SAMPLE_INTERVAL_SECONDS } from "./tradeProgressModel";
 
+import { RecordingPlanForm, TradeExecutionEvidence, type RecordingPlan, type ExecutionEvidence } from "./TradeRecordingEvidence";
+
 export interface ProgressSample {
   id?: number; ts: number; kind: string; points: number | null; unrealized_dollars: number | null;
   quantity: number; average_entry: number; mark: number | null; mark_timestamp: number | null;
@@ -20,11 +22,12 @@ export interface ProgressTimeline {
 }
 interface RecorderStatus {
   enrolled: boolean; healthy: boolean; heartbeat: number | null; error: string | null; free_bytes?: number;
-  open_positions?: number; recording_state?: string;
+  open_positions?: number; recording_state?: string; pending_plans?: RecordingPlan[];
+  fill_check?: { utc_day: string; missing_live: number; live_only: number; differing: number } | null;
 }
 interface Matches {
   matches: { id: string; opened: number; ended: number | null; direction: string; reasons: string[] }[];
-  status: RecorderStatus;
+  status: RecorderStatus; evidence?: ExecutionEvidence; linked_timeline?: ProgressTimeline | null;
 }
 const fmt = (value: number | null, digits = 2) => value === null ? "Unavailable" : value.toLocaleString("en-US", { maximumFractionDigits: digits });
 const time = (value: number) => new Date(value * 1000).toLocaleTimeString("en-US", { timeZone: "America/New_York", hour12: false });
@@ -39,6 +42,7 @@ function ScopedRecorderStatus({ account }: { account: number }) {
   const [status, setStatus] = useState<RecorderStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [refreshKey,setRefreshKey] = useState(0);
   const mounted = useRef(true);
   const mutation = useRef<AbortController | null>(null);
   const pollRequest = useRef<AbortController | null>(null);
@@ -71,7 +75,7 @@ function ScopedRecorderStatus({ account }: { account: number }) {
     void refresh();
     const timer = setInterval(() => void refresh(), 15000);
     return () => { mounted.current = false; controller.abort(); mutation.current?.abort(); clearInterval(timer); };
-  }, [account]);
+  }, [account,refreshKey]);
   async function toggle() {
     if (!status || busy || error) return;
     setBusy(true);
@@ -93,7 +97,10 @@ function ScopedRecorderStatus({ account }: { account: number }) {
       <p className="mt-1 text-slate-400">{SAMPLE_INTERVAL_SECONDS}-second observations · includes manual trades · {status?.heartbeat ? `Last recorder check ${time(status.heartbeat)} ET` : "No recorder heartbeat"}</p>
       {(error || status?.error) && <p className="mt-1 text-amber-200" role="status">{error || label(status?.error ?? "")}</p>}
     </div>
+    {status?.fill_check && (status.fill_check.missing_live + status.fill_check.live_only + status.fill_check.differing > 0) &&
+      <p className="text-amber-200">{status.fill_check.utc_day} UTC · {status.fill_check.missing_live} missing live fills · {status.fill_check.live_only} live only · {status.fill_check.differing} differing</p>}
     <Button size="sm" variant="ghost" disabled={!status || busy || Boolean(error)} onClick={() => void toggle()}>{busy ? "Saving…" : status?.enrolled ? "Stop recording" : "Enable recording"}</Button>
+    {status?.enrolled && <RecordingPlanForm account={account} plans={status.pending_plans ?? []} onRefresh={()=>setRefreshKey(k=>k+1)}/>}
   </div>;
 }
 
@@ -183,26 +190,36 @@ export function TradeProgressReview({ trade, onClose }: { trade: AccountTrade; o
   useEffect(() => {
     const controller = new AbortController();
     requestJson<Matches>(`/api/accounts/${trade.account_id}/trades/${trade.id}/progress`, { signal: controller.signal })
-      .then(result => { if (!controller.signal.aborted) { setMatches(result); setPositionId(result.matches.length===1 ? result.matches[0].id : null); setLoading(result.matches.length===1); } })
+      .then(result => { if (!controller.signal.aborted) { setMatches(result);
+        if (result.linked_timeline) { setData(result.linked_timeline); setLoading(false); }
+        else { setPositionId(result.matches.length===1 ? result.matches[0].id : null); setLoading(result.matches.length===1); } } })
       .catch(() => { if (!controller.signal.aborted) { setError("Recording unavailable. The local backend or recording drive may be offline."); setLoading(false); } });
     return () => controller.abort();
   }, [trade.account_id, trade.id]);
   useEffect(() => {
-    if (!positionId) return;
+    const linked = Boolean(matches?.linked_timeline);
+    if (!positionId && !(linked && cursor)) return;
     const controller = new AbortController();
-    requestJson<ProgressTimeline>(`${base(trade.account_id)}/positions/${encodeURIComponent(positionId)}`, { query: { after: cursor }, signal: controller.signal })
+    const options = { query: { after: cursor }, signal: controller.signal };
+    const request = linked ? requestJson<Matches>(`/api/accounts/${trade.account_id}/trades/${trade.id}/progress`, options).then(r=>{
+      if (!r.linked_timeline) throw new Error("Broker linkage changed");
+      return r.linked_timeline;
+    }) : requestJson<ProgressTimeline>(`${base(trade.account_id)}/positions/${encodeURIComponent(positionId!)}`,options);
+    request
       .then(result => { if (!controller.signal.aborted) { setData(old => cursor && old ? { ...result, samples: [...old.samples,...result.samples] } : result); setLoading(false); } })
       .catch(() => { if (!controller.signal.aborted) { setError("Timeline unavailable. No missing observations have been filled in."); setLoading(false); } });
     return () => controller.abort();
-  }, [trade.account_id, positionId, cursor]);
+  }, [trade.account_id, trade.id, matches, positionId, cursor]);
   return <dialog ref={dialog} onCancel={onClose} className="m-auto max-h-[90vh] w-[min(960px,94vw)] overflow-y-auto rounded-3xl border border-slate-700 bg-slate-950 p-5 text-slate-100 shadow-2xl backdrop:bg-black/70 sm:p-7">
     <div className="mb-5 flex items-center justify-between"><p className="text-sm text-slate-400">Trade progress review</p><Button variant="ghost" size="sm" onClick={onClose}>Close</Button></div>
     {loading && <p role="status" className="p-6 text-slate-400">Loading recorded observations…</p>}
     {error && <p role="alert" className="rounded-xl bg-amber-400/10 p-4 text-sm text-amber-200">{error}</p>}
     {matches?.matches.length===0 && <div className="space-y-2 p-6 text-sm"><p>No recording matched this trade.</p><p className="text-slate-400">{matches.status.enrolled ? "Account is enrolled now, but this trade has no matching observations." : "Account is not enrolled for recording."} Historical candles cannot recover a {SAMPLE_INTERVAL_SECONDS}-second path.</p></div>}
-    {(matches?.matches.length ?? 0)>1 && <div className="mb-4 text-sm"><p className="mb-2 text-amber-200">Several positions overlap this trade. Choose a recording to inspect; no automatic match was made.</p>{matches!.matches.map(m => <button className="mr-2 rounded-lg border border-slate-700 p-2" key={m.id} onClick={() => { setPositionId(m.id); setData(null); setCursor(0); setLoading(true); setError(null); }}>{m.direction} · {time(m.opened)} ET</button>)}</div>}
+    {matches?.evidence && <TradeExecutionEvidence evidence={matches.evidence}/>}
+    {matches?.linked_timeline && <p className="mb-3 text-sm text-cyan-200">{matches.matches.length>1 ? "Both path fragments are linked" : "This path is linked"} to the broker entry and exit. Gaps remain marked.</p>}
+    {!matches?.linked_timeline && (matches?.matches.length ?? 0)>1 && <div className="mb-4 text-sm"><p className="mb-2 text-amber-200">Several positions overlap this trade. Choose a recording to inspect; no automatic match was made.</p>{matches!.matches.map(m => <button className="mr-2 rounded-lg border border-slate-700 p-2" key={m.id} onClick={() => { setPositionId(m.id); setData(null); setCursor(0); setLoading(true); setError(null); }}>{m.direction} · {time(m.opened)} ET</button>)}</div>}
     {data && <TradeProgressChart data={data}/>}
-    {data && <p className="mt-4 text-xs text-slate-500">Position candidate matched by delivery contract and trade time. Verify the position changes when reviewing a partial fill or reversal.</p>}
+    {data && !matches?.linked_timeline && <p className="mt-4 text-xs text-slate-500">Position candidate matched by delivery contract and trade time. Verify the position changes when reviewing a partial fill or reversal.</p>}
     {data?.next_cursor && <Button className="mt-4" disabled={loading} onClick={() => { setCursor(data.next_cursor!); setLoading(true); setError(null); }}>Load next observations</Button>}
   </dialog>;
 }

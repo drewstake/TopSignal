@@ -4,6 +4,7 @@ Socket callbacks only enqueue. HTTP reconciliation and SQLite work have their
 own threads and bounded queues; no recording work runs on an execution path.
 """
 import logging
+from collections import deque
 from queue import Empty, Full, Queue
 import threading
 from time import monotonic
@@ -87,6 +88,7 @@ class RecordingTracker:
     def __init__(self, worker):
         self.worker = worker
         self.contracts = frozenset()
+        self.warm_only = frozenset()
 
     def active_contracts(self):
         return set(self.contracts)
@@ -109,6 +111,14 @@ class AccountRecorder:
         self.owner, self.account, self.points = owner, account, points
         self.client_factory = client_factory
         self.market = market
+        self.planned_contracts = frozenset()
+        # Warm the last traded contract while flat so quotes can precede the next order.
+        previous = None
+        if store.location().exists():
+            with store.connect() as db:
+                previous = db.execute('SELECT contract FROM trade_progress_positions WHERE owner=? AND account=? '
+                                  'ORDER BY opened DESC LIMIT 1',(owner,account)).fetchone()
+        self.last_contract = previous[0] if previous else None
         self.committer = committer
         self.queue = Queue(maxsize=20000)
         self.overflow = threading.Event()
@@ -127,9 +137,14 @@ class AccountRecorder:
             tracker=self.tracker, client_factory=client_factory, user_id=owner, account_id=account,
             market_hub_url="" if market else "https://rtc.topstepx.com/hubs/market", track_positions=True,
             on_connection=self.connection,
-            on_archive_event=lambda kind, payload: self.submit("fill", dict(payload)) if kind == "GatewayUserTrade" else None))
+            on_archive_event=self.broker_event))
         self.thread = threading.Thread(target=self.run, name="trade-progress-writer", daemon=True)
         self.snapshot_thread = threading.Thread(target=self.reconcile, name="trade-progress-snapshot", daemon=True)
+
+    def broker_event(self, kind, payload):
+        topic = {"GatewayUserTrade":"fill", "GatewayUserOrder":"order"}.get(kind)
+        if topic:
+            self.submit(topic,dict(payload))
 
     def submit(self, kind, payload):
         try:
@@ -216,6 +231,8 @@ class AccountRecorder:
                     last_disk = at
                 if engine is None:
                     engine = ProgressEngine(self.owner, self.account, self.points)
+                    if self.market:
+                        engine.shared_quote = self.market.quote_at
                     if storage_error:
                         engine.gap("storage_failure", at)
                         # Events received during the failure cannot establish a continuous path.
@@ -268,7 +285,13 @@ class AccountRecorder:
                     self.refresh.set()
                 else:
                     engine.tick(store.now())
-                self.tracker.contracts = frozenset(engine.active)
+                if engine.active:
+                    self.last_contract = next(reversed(engine.active))
+                warm = {self.last_contract} if self.last_contract else set()
+                self.tracker.contracts = frozenset(warm.union(engine.active, self.planned_contracts, engine.working_orders.values()))
+                self.tracker.warm_only = self.tracker.contracts - engine.active.keys()
+                for contract in set(engine.books) - self.tracker.contracts:
+                    engine.books.pop(contract,None)
                 if at-last_flush>=1:
                     healthy = all(engine.connected.values()) and engine.reconciled and not self.overflow.is_set()
                     if healthy and any(engine.observation(s, store.now())["issue"] for s in engine.active.values()):
@@ -322,6 +345,8 @@ class SharedRecorderMarket:
         from .projectx_hubs import ProjectXHubRunner
         from .projectx_streaming_runtime import StreamingRuntime
         self.owner = owner
+        self.books = {}
+        self.book_lock = threading.Lock()
         self.workers = ()  # Copy-on-write tuple: callbacks never hold manager locks.
         self.runtime = StreamingRuntime(tracker=self, runner=ProjectXHubRunner(
             tracker=self,client_factory=client_factory,user_id=owner,user_hub_url="",
@@ -336,19 +361,43 @@ class SharedRecorderMarket:
         self.workers = tuple(w for w in self.workers if w is not worker)
 
     def active_contracts(self):
-        return set().union(*(w.tracker.contracts for w in self.workers))
+        contracts = set().union(*(w.tracker.contracts for w in self.workers))
+        with self.book_lock:
+            for contract in self.books.keys()-contracts:
+                del self.books[contract]
+        return contracts
 
     def reset_observations(self):
         pass  # Connection callback and live stream-state checks record gaps.
 
     def connection(self, stream, reason):
+        if stream=="market" and not reason.startswith("connected"):
+            with self.book_lock:
+                self.books.clear()
         for worker in self.workers:
             worker.connection(stream,reason)
 
     def ingest_market_event(self, payload):
+        from .streaming_pnl_tracker import parse_quote_trade
+        from .trade_progress import paired_quote
+        contract=payload.get('contractId')
+        update=parse_quote_trade(payload)
+        if update:
+            q=paired_quote(payload,update.timestamp.timestamp(),store.now())
+            if q:
+                with self.book_lock:
+                    book=self.books.setdefault(contract,deque(maxlen=256))
+                    if not book or q['timestamp']>=book[-1]['timestamp']:
+                        book.append(q)
         for worker in self.workers:
-            if payload.get('contractId') in worker.tracker.contracts:
+            if contract in worker.tracker.contracts and contract not in worker.tracker.warm_only:
                 worker.submit('quote',dict(payload))
+
+
+    def quote_at(self,contract,event_time,received):
+        with self.book_lock:
+            return next((q for q in reversed(self.books.get(contract,()))
+                         if q['received']<=received and 0<=event_time-q['timestamp']<=2),None)
 
 
 class TradeProgressRecorder:
@@ -414,6 +463,9 @@ class TradeProgressRecorder:
                             worker.start()
                         else:
                             self.workers[owner,account].runtime.start()
+                        from .trade_capture import pending_plans
+                        self.workers[owner,account].planned_contracts = frozenset(
+                            plan['contract'] for plan in pending_plans(owner,account))
                 for key in list(self.workers):
                     if key not in wanted and self.workers[key].stop():
                         self.markets[key[0]].remove(self.workers[key])
