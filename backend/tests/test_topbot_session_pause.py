@@ -14,22 +14,32 @@ from test_topbot_dom import observation
 
 ET = ZoneInfo("America/New_York")
 CASES = [
-    ("2026-11-03T16:07:59", False),
+    ("2026-11-03T02:00:00", True),
+    ("2026-11-03T09:29:59", True),
+    ("2026-11-03T09:30:00", False),
+    ("2026-11-03T14:29:59", False),
+    ("2026-11-03T14:30:00", True),
+    ("2026-11-03T16:07:59", True),
     ("2026-11-03T16:08:00", True),
     ("2026-11-03T16:10:00", True),
     ("2026-11-03T16:45:00", True),
     ("2026-11-03T17:59:59", True),
-    ("2026-11-03T18:00:00", False),
+    ("2026-11-03T18:00:00", True),
     ("2026-11-06T18:00:00", True),  # Friday evening is still closed.
     ("2026-11-07T10:00:00", True),
     ("2026-11-08T17:59:59", True),
-    ("2026-11-08T18:00:00", False),
+    ("2026-11-08T18:00:00", True),
+    ("2026-11-26T12:57:59", False),
     ("2026-11-26T12:58:00", True),  # Holiday flatten buffer.
     ("2026-11-26T13:00:00", True),
-    ("2026-11-26T18:00:00", False),
+    ("2026-11-26T18:00:00", True),
     ("2026-12-25T10:00:00", True),
     ("2026-07-07T16:10:00", True),  # Daylight time uses the same local hours.
-    ("2026-07-07T18:00:00", False),
+    ("2026-07-07T18:00:00", True),
+    ("2026-07-07T09:29:59", True),
+    ("2026-07-07T09:30:00", False),
+    ("2026-07-07T14:29:59", False),
+    ("2026-07-07T14:30:00", True),
 ]
 
 
@@ -41,7 +51,7 @@ def test_qualified_depth_holds_during_session_pause(value, paused, imbalance):
     assert signal.action == ("HOLD" if paused else "BUY" if imbalance < 0 else "SELL")
     assert signal.raw_payload["live_routing_allowed"] is not paused
     if paused:
-        assert signal.raw_payload["hold_reason"] in {"exchange_session_closed", "entry_too_close_to_session_close"}
+        assert signal.raw_payload["hold_reason"] in {"exchange_session_closed", "outside_session"}
         assert signal.price is None
         assert signal.candle_timestamp is None
 
@@ -101,10 +111,10 @@ def test_worker_stays_armed_and_resumes_without_consuming_closed_session_episode
         evaluations.append(kwargs["run"].id)
         return SimpleNamespace(run=kwargs["run"], risk_events=[], status="held")
     monkeypatch.setattr(worker, "evaluate_bot_config", evaluate)
-    for value in ["2026-11-03T16:08", "2026-11-03T16:10", "2026-11-03T17:59:59", "2026-11-03T18:00"]:
+    for value in ["2026-11-03T14:30", "2026-11-03T20:00", "2026-11-04T09:29:59", "2026-11-04T09:30"]:
         now = datetime.fromisoformat(value).replace(tzinfo=ET)
         monkeypatch.setattr(topbot_depth.feed, "snapshot", lambda *a, **kw: observation(now))
-        reopened = now.hour == 18
+        reopened = now.hour == 9 and now.minute == 30
         result = runtime._process_run(run_id=1, now=now, startup_recovery=False,
                                      blocked_accounts=set(), probe_provider=False, probed_users=set())
         assert result["evaluated"] is reopened

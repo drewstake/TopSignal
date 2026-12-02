@@ -80,6 +80,10 @@ class _RejectRedirectHandler(request.HTTPRedirectHandler):
         return None
 
 
+class OrderWindowClosed(ProjectXClientError):
+    """The order was withheld locally before HTTP dispatch."""
+
+
 def _open_projectx_request(req, *, timeout, deadline):
     return request.build_opener(
         DeadlineHTTPHandler(deadline), DeadlineHTTPSHandler(deadline), _RejectRedirectHandler(),
@@ -355,6 +359,7 @@ class ProjectXClient:
         custom_tag: str | None = None,
         stop_loss_bracket: dict[str, Any] | None = None,
         take_profit_bracket: dict[str, Any] | None = None,
+        submit_before: datetime | None = None,
     ) -> dict[str, Any]:
         validated_order_type = _validate_projectx_order_type(order_type)
         validated_side = _validate_projectx_order_side(side)
@@ -383,7 +388,8 @@ class ProjectXClient:
         if take_profit_bracket is not None:
             payload["takeProfitBracket"] = _signed_bracket(take_profit_bracket, direction)
 
-        data = self._request("POST", "/api/Order/place", payload=payload, with_auth=True)
+        options = {"submit_before": submit_before} if submit_before is not None else {}
+        data = self._request("POST", "/api/Order/place", payload=payload, with_auth=True, **options)
         order_id = _string_or_none(_first_value(data, ["orderId", "id"])) if isinstance(data, dict) else None
         return {
             "order_id": order_id,
@@ -782,16 +788,20 @@ class ProjectXClient:
         *,
         payload: dict[str, Any] | None = None,
         with_auth: bool,
+        submit_before: datetime | None = None,
     ) -> Any:
         # Authentication and the one permitted explicit-401 retry share the
         # original budget. Never retry an uncertain broker mutation.
         with RequestDeadline(self.timeout_seconds) as deadline:
+            options = dict(payload=payload, with_auth=with_auth, deadline=deadline)
+            if submit_before is not None:
+                options["submit_before"] = submit_before
             try:
-                return self._request_once(method, path, payload=payload, with_auth=with_auth, deadline=deadline)
+                return self._request_once(method, path, **options)
             except ProjectXClientError as exc:
                 if with_auth and exc.status_code == 401 and not exc.submission_outcome_unknown:
                     _clear_token_cache(self._token_cache_key(), deadline=deadline)
-                    return self._request_once(method, path, payload=payload, with_auth=with_auth, deadline=deadline)
+                    return self._request_once(method, path, **options)
                 raise
 
     def _request_once(
@@ -802,10 +812,12 @@ class ProjectXClient:
         payload: dict[str, Any] | None = None,
         with_auth: bool,
         deadline: RequestDeadline | None = None,
+        submit_before: datetime | None = None,
     ) -> Any:
         if deadline is None:
             with RequestDeadline(self.timeout_seconds) as owned_deadline:
-                return self._request_once(method, path, payload=payload, with_auth=with_auth, deadline=owned_deadline)
+                return self._request_once(method, path, payload=payload, with_auth=with_auth,
+                                          deadline=owned_deadline, submit_before=submit_before)
         try:
             deadline.remaining()
         except TimeoutError as exc:
@@ -828,6 +840,8 @@ class ProjectXClient:
         except TimeoutError as exc:
             # In particular, an authentication timeout must not dispatch an order.
             raise _request_timeout() from exc
+        if submit_before is not None and datetime.now(timezone.utc) >= submit_before:
+            raise OrderWindowClosed("The entry window closed before broker dispatch.")
         try:
             with _open_projectx_request(req, timeout=remaining, deadline=deadline) as response:
                 raw_bytes = response.read(_MAX_RESPONSE_BYTES + 1)

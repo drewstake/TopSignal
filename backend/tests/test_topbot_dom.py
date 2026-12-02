@@ -9,6 +9,7 @@ import pytest
 from app.services import topbot_strategy as strategy, bot_service
 from app.services.topbot_depth import DepthState, feed
 from app.services.topbot_runner import desired_stop, runner_plan, finalize, manage
+from app.services.topbot_session import runner_window
 from app.services.topbot_time_exit import process_time_exit
 from test_bot_execution_safety import USER_A, CONTRACT_ID, RecordingClient, _add_account_and_config, db_session, open_exchange_session
 from test_topbot_time_exit import lease
@@ -146,7 +147,8 @@ def _arm_dom(db_session, monkeypatch, policy=None):
     now = datetime.now(timezone.utc)
     # These runner/order tests hold the session open independently of wall time.
     # The real cutoff and overnight behavior are covered by the risk-gate tests below.
-    monkeypatch.setattr("app.services.topbot_session.flat_deadline", lambda *a, **kw: now + timedelta(hours=1))
+    monkeypatch.setattr("app.services.topbot_session.runner_window",
+                        lambda *a, **kw: (now - timedelta(hours=1), now + timedelta(hours=1)))
     monkeypatch.setattr("app.services.topbot_session.futures_session_is_open", lambda *a, **kw: True)
     observed = observation(now, .2 if policy == "following_bid" else -.2)
     observed.update(bid_levels=99, ask_levels=99)
@@ -258,20 +260,57 @@ def test_uninterrupted_signal_reaches_broker_once(dom_entry):
     assert evidence["dispatch"]["failed_checks"] == []
     assert evidence["dispatch"]["episode_at"] == evidence["signal"]["episode_at"]
     assert len(client.place_order_calls) == 1
+    assert client.place_order_calls[0]["submit_before"] == datetime.fromisoformat(result.order_attempt.raw_request["timeExit"]["deadline"])
+
+
+def test_entry_withheld_after_cutoff_keeps_run_armed(db_session, monkeypatch, open_exchange_session):
+    from app.services.projectx_client import OrderWindowClosed
+    armed, client, token, _ = _arm_dom(db_session, monkeypatch)
+    client.order_error = OrderWindowClosed("The entry window closed during authentication.")
+    result = bot_service.evaluate_bot_config(db_session, user_id=USER_A, config=armed.config, account=None,
+        client=client, run=armed.run, dry_run=False, confirm_live_order_routing=True, worker_lease_token=token)
+    assert result.order_attempt.status == "blocked"
+    assert result.config.enabled and result.run.status == "running"
+    assert [event.code for event in result.risk_events] == ["outside_session"]
+    assert result.order_attempt.raw_request["entryEvidence"]["dispatch"]["failed_checks"] == ["outside_session"]
+
+
+@pytest.mark.parametrize("prepared_hour,cutoff_hour,cutoff_minute", [(15, 19, 30), (6, 6, 0)])
+def test_legacy_runner_closes_owned_position_at_new_cutoff(db_session, dom_entry, monkeypatch,
+                                                         prepared_hour, cutoff_hour, cutoff_minute):
+    result, client, token = dom_entry
+    entry = result.order_attempt
+    prepared = datetime(2026, 12, 2, prepared_hour, tzinfo=timezone.utc)
+    cutoff = prepared.replace(hour=cutoff_hour, minute=cutoff_minute)
+    old_plan = {**entry.raw_request["timeExit"], "prepared_at": prepared.isoformat(),
+                "deadline": prepared.replace(hour=21, minute=8).isoformat()}
+    entry.raw_request = {**entry.raw_request, "timeExit": old_plan}
+    db_session.commit()
+    monkeypatch.setattr("app.services.topbot_session.runner_window", runner_window)
+    client.positions = [dict(account_id=9001, contract_id=CONTRACT_ID, signed_size=1)]
+    client.open_orders = [dict(order_id="123", account_id=9001, contract_id=CONTRACT_ID, order_type=4,
+        side=1, status=1, parent_order_id=entry.provider_order_id, size=1, raw_payload={"stopPrice": 19975})]
+    process_time_exit(db_session, entry_id=entry.id, client=client, worker_lease_token=token, now=cutoff)
+    plan = entry.raw_request["timeExit"]
+    assert datetime.fromisoformat(plan["deadline"]) == cutoff
+    assert plan["runner_exit_reason"] == "session_cutoff"
+    assert client.close_position_calls == [dict(account_id=9001, contract_id=CONTRACT_ID)]
+    assert not client.positions and not client.open_orders
 
 
 @pytest.mark.parametrize("value,expected", [
-    ("2026-11-01T18:00", None),  # Sunday reopen after DST changes.
-    ("2026-11-02T02:00", None),
+    ("2026-11-01T18:00", "outside_session"),
+    ("2026-11-02T02:00", "outside_session"),
+    ("2026-11-02T09:29:59", "outside_session"),
+    ("2026-11-02T09:30", None),
     ("2026-11-02T09:34", None),
-    ("2026-11-02T15:31", None),
-    ("2026-11-02T16:07:59", None),
-    ("2026-11-02T16:08", "entry_too_close_to_session_close"),
-    ("2026-11-02T16:45", "entry_too_close_to_session_close"),
+    ("2026-11-02T14:29:59", None),
+    ("2026-11-02T14:30", "outside_session"),
+    ("2026-11-02T16:45", "outside_session"),
     ("2026-11-02T17:30", "exchange_session_closed"),
-    ("2026-11-02T18:00", None),
+    ("2026-11-02T18:00", "outside_session"),
     ("2026-11-26T12:57:59", None),
-    ("2026-11-26T12:58", "entry_too_close_to_session_close"),
+    ("2026-11-26T12:58", "outside_session"),
     ("2026-11-07T10:00", "exchange_session_closed"),
 ])
 def test_dom_entry_session_risk_gate(db_session, monkeypatch, value, expected):
@@ -281,8 +320,8 @@ def test_dom_entry_session_risk_gate(db_session, monkeypatch, value, expected):
     account, config = _add_account_and_config(db_session)
     config.strategy_type = "topbot_adaptive"
     config.strategy_params = dict(strategy.DEFAULTS)
-    # Previously saved daytime hours must not restrict the DOM model either.
-    config.trading_start_time, config.trading_end_time = "09:35", "15:30"
+    # Existing configurations still contain the former overnight preset.
+    config.trading_start_time, config.trading_end_time = "00:00", "23:59"
     observed = observation(now, -.2)
     monkeypatch.setattr(feed, "snapshot", lambda *a, **kw: observed)
     monkeypatch.setattr(bot_service, "futures_session_is_open", futures_session_is_open)

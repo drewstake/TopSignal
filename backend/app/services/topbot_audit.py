@@ -13,6 +13,8 @@ import sqlite3
 from uuid import uuid4
 from time import perf_counter, monotonic_ns
 
+from .projectx_client import OrderWindowClosed
+
 
 def location(owner):
     from .databento_cache import default_cache_root
@@ -130,6 +132,13 @@ class AuditedClient:
                               "intent_audit_ms": round(audit_ms, 3)}
             try:
                 response = target(**kwargs)
+            except OrderWindowClosed:
+                self.last_call = None
+                self.last_entry_check = {**(self.last_entry_check or {}), "failed_checks": ["outside_session"],
+                                         "checked_at": datetime.now(timezone.utc).isoformat()}
+                record(**self.context, kind="broker_request_withheld", operation=operation,
+                       action=name, dispatch_check=self.last_entry_check)
+                raise
             except Exception as exc:
                 self.last_call.update(completed_at=datetime.now(timezone.utc).isoformat(),
                                       request_duration_ms=round((perf_counter()-started)*1000, 3))

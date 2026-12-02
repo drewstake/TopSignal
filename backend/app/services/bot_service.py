@@ -11510,7 +11510,7 @@ def evaluate_risk_gates(
         if boundary:
             additional_blocks.append(RiskBlock(
                 code=boundary,
-                message="New entries pause at TopBot's daily flatten cutoff until the next trading session.",
+                message="TopBot trades from 9:30 a.m. to 2:30 p.m. New York time, with an earlier cutoff on exchange early closes.",
             ))
         signal_depth = (decision.raw_payload or {}).get("depth_entry", {}) if decision is not None else {}
         latest_candle_age_seconds = (now-utc(depth["observed_at"])).total_seconds() if depth.get("ready") else None
@@ -13083,8 +13083,10 @@ def _create_order_attempt(
 
 
 def _submit_order_attempt(*, client: ProjectXClient, order_attempt: BotOrderAttempt, decision=None) -> None:
+    from .projectx_client import OrderWindowClosed
     from .topbot_audit import EntrySignalExpired, client_for
     request_payload = order_attempt.raw_request or {}
+    submission_options = {}
     if isinstance(request_payload.get("timeExit", {}).get("runner"), dict):
         from .topbot_depth import feed
         from .topbot_strategy import entry_recheck_failures, normalize_params
@@ -13097,11 +13099,14 @@ def _submit_order_attempt(*, client: ProjectXClient, order_attempt: BotOrderAtte
             evidence["pre_submit"] = {"ready": False, "error_type": type(exc).__name__}
         request_payload = {**request_payload, "entryEvidence": evidence}
         order_attempt.raw_request = request_payload
+        submission_options["submit_before"] = _as_utc(datetime.fromisoformat(request_payload["timeExit"]["deadline"]))
         def check_at_dispatch():
             rules = request_payload["strategySnapshot"]["rules"]["entry"]
             depth = feed.snapshot(order_attempt.user_id, order_attempt.contract_id)
             signal_episode = evidence["signal"]["episode_at"]
             failures = entry_recheck_failures(depth, signal_episode, order_attempt.side, normalize_params(rules))
+            if datetime.now(timezone.utc) >= submission_options["submit_before"]:
+                failures.append("outside_session")
             check = {key: depth.get(key) for key in ("checked_at", "observed_at", "ready", "episode_at",
                                                       "imbalance", "persistence_seconds", "bid", "ask")}
             ref = depth.get("evidence") or {}
@@ -13132,6 +13137,7 @@ def _submit_order_attempt(*, client: ProjectXClient, order_attempt: BotOrderAtte
             custom_tag=str(request_payload.get("customTag")) if request_payload.get("customTag") else None,
             stop_loss_bracket=request_payload.get("stopLossBracket"),
             take_profit_bracket=request_payload.get("takeProfitBracket"),
+            **submission_options,
         )
         provider_order_id = _normalized_optional_text(response.get("order_id"))
         if provider_order_id is None:
@@ -13145,8 +13151,11 @@ def _submit_order_attempt(*, client: ProjectXClient, order_attempt: BotOrderAtte
         order_attempt.provider_order_id = provider_order_id
         order_attempt.rejection_reason = None
         order_attempt.raw_response = response.get("raw_payload")
-    except EntrySignalExpired as exc:
+    except (EntrySignalExpired, OrderWindowClosed) as exc:
         order_attempt.status = "blocked"
+        if isinstance(exc, OrderWindowClosed) or "outside_session" in client.last_entry_check["failed_checks"]:
+            raise _ProviderMutationBlocked(RiskBlock(code="outside_session",
+                message="TopBot's entry window closed before broker dispatch.")) from exc
         raise _ProviderMutationBlocked(RiskBlock(code="dom_signal_expired",
             message=f"Depth signal expired before broker dispatch: {exc}.")) from exc
     except Exception as exc:

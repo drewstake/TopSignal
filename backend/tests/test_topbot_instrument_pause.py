@@ -62,7 +62,8 @@ def active_bot(db_session, monkeypatch):
     monkeypatch.setattr("app.services.projectx_accounts.datetime", Clock)
     monkeypatch.setattr(feed, "ensure", lambda *a, **kw: None)
     monkeypatch.setattr("app.services.topbot_session.futures_session_is_open", lambda *a, **kw: True)
-    monkeypatch.setattr("app.services.topbot_session.flat_deadline", lambda *a, **kw: clock.now + timedelta(hours=1))
+    monkeypatch.setattr("app.services.topbot_session.runner_window",
+                        lambda *a, **kw: (clock.now - timedelta(hours=1), clock.now + timedelta(hours=1)))
     depth = observation(clock.now, -.2)
     monkeypatch.setattr(feed, "snapshot", lambda *a, **kw: depth)
     account, config = _add_account_and_config(db_session, enabled=False, execution_mode="live")

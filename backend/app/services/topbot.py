@@ -18,6 +18,7 @@ from .bot_service import (
     update_bot_config,
 )
 from .projectx_client import ProjectXClient
+from .topbot_session import RUNNER_CLOSE, RUNNER_OPEN
 from .topbot_strategy import normalize_params, require_configured
 
 
@@ -36,8 +37,8 @@ TOPBOT_SETTINGS = {
     "max_open_position": 1,
     "max_trades_per_day": 4,
     "allowed_contracts": ["MNQ", "F.US.MNQ"],
-    "trading_start_time": "00:00",
-    "trading_end_time": "23:59",
+    "trading_start_time": RUNNER_OPEN.isoformat(timespec="minutes"),
+    "trading_end_time": RUNNER_CLOSE.isoformat(timespec="minutes"),
     "cooldown_seconds": 60,
     "max_data_staleness_seconds": 2,
     "allow_market_depth": True,

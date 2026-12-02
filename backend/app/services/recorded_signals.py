@@ -16,7 +16,7 @@ from .databento_cache import default_cache_root
 from .imbalance_study import ET, HORIZONS, batch_before, directory
 from .topbot_depth import DepthState, utc
 from .topbot_replay_index import Capture
-from .topbot_session import flat_deadline, runner_entry_boundary_reason
+from .topbot_session import CLOSE_BUFFER, flat_deadline
 
 TICK = 0.25
 POINT_VALUE = 2
@@ -171,9 +171,10 @@ def _quotes(cap, anchor, gap_at, start, cutoff):
 
 def _run(cap, anchor, gap_at, brackets, direction, quantity, timed, result):
     start = datetime.fromtimestamp(anchor["at"], timezone.utc)
-    if runner_entry_boundary_reason(start):
+    exchange_deadline = flat_deadline(start)
+    if start >= exchange_deadline - CLOSE_BUFFER:
         return "Past session entry cutoff"
-    cutoff = min(start + timedelta(hours=2), flat_deadline(start))
+    cutoff = min(start + timedelta(hours=2), exchange_deadline)
     sign = anchor["side"] if direction == "contrarian" else -anchor["side"]
     try:
         for now, book, bid, ask in _quotes(cap, anchor, gap_at, start, cutoff):

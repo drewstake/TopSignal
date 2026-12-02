@@ -25,7 +25,8 @@ def setup(session_factory, tmp_path, monkeypatch, open_exchange_session):
         monkeypatch.setenv(name, "true")
     monkeypatch.setattr(bot_service, "running_under_tests", lambda: False)
     monkeypatch.setattr("app.services.topbot_session.futures_session_is_open", lambda *a, **kw: True)
-    monkeypatch.setattr("app.services.topbot_session.flat_deadline", lambda *a, **kw: now+timedelta(hours=2))
+    monkeypatch.setattr("app.services.topbot_session.runner_window",
+                        lambda *a, **kw: (now - timedelta(hours=1), now + timedelta(hours=2)))
     _seed_run(session_factory, account_id=ACCOUNT, dry_run=False)
     with session_factory() as db:
         account = db.query(Account).one()
@@ -187,8 +188,8 @@ def test_overlapping_episodes_and_durable_dedup(setup):
 def test_configured_other_exits_continue_after_block_clears(setup, session_factory, monkeypatch, mode):
     now,_,quote,tick,replay,_ = setup
     if mode == "session":
-        monkeypatch.setattr("app.services.topbot_session.flat_deadline",
-                            lambda *a, **kw: now+timedelta(minutes=2,seconds=1))
+        monkeypatch.setattr("app.services.topbot_session.runner_window",
+                            lambda *a, **kw: (now - timedelta(hours=1), now + timedelta(seconds=1)))
     else:
         with session_factory() as db:
             config = db.get(BotConfig,1)

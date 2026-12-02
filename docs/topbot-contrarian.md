@@ -15,12 +15,11 @@ observed book is not claimed to be a certified complete exchange snapshot.
 Unchanged qualifying episodes use a stable order-idempotency key. A later entry
 requires a new qualifying episode; the previous position must reconcile flat.
 
-One MNQ contract only. Entries are eligible throughout all open trading sessions,
-including overnight; the saved window is 00:00–23:59 New York. The DOM execution
-path already bypassed the old 09:35–15:30 preset, which was misleading in the UI.
-New entries pause at the runner's daily flatten cutoff (normally 16:08 New York,
-earlier on early closes) until the next session opens, normally at 18:00 New York
-on Sunday through Thursday. During this pause the worker stays armed without
+TopBot can open MNQ positions from 9:30 a.m. until 2:30 p.m. New York time on
+open trading days. It uses the same local hours during daylight and standard
+time. An earlier exchange close moves the cutoff to two minutes before that
+close. The worker and broker submission path enforce the window for existing
+and new runs. Outside the window the worker stays armed without
 generating or consuming entry signals, so scheduled downtime does not produce
 blocked BUY/SELL activity. Direct strategy evaluations return HOLD. Weekend and
 holiday closures still apply, and position management continues. Exchange closure checks,
@@ -43,8 +42,8 @@ every market tick. Favorable excursions are sampled from the independent live
 stream between cycles. The last broker-confirmed stop remains if the worker
 disconnects, but tightening requires the worker. High-water state is persisted
 on management cycles; gaps/restarts may miss intervening extremes. Stop new
-entries does not stop management of existing obligations. Flatten at the
-existing session deadline (normally 16:08 New York, earlier on early closes).
+entries does not stop management of existing obligations. At the entry cutoff,
+the worker starts a verified close of any position TopBot still owns.
 There is no minimum holding time and no five-minute forced exit.
 
 Practice auto-resume is an account-scoped opt-in (`practice_auto_resume` in the
@@ -83,7 +82,7 @@ does not reconstruct unobserved earlier peaks.
 
 The triggered stop survives Stop/Start, configuration changes,
 SQL rollbacks, and worker restarts. They reset at the existing **18:00 New York**
-trading-day rollover, after which an enabled run may trade again. An unfinished
+trading-day rollover. An enabled run can enter again when its trading window opens. An unfinished
 close retains its exit intent across that rollover and is reconciled/retried
 before new entries. Stopping a run manually still requires starting it again.
 

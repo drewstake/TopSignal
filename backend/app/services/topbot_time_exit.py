@@ -68,6 +68,13 @@ def process_time_exit(db, *, entry_id, client, worker_lease_token, now=None):
     is_runner = isinstance(plan.get("runner"), dict)
     if is_runner:
         from .topbot_audit import record, scope, client_for
+        from .topbot_session import runner_window
+        # Pending older plans may still carry the former overnight schedule.
+        prepared = service._as_utc(datetime.fromisoformat(plan["prepared_at"]))
+        opens, closes = runner_window(prepared, symbol=entry.contract_id)
+        cutoff = prepared if prepared < opens else closes
+        if cutoff < service._as_utc(datetime.fromisoformat(plan["deadline"])):
+            plan["deadline"] = cutoff.isoformat()
         client = client_for(client, entry, reason="Position protection, reconciliation, or session exit")
         record(**scope(entry), kind="management_check", entry_status=entry.status, deadline=plan["deadline"])
 

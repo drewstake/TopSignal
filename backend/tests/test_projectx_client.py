@@ -126,6 +126,40 @@ def test_oversized_or_invalid_utf8_submission_response_stays_ambiguous(monkeypat
     assert exc_info.value.submission_outcome_unknown is True
 
 
+@pytest.mark.parametrize("retry", [False, True])
+def test_entry_deadline_checked_after_authentication_on_each_dispatch(monkeypatch, retry):
+    from app.services import projectx_client as broker
+
+    cutoff = datetime(2026, 12, 2, 19, 30, tzinfo=timezone.utc)
+    current = cutoff - timedelta(seconds=1)
+    calls = []
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return current
+
+    def authenticate(**kwargs):
+        nonlocal current
+        if not retry or calls:
+            current = cutoff
+        return "fixture"
+
+    def send(req, **kwargs):
+        calls.append(current)
+        assert retry and len(calls) == 1
+        raise error.HTTPError(req.full_url, 401, "Unauthorized", {}, BytesIO(b"{}"))
+
+    client = ProjectXClient(base_url="https://example.test", username="fixture", api_key="fixture")
+    monkeypatch.setattr(broker, "datetime", Clock)
+    monkeypatch.setattr(client, "_get_access_token", authenticate)
+    monkeypatch.setattr(broker, "_open_projectx_request", send)
+    with pytest.raises(broker.OrderWindowClosed) as exc:
+        client.place_order(account_id=1, contract_id="MNQ", order_type=2, side=0, size=1, submit_before=cutoff)
+    assert not exc.value.submission_outcome_unknown
+    assert calls == ([cutoff - timedelta(seconds=1)] if retry else [])
+
+
 def test_interrupted_submission_response_stays_ambiguous(monkeypatch):
     import app.services.projectx_client as client_module
     from http.client import IncompleteRead

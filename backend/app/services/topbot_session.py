@@ -6,6 +6,8 @@ from .trading_day import TRADING_TZ, as_utc, futures_holiday_schedule, futures_s
 HORIZON = timedelta(minutes=15)
 CLOSE_BUFFER = timedelta(minutes=2)
 TOPSTEP_FLAT_TIME = time(16, 10)  # Topstep terms: 15:10 America/Chicago.
+RUNNER_OPEN = time(9, 30)
+RUNNER_CLOSE = time(14, 30)
 
 
 def flat_deadline(now: datetime, *, symbol: str = "MNQ") -> datetime:
@@ -17,14 +19,19 @@ def flat_deadline(now: datetime, *, symbol: str = "MNQ") -> datetime:
     return datetime.combine(day, min(close, TOPSTEP_FLAT_TIME), TRADING_TZ).astimezone(timezone.utc)
 
 
-def runner_entry_boundary_reason(now: datetime, *, symbol: str = "MNQ") -> str | None:
-    """Allow overnight entries, but never open a runner already due to flatten.
+def runner_window(now: datetime, *, symbol: str = "MNQ") -> tuple[datetime, datetime]:
+    """Return today's New York entry window and flatten cutoff in UTC."""
+    day = as_utc(now).astimezone(TRADING_TZ).date()
+    opens = datetime.combine(day, RUNNER_OPEN, TRADING_TZ).astimezone(timezone.utc)
+    closes = datetime.combine(day, RUNNER_CLOSE, TRADING_TZ).astimezone(timezone.utc)
+    return opens, min(closes, flat_deadline(now, symbol=symbol) - CLOSE_BUFFER)
 
-    Exchange closures are checked independently by the common risk gate. The
-    runner has no fixed holding horizon or regular-hours research restriction.
-    """
-    if as_utc(now) >= flat_deadline(now, symbol=symbol) - CLOSE_BUFFER:
-        return "entry_too_close_to_session_close"
+
+def runner_entry_boundary_reason(now: datetime, *, symbol: str = "MNQ") -> str | None:
+    now = as_utc(now)
+    opens, closes = runner_window(now, symbol=symbol)
+    if not opens <= now < closes:
+        return "outside_session"
     return None
 
 
