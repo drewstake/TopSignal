@@ -8,10 +8,11 @@ const { promisify } = require('node:util');
 const test = require('node:test');
 const run = promisify(execFile);
 const root = path.resolve(__dirname, '..');
-const extract = `
-$syntax = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $env:TOPSIGNAL_TEST_ROOT 'scripts/maintain-host-connection.ps1'), [ref]$null, [ref]$null)
+const functionsFrom = (filename) => `
+$syntax = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $env:TOPSIGNAL_TEST_ROOT 'scripts/${filename}'), [ref]$null, [ref]$null)
 foreach ($fn in $syntax.FindAll({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst]}, $false)) { Invoke-Expression $fn.Extent.Text }
 `;
+const extract = functionsFrom('maintain-host-connection.ps1');
 
 async function powershell(t, source) {
   if (process.platform !== 'win32') { t.skip('Windows fixture'); return; }
@@ -32,7 +33,7 @@ async function powershell(t, source) {
 
 test('connection scripts parse and retry delays stay bounded', async (t) => {
   await powershell(t, `${extract}
-foreach ($file in @('maintain-host-connection.ps1','install-host-connection-task.ps1','host-connection-job.ps1','build-host-connection-launcher.ps1')) {
+foreach ($file in @('maintain-host-connection.ps1','install-host-connection-task.ps1','host-connection-job.ps1')) {
   $errors=$null
   [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $env:TOPSIGNAL_TEST_ROOT "scripts/$file"), [ref]$null, [ref]$errors) | Out-Null
   if ($errors.Count) { throw ($errors | Out-String) }
@@ -47,19 +48,27 @@ if (-not $rejected) { throw 'Ambiguous quoting accepted' }
 });
 
 test('scheduled-task launcher starts PowerShell without a console and returns its exit code', async (t) => {
-  await powershell(t, `
-$launcher = & (Join-Path $env:TOPSIGNAL_TEST_ROOT 'scripts/build-host-connection-launcher.ps1') -OutputDirectory $env:TOPSIGNAL_TEST_DIR
-$bytes = [IO.File]::ReadAllBytes($launcher)
+  await powershell(t, `${functionsFrom('install-host-connection-task.ps1')}
+$install = Join-Path $env:TOPSIGNAL_TEST_DIR 'installed connection'
+$key = Join-Path $env:TOPSIGNAL_TEST_DIR 'fixture key'
+New-Item -Path $install -ItemType Directory | Out-Null
+Copy-Item (Join-Path $env:TOPSIGNAL_TEST_ROOT 'scripts/host-connection-launcher.py') -Destination $install
+$installedAction = New-HostConnectionAction $install 'fixture@localhost' $key 5011 5012 6011 6012
+$bytes = [IO.File]::ReadAllBytes($installedAction.Execute)
 $peOffset = [BitConverter]::ToInt32($bytes, 60)
 if ([BitConverter]::ToUInt16($bytes, $peOffset + 24 + 68) -ne 2) { throw 'Launcher is not a Windows GUI executable' }
-$fixture = Join-Path $env:TOPSIGNAL_TEST_DIR 'console fixture.ps1'
+$fixture = Join-Path $install 'maintain-host-connection.ps1'
 $result = Join-Path $env:TOPSIGNAL_TEST_DIR 'console-result.txt'
 Set-Content -LiteralPath $fixture -Value @'
+param($RemoteTarget, $KeyPath, $LogPath, $FrontendPort, $ApiPort, $RemoteFrontendPort, $RemoteApiPort)
+$ErrorActionPreference = 'Stop'
+if ($RemoteTarget -ne 'fixture@localhost' -or $KeyPath -ne (Join-Path $env:TOPSIGNAL_TEST_DIR 'fixture key') -or $LogPath -ne (Join-Path $PSScriptRoot 'peteamdpc-host-connection.log')) { throw 'Connection arguments were lost' }
+if ("$FrontendPort,$ApiPort,$RemoteFrontendPort,$RemoteApiPort" -ne '5011,5012,6011,6012') { throw 'Port arguments were lost' }
 Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class ConsoleProbe { [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow(); }'
 [IO.File]::WriteAllText((Join-Path $env:TOPSIGNAL_TEST_DIR 'console-result.txt'), [ConsoleProbe]::GetConsoleWindow().ToInt64().ToString())
 exit 37
 '@
-$info = [Diagnostics.ProcessStartInfo]::new($launcher, ('-NoProfile -NonInteractive -File "' + $fixture + '"'))
+$info = [Diagnostics.ProcessStartInfo]::new($installedAction.Execute, $installedAction.Arguments)
 $info.UseShellExecute = $false
 # Do not suppress the outer process's console: the executable itself must do so.
 $info.CreateNoWindow = $false

@@ -62,7 +62,8 @@ for evidence, limitations, activation state, and rollback.
 
 ## Install or repair the viewing-PC connection
 
-Run as the Windows user who owns the existing SSH key:
+Install the signed Windows distribution of Python 3 with `pythonw.exe` on
+PATH. Run the installer as the Windows user who owns the existing SSH key:
 
 ```powershell
 .\scripts\install-host-connection-task.ps1 `
@@ -75,12 +76,10 @@ The installer copies the supervisor outside the checkout into the user's
 at 1 MiB. The companion `.ssh` diagnostic log uses the same bound. The helper
 `host-connection-job.ps1` must be installed beside the supervisor. A timestamped
 `.log.status.json` records the latest HTTP observation; stale timestamps are
-not current health. The installer builds a small Windows-subsystem launcher
-using the Windows .NET Framework compiler. This launcher starts PowerShell with
-`CreateNoWindow`, so Windows Terminal cannot open a window before PowerShell
-processes `-WindowStyle Hidden`. It waits for PowerShell and returns its exit code,
-preserving Task Scheduler recovery. Its executable name includes the source hash,
-so installation can update the next launch while an older instance is running.
+not current health. The installer verifies the signature on `pythonw.exe` and
+registers its absolute path with Task Scheduler. The accompanying Python script
+starts the PowerShell supervisor without a console, waits for it to finish and
+returns its exit code to Task Scheduler.
 The task runs without administrator privileges or a time limit.
 Disabling this connection task only stops automatic access from this
 PC; it does not disable the production host task.

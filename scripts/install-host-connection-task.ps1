@@ -12,18 +12,28 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+function New-HostConnectionAction($InstallPath, $RemoteTarget, $KeyPath, $FrontendPort, $ApiPort, $RemoteFrontendPort, $RemoteApiPort) {
+    $pythonw = (Get-Command pythonw.exe -CommandType Application -ErrorAction Stop).Path
+    # A Windows PowerShell child can inherit a newer shell's module search path.
+    Import-Module (Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Security/Microsoft.PowerShell.Security.psd1')
+    if ((Get-AuthenticodeSignature -LiteralPath $pythonw).Status -ne 'Valid') {
+        throw "The viewing-PC connection requires a signed installation of Python for Windows. Check $pythonw."
+    }
+    $launcherPath = Join-Path $InstallPath 'host-connection-launcher.py'
+    $logPath = Join-Path $InstallPath 'peteamdpc-host-connection.log'
+    $arguments = '-I -S "{0}" -RemoteTarget "{1}" -KeyPath "{2}" -LogPath "{3}"' -f $launcherPath, $RemoteTarget, $KeyPath, $logPath
+    $arguments += " -FrontendPort $FrontendPort -ApiPort $ApiPort -RemoteFrontendPort $RemoteFrontendPort -RemoteApiPort $RemoteApiPort"
+    New-ScheduledTaskAction -Execute $pythonw -Argument $arguments
+}
+
 $resolvedKey = (Resolve-Path -LiteralPath $KeyPath).Path
 New-Item -ItemType Directory -Path $InstallDirectory -Force | Out-Null
 $installPath = (Resolve-Path -LiteralPath $InstallDirectory).Path
-$scriptPath = Join-Path $installPath 'maintain-host-connection.ps1'
-$logPath = Join-Path $installPath 'peteamdpc-host-connection.log'
-$launcherPath = & (Join-Path $PSScriptRoot 'build-host-connection-launcher.ps1') -OutputDirectory $installPath
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'maintain-host-connection.ps1') -Destination $scriptPath -Force
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'host-connection-job.ps1') -Destination $installPath -Force
+$action = New-HostConnectionAction $installPath $RemoteTarget $resolvedKey $FrontendPort $ApiPort $RemoteFrontendPort $RemoteApiPort
+foreach ($file in 'host-connection-launcher.py', 'maintain-host-connection.ps1', 'host-connection-job.ps1') {
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination $installPath -Force
+}
 $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-$arguments = '-NoProfile -NonInteractive -WindowStyle Hidden -File "{0}" -RemoteTarget "{1}" -KeyPath "{2}" -LogPath "{3}"' -f $scriptPath, $RemoteTarget, $resolvedKey, $logPath
-$arguments += " -FrontendPort $FrontendPort -ApiPort $ApiPort -RemoteFrontendPort $RemoteFrontendPort -RemoteApiPort $RemoteApiPort"
-$action = New-ScheduledTaskAction -Execute $launcherPath -Argument $arguments
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
 # Independent fallback for a stopped task, including successful/control exits.
 # IgnoreNew makes this a watchdog for a stopped task, never a periodic restart.
