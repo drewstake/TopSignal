@@ -58,14 +58,16 @@ $bytes = [IO.File]::ReadAllBytes($installedAction.Execute)
 $peOffset = [BitConverter]::ToInt32($bytes, 60)
 if ([BitConverter]::ToUInt16($bytes, $peOffset + 24 + 68) -ne 2) { throw 'Launcher is not a Windows GUI executable' }
 $fixture = Join-Path $install 'maintain-host-connection.ps1'
-$result = Join-Path $env:TOPSIGNAL_TEST_DIR 'console-result.txt'
+$result = Join-Path $env:TOPSIGNAL_TEST_DIR 'console-result.json'
 Set-Content -LiteralPath $fixture -Value @'
 param($RemoteTarget, $KeyPath, $LogPath, $FrontendPort, $ApiPort, $RemoteFrontendPort, $RemoteApiPort)
 $ErrorActionPreference = 'Stop'
-if ($RemoteTarget -ne 'fixture@localhost' -or $KeyPath -ne (Join-Path $env:TOPSIGNAL_TEST_DIR 'fixture key') -or $LogPath -ne (Join-Path $PSScriptRoot 'peteamdpc-host-connection.log')) { throw 'Connection arguments were lost' }
-if ("$FrontendPort,$ApiPort,$RemoteFrontendPort,$RemoteApiPort" -ne '5011,5012,6011,6012') { throw 'Port arguments were lost' }
 Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class ConsoleProbe { [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow(); }'
-[IO.File]::WriteAllText((Join-Path $env:TOPSIGNAL_TEST_DIR 'console-result.txt'), [ConsoleProbe]::GetConsoleWindow().ToInt64().ToString())
+@{
+  window = [ConsoleProbe]::GetConsoleWindow().ToInt64()
+  target = $RemoteTarget; key = $KeyPath; log = $LogPath
+  ports = @($FrontendPort, $ApiPort, $RemoteFrontendPort, $RemoteApiPort)
+} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $env:TOPSIGNAL_TEST_DIR 'console-result.json')
 exit 37
 '@
 $info = [Diagnostics.ProcessStartInfo]::new($installedAction.Execute, $installedAction.Arguments)
@@ -75,8 +77,11 @@ $info.CreateNoWindow = $false
 $child = [Diagnostics.Process]::Start($info)
 try {
   if (-not $child.WaitForExit(10000)) { $child.Kill(); throw 'Launcher failed to exit with its child' }
-  if ($child.ExitCode -ne 37) { throw 'Child exit code was lost' }
-  if ((Get-Content -LiteralPath $result -Raw) -ne '0') { throw 'PowerShell acquired a console' }
+  if ($child.ExitCode -ne 37) { throw "Expected exit 37, received $($child.ExitCode)" }
+  $observed = Get-Content -LiteralPath $result -Raw | ConvertFrom-Json
+  if ($observed.window -ne 0) { throw 'PowerShell acquired a console' }
+  if ($observed.target -ne 'fixture@localhost' -or $observed.key -ne $key -or $observed.log -ne (Join-Path $install 'peteamdpc-host-connection.log')) { throw 'Connection arguments were lost' }
+  if (($observed.ports -join ',') -ne '5011,5012,6011,6012') { throw 'Port arguments were lost' }
 } finally { $child.Dispose() }
 `);
 });
