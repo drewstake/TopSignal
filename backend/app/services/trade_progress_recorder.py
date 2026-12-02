@@ -11,6 +11,7 @@ from time import monotonic
 
 from . import trade_progress_store as store
 from .trade_progress import ProgressEngine
+from .projectx_hubs import ProjectXHubRunner
 
 logger = logging.getLogger(__name__)
 
@@ -104,9 +105,23 @@ class RecordingTracker:
         self.worker.submit("position", dict(payload))
 
 
+class AccountRecordingHub(ProjectXHubRunner):
+    """Some user events supply the account as a separate SignalR argument."""
+    def _dispatch_signalr_invocation(self,stream_kind,frame):
+        args=frame.get("arguments")
+        target=str(frame.get("target","")).casefold()
+        if (stream_kind=="user" and target in {"gatewayusertrade","gatewayuserorder","gatewayuserposition"}
+                and isinstance(args,list) and len(args)==2 and isinstance(args[1],dict)):
+            account,payload=args
+            if isinstance(account,(str,int)) and not isinstance(account,bool):
+                if str(account)!=str(self._account_id) or str(payload.get("accountId",account))!=str(account):
+                    return
+                frame=dict(frame,arguments=[dict(payload,accountId=self._account_id)])
+        super()._dispatch_signalr_invocation(stream_kind,frame)
+
+
 class AccountRecorder:
     def __init__(self, owner, account, points, client_factory, *, market=None, committer=None):
-        from .projectx_hubs import ProjectXHubRunner
         from .projectx_streaming_runtime import StreamingRuntime
         self.owner, self.account, self.points = owner, account, points
         self.client_factory = client_factory
@@ -133,7 +148,7 @@ class AccountRecorder:
             last_successful_write=None, last_snapshot_success=None)
         self.seen_connections = set()
         self.tracker = RecordingTracker(self)
-        self.runtime = StreamingRuntime(tracker=self.tracker, runner=ProjectXHubRunner(
+        self.runtime = StreamingRuntime(tracker=self.tracker, runner=AccountRecordingHub(
             tracker=self.tracker, client_factory=client_factory, user_id=owner, account_id=account,
             market_hub_url="" if market else "https://rtc.topstepx.com/hubs/market", track_positions=True,
             on_connection=self.connection,
@@ -342,7 +357,6 @@ class SharedRecorderMarket:
     valuation stream for the separate depth/exit-study experiment evidence.
     """
     def __init__(self, owner, client_factory):
-        from .projectx_hubs import ProjectXHubRunner
         from .projectx_streaming_runtime import StreamingRuntime
         self.owner = owner
         self.books = {}

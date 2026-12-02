@@ -4126,8 +4126,8 @@ def put_recording_plan(account_id: int, plan: EntryPlan, db: Session = Depends(g
     if account.trade_data_source != "projectx":
         raise HTTPException(status_code=409, detail="Recording requires a connected ProjectX account.")
     try:
-        from .services.instruments import build_point_value_lookup,load_instrument_specs,recording_point_value
-        point_value=recording_point_value(symbol=None,contract_id=plan.contract,
+        from .services.instruments import build_point_value_lookup,load_instrument_specs
+        point_value=capture.recording_point_value(symbol=None,contract_id=plan.contract,
             point_value_by_symbol=build_point_value_lookup(load_instrument_specs(db)))
         return capture.save_plan(owner,account_id,plan,point_value)
     except ValueError as exc:

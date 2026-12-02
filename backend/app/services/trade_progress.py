@@ -10,10 +10,9 @@ import math
 import uuid
 from collections import deque
 
-from .trade_capture import execution_event, user_event, write_execution_events
+from .trade_capture import execution_event, recording_point_value, user_event, write_execution_events
 
 from . import trade_progress_store as store
-from .instruments import recording_point_value
 from .streaming_pnl_tracker import parse_position_update, parse_quote_trade
 
 CADENCE = store.SAMPLE_INTERVAL_SECONDS

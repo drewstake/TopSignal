@@ -12,6 +12,17 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from . import trade_progress_store as store
 
 
+def recording_point_value(*, symbol, contract_id, point_value_by_symbol):
+    from .instruments import resolve_point_value
+
+    value = resolve_point_value(
+        symbol=symbol, contract_id=contract_id, point_value_by_symbol=point_value_by_symbol
+    )
+    if value is None and str(contract_id).upper().startswith("CON.F.US.ENQ."):
+        return point_value_by_symbol.get("NQ")
+    return value
+
+
 class EntryPlan(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False, str_strip_whitespace=True)
     decision_id: UUID
@@ -191,7 +202,7 @@ def compare_recorded_fills(owner, account, start, end, events):
         or actual[k].get("price") != observed[k].get("price")
         or actual[k].get("size") != observed[k].get("quantity")
         or str(actual[k].get("order_id")) != str(observed[k].get("order_id"))
-        or abs(actual[k]["timestamp"].timestamp()-observed[k]["ts"])>0.000001
+        or abs(actual[k]["timestamp"].timestamp() - observed[k]["ts"]) > 0.000001
         or actual[k].get("fees") != observed[k].get("fees")
         or actual[k].get("commissions") != observed[k].get("commissions")
         or actual[k].get("pnl") != observed[k].get("realized_dollars")

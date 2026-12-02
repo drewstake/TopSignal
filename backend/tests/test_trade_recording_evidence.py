@@ -4,7 +4,7 @@ from uuid import uuid4
 
 from app.services import trade_capture as capture, trade_progress_store as store
 from app.services.trade_progress import ProgressEngine
-from app.services.instruments import recording_point_value
+from app.services.trade_capture import recording_point_value
 from trade_path_evidence import historical_dollars, verified_split
 
 
@@ -162,3 +162,16 @@ def test_fill_comparison_counts_only_time_enrolled(tmp_path, monkeypatch):
         "a", 1, now - 2, now + 2, [event("before", now - 1), event("after", now + 1)]
     )
     assert result["missing_ids"] == ["after"] and result["broker"] == 1
+
+
+def test_separate_account_argument_only_reaches_its_recorder(tmp_path, monkeypatch):
+    from app.services.trade_progress_recorder import AccountRecorder
+
+    monkeypatch.setenv("TOPSIGNAL_DATABENTO_CACHE_DIR", str(tmp_path))
+    worker = AccountRecorder("owner", 1, {}, lambda: None)
+    runner = worker.runtime.runner
+    for args in [[2, {"data": {"id": 7}}], [1, {"accountId": 2, "id": 7}], [1, {"data": {"id": 7}}]]:
+        runner._dispatch_signalr_invocation("user", dict(target="gatewayusertrade", arguments=args))
+    assert worker.queue.qsize() == 1
+    kind, payload, _ = worker.queue.get_nowait()
+    assert kind == "fill" and capture.user_event(payload, 1, "trade") == {"id": 7, "accountId": 1}

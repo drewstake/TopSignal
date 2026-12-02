@@ -9,6 +9,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from hashlib import sha256
 import json
 import logging
+import math
 import shutil
 import sqlite3
 from threading import Event, Thread
@@ -125,6 +126,12 @@ An indivisible/over-budget window remains partial, never silently complete.
             ts = row['timestamp']
             if ts.tzinfo is None or not left <= ts <= right:
                 raise PartialHistory('out_of_range')
+            raw_commission = (row.get('raw_payload') or {}).get('commissions')
+            if raw_commission is not None:
+                commission = float(raw_commission)
+                if not math.isfinite(commission):
+                    raise PartialHistory('invalid_commission')
+                row = dict(row,commissions=commission)
             key = str(row['source_trade_id'])
             if key in found and found[key] != row:
                 raise PartialHistory('conflicting_pages')

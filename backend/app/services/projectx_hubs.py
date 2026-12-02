@@ -446,12 +446,6 @@ class ProjectXHubRunner:
             for argument in arguments:
                 if isinstance(argument, Mapping):
                     archived = dict(argument)
-                    if stream_kind == "user" and len(arguments)==2 and not isinstance(arguments[0],Mapping):
-                        account = _positive_int(arguments[0])
-                        if account is not None:
-                            if archived.get("accountId") is not None and _positive_int(archived["accountId"]) != account:
-                                continue
-                            archived.setdefault("accountId",account)
                     if target_name == "GatewayQuote" and arguments and isinstance(arguments[0], str):
                         archived.setdefault("contractId", arguments[0])
                     try:
@@ -487,12 +481,6 @@ class ProjectXHubRunner:
 
         for argument in arguments:
             if isinstance(argument, Mapping):
-                if stream_kind=="user" and len(arguments)==2 and not isinstance(arguments[0], Mapping):
-                    account=_positive_int(arguments[0])
-                    if account is not None:
-                        if argument.get("accountId") is not None and _positive_int(argument["accountId"])!=account:
-                            continue
-                        argument={"accountId":account,**argument}
                 self._dispatch_payload(stream_kind, argument)
 
     def _dispatch_payload(self, stream_kind: str, payload: Mapping[str, Any]) -> None:
