@@ -125,6 +125,7 @@ class OrderflowSettingsIn(BaseModel):
     daily_profit_target: float = Field(gt=0, allow_inf_nan=False)
     take_profit_points: float = Field(gt=0, multiple_of=.25, allow_inf_nan=False)
     stop_loss_points: float = Field(gt=0, multiple_of=.25, allow_inf_nan=False)
+    entry_imbalance_threshold: float | None = Field(default=None, strict=True, ge=0, le=.9)
     expected_updated_at: datetime
 
 

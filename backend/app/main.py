@@ -3002,6 +3002,8 @@ def update_orderflow_settings(bot_config_id: int, payload: OrderflowSettingsIn, 
                   "entry_contracts": payload.contracts,
                   "daily_loss_limit": payload.daily_loss_limit, "daily_pnl_limit": payload.daily_profit_target,
                   "take_profit_points": payload.take_profit_points, "initial_stop_points": payload.stop_loss_points}
+        if payload.entry_imbalance_threshold is not None:
+            params["entry_imbalance_threshold"] = payload.entry_imbalance_threshold
         row = update_bot_config(db, user_id=owner, bot_config_id=bot_config_id, payload=BotConfigUpdateIn(
             strategy_params=params, order_size=payload.contracts, max_contracts=payload.contracts,
             max_open_position=payload.contracts, max_daily_loss=payload.daily_loss_limit))

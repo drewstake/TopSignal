@@ -153,8 +153,9 @@ function TopBotDashboard({ accountId, pending, unavailable, demoMode }: {
         <TopBotThinking snapshot={matchingSnapshot} now={now}
           liveImbalance={monitor.bot?.strategy_params?.revision === "dom_contrarian_v1" && <TopBotLiveImbalance
             key={`${accountId}:${monitor.bot.id}:${monitor.bot.contract_id}`} contractId={monitor.bot.contract_id}
-            threshold={Number(monitor.bot.strategy_params.imbalance_threshold) || .1}
-            requiredSeconds={Number(monitor.bot.strategy_params.persistence_seconds) || 30}
+            threshold={monitor.bot.strategy_params.imbalance_threshold ?? .1}
+            entryThreshold={monitor.bot.strategy_params.entry_imbalance_threshold}
+            requiredSeconds={monitor.bot.strategy_params.persistence_seconds ?? 30}
             following={monitor.bot.strategy_params.imbalance_direction === "following"}
             monitor={monitor}
             enabled={!demoMode && !pending && !unavailable && accountId != null} />} />

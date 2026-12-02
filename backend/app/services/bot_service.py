@@ -13102,9 +13102,18 @@ def _submit_order_attempt(*, client: ProjectXClient, order_attempt: BotOrderAtte
         submission_options["submit_before"] = _as_utc(datetime.fromisoformat(request_payload["timeExit"]["deadline"]))
         def check_at_dispatch():
             rules = request_payload["strategySnapshot"]["rules"]["entry"]
+            params = normalize_params(rules)
             depth = feed.snapshot(order_attempt.user_id, order_attempt.contract_id)
             signal_episode = evidence["signal"]["episode_at"]
-            failures = entry_recheck_failures(depth, signal_episode, order_attempt.side, normalize_params(rules))
+            failures = entry_recheck_failures(depth, signal_episode, order_attempt.side, params,
+                                             confirm_entry_strength=True)
+            if "entry_imbalance_threshold" in params:
+                # Bind the two researched readings to the submitted plan. The fresh
+                # dispatch read above also catches a weakening book during the audit write.
+                for stage in ("signal", "pre_submit"):
+                    failed = entry_recheck_failures(evidence[stage], signal_episode, order_attempt.side,
+                                                    params, confirm_entry_strength=True)
+                    failures.extend(f"{stage}_{failure}" for failure in failed)
             if datetime.now(timezone.utc) >= submission_options["submit_before"]:
                 failures.append("outside_session")
             check = {key: depth.get(key) for key in ("checked_at", "observed_at", "ready", "episode_at",

@@ -13,12 +13,14 @@ from .topbot_strategy import qualifying_action
 from .topbot_execution_trace import delta_ms
 
 
-def replay(path, *, observation=None, threshold=None, persistence_seconds=None, allow_code_mismatch=False,
+def replay(path, *, observation=None, threshold=None, entry_threshold=None, persistence_seconds=None, allow_code_mismatch=False,
            imbalance_direction="contrarian"):
     if imbalance_direction not in ("contrarian", "following"):
         raise ValueError("invalid_imbalance_direction")
     if threshold is not None and not 0 <= threshold <= .9:
         raise ValueError("invalid_threshold")
+    if entry_threshold is not None and not (threshold or 0) <= entry_threshold <= .9:
+        raise ValueError("invalid_entry_threshold")
     if persistence_seconds is not None and not 0 <= persistence_seconds <= 300:
         raise ValueError("invalid_persistence")
     rows = recorded_batches(path)
@@ -54,6 +56,7 @@ def replay(path, *, observation=None, threshold=None, persistence_seconds=None, 
                 counts[transition["kind"]] += 1
                 if transition["kind"] == "episode_qualified":
                     signal = qualifying_action(state.snapshot(at), {"imbalance_threshold": state.threshold,
+                                                "entry_imbalance_threshold": max(state.threshold, entry_threshold or 0),
                                                 "persistence_seconds": state.persistence_required,
                                                 "imbalance_direction": imbalance_direction})
                     actions[signal] += 1
@@ -66,7 +69,7 @@ def replay(path, *, observation=None, threshold=None, persistence_seconds=None, 
                 differences = [k for k in fields if snapshot.get(k) != observation.get(k)]
                 matched = {"event_index": index, "state_hash_matches": same_hash, "differing_fields": differences,
                            "verified": code_matches and continuous and same_hash and not differences
-                                       and threshold is None and persistence_seconds is None}
+                                       and threshold is None and persistence_seconds is None and entry_threshold is None}
                 last = index
                 break
             last = index
@@ -79,7 +82,8 @@ def replay(path, *, observation=None, threshold=None, persistence_seconds=None, 
                 "imbalance_direction": imbalance_direction,
                 "qualifying_episodes_by_action": dict(actions), "episode_examples": examples,
                 "observation_verification": matched,
-                "parameter_overrides": {"threshold": threshold, "persistence_seconds": persistence_seconds},
+                "parameter_overrides": {"threshold": threshold, "persistence_seconds": persistence_seconds,
+                                        "entry_threshold": entry_threshold},
                 "limitations": ["Normalized worker events, not a certified complete exchange book.",
                     "Qualifying episodes are signals, not executed trades. Account gates and broker fills are not simulated.",
                     "Recorded feed gaps remain gaps. A capture gap invalidates exact reproduction after that gap.",

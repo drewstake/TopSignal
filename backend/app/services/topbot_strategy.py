@@ -77,6 +77,12 @@ def normalize_params(params=None):
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not low <= value <= high:
             raise ValueError(f"Invalid {name}")
         result[name] = value
+    if "entry_imbalance_threshold" in (params or {}):
+        value = params["entry_imbalance_threshold"]
+        if type(value) not in (int, float) or not result["imbalance_threshold"] <= value <= .9:
+            raise ValueError("Entry imbalance must be between the persistence threshold and 90%")
+        if value > result["imbalance_threshold"]:
+            result["entry_imbalance_threshold"] = value
     return result
 
 
@@ -105,13 +111,14 @@ def qualifying_action(observation, params):
     """Pure signal rule shared by runtime and offline worker-evidence replay."""
     imbalance = observation.get("imbalance", 0)
     if not (observation.get("ready") and abs(imbalance) > 0
-            and abs(imbalance) >= params["imbalance_threshold"] and observation.get("episode_at")
+            and abs(imbalance) >= params.get("entry_imbalance_threshold", params["imbalance_threshold"])
+            and observation.get("episode_at")
             and observation.get("persistence_seconds", 0) >= params["persistence_seconds"]):
         return "HOLD"
     return imbalance_action(imbalance, params)
 
 
-def entry_recheck_failures(depth, episode_at, action, params):
+def entry_recheck_failures(depth, episode_at, action, params, *, confirm_entry_strength=False):
     if not depth.get("ready"):
         return ["depth_unavailable"]
     failures = []
@@ -120,8 +127,10 @@ def entry_recheck_failures(depth, episode_at, action, params):
     elif depth["episode_at"] != episode_at:
         failures.append("episode_changed")
     imbalance = depth.get("imbalance", 0)
-    if abs(imbalance) < params["imbalance_threshold"]:
+    if not math.isfinite(imbalance) or abs(imbalance) < params["imbalance_threshold"]:
         failures.append("imbalance_below_threshold")
+    elif confirm_entry_strength and abs(imbalance) < params.get("entry_imbalance_threshold", 0):
+        failures.append("imbalance_below_entry_threshold")
     if depth.get("persistence_seconds", 0) < params["persistence_seconds"]:
         failures.append("persistence_too_short")
     if action != imbalance_action(imbalance, params):
@@ -154,6 +163,12 @@ def evaluate(candles, *, strategy_params=None, owner=None, contract_id=None, obs
         return SignalResult("HOLD", observation.get("reason", "Waiting for depth"), None, None, payload)
     action = qualifying_action(observation, params)
     if action == "HOLD":
+        if ("entry_imbalance_threshold" in params and observation.get("episode_at")
+                and observation.get("persistence_seconds", 0) >= params["persistence_seconds"]
+                and abs(observation.get("imbalance", 0)) < params["entry_imbalance_threshold"]):
+            payload["hold_reason"] = "imbalance_below_entry_threshold"
+            return SignalResult("HOLD", f"Imbalance below the {params['entry_imbalance_threshold']:.0%} entry threshold",
+                                None, None, payload)
         return SignalResult("HOLD", "Waiting for persistent depth imbalance", None, None, payload)
     price = observation["bid"] if action == "SELL" else observation["ask"]
     at = datetime.fromisoformat(observation["episode_at"])

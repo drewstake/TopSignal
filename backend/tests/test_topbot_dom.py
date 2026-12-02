@@ -44,6 +44,33 @@ def snapshot_event(at, sequence=1, bids=100, asks=100):
         "asks": [{"price":20000.25+i*.25,"size":10} for i in range(asks)]}}
 
 
+@pytest.mark.parametrize("heavy_side,action", [("bids", "BUY"), ("asks", "SELL")])
+def test_stronger_entry_reading_uses_original_timer(heavy_side, action):
+    now = datetime(2026, 11, 3, 15, tzinfo=timezone.utc)
+    params = {**strategy.DEFAULTS, "entry_imbalance_threshold": .2, "imbalance_direction": "following",
+              "exit_mode": "fixed", "take_profit_points": 37.5}
+    state = DepthState(CONTRACT_ID, threshold=.1)
+    for i in range(32):
+        at = now + timedelta(seconds=i)
+        event = snapshot_event(at, i + 1)
+        for side in ("bids", "asks"):
+            size = (13 if i < 31 else 15) if side == heavy_side else 10
+            for level in event["data"][side]:
+                level["size"] = size
+        state.apply(event, at)
+        if i == 30:
+            reading = state.snapshot(at)
+            assert reading["persistence_seconds"] == 30
+            weak = strategy.evaluate([], strategy_params=params, observation=reading, now=at)
+            assert weak.action == "HOLD" and weak.raw_payload["hold_reason"] == "imbalance_below_entry_threshold"
+    reading = state.snapshot(at)
+    assert abs(reading["imbalance"]) == .2 and reading["persistence_seconds"] == 31
+    signal = strategy.evaluate([], strategy_params=params, observation=reading, now=at)
+    assert signal.action == action
+    assert signal.raw_payload["protective_stop_ticks"] == 100 and signal.raw_payload["take_profit_ticks"] == 150
+    assert strategy.qualifying_action({**reading, "persistence_seconds": 29.9}, params) == "HOLD"
+
+
 def test_depth_persistence_freshness_gaps_and_top100():
     now = datetime.now(timezone.utc)
     state = DepthState(CONTRACT_ID)
@@ -261,6 +288,41 @@ def test_uninterrupted_signal_reaches_broker_once(dom_entry):
     assert evidence["dispatch"]["episode_at"] == evidence["signal"]["episode_at"]
     assert len(client.place_order_calls) == 1
     assert client.place_order_calls[0]["submit_before"] == datetime.fromisoformat(result.order_attempt.raw_request["timeExit"]["deadline"])
+
+
+@pytest.mark.parametrize("policy", ["following_bid", "following_ask"])
+@pytest.mark.parametrize("pre_submit,dispatch,failed", [
+    (.19, .20, ["pre_submit_imbalance_below_entry_threshold"]),
+    (.20, .19, ["imbalance_below_entry_threshold"]),
+    (.20, .20, []),
+])
+def test_strong_entry_requires_confirmation_before_broker_order(db_session, monkeypatch, open_exchange_session,
+                                                                policy, pre_submit, dispatch, failed):
+    armed, client, token, signal = _arm_dom(db_session, monkeypatch, policy)
+    armed.config.strategy_params = {**armed.config.strategy_params, "entry_imbalance_threshold": .2, "take_profit_points": 37.5}
+    db_session.commit()
+    sign = 1 if policy == "following_bid" else -1
+    submit = bot_service._submit_order_attempt
+
+    def submit_with_recorded_readings(**kwargs):
+        readings = iter(({**signal, "imbalance": sign * strength} for strength in (pre_submit, dispatch)))
+        with monkeypatch.context() as patch:
+            patch.setattr(feed, "snapshot", lambda *a, **kw: next(readings))
+            return submit(**kwargs)
+
+    monkeypatch.setattr(bot_service, "_submit_order_attempt", submit_with_recorded_readings)
+    result = bot_service.evaluate_bot_config(db_session, user_id=USER_A, config=armed.config, account=None, client=client,
+        run=armed.run, dry_run=False, confirm_live_order_routing=True, worker_lease_token=token)
+    request = result.order_attempt.raw_request
+    assert request["entryEvidence"]["dispatch"]["failed_checks"] == failed
+    assert request["strategySnapshot"]["rules"]["entry"]["entry_imbalance_threshold"] == .2
+    if failed:
+        assert result.order_attempt.status == "blocked" and client.place_order_calls == []
+    else:
+        assert result.order_attempt.status == "submitted" and len(client.place_order_calls) == 1
+        call = client.place_order_calls[0]
+        assert call["stop_loss_bracket"] == {"ticks": 100, "type": 4}
+        assert call["take_profit_bracket"] == {"ticks": 150, "type": 1}
 
 
 def test_entry_withheld_after_cutoff_keeps_run_armed(db_session, monkeypatch, open_exchange_session):

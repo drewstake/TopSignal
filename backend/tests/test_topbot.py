@@ -39,20 +39,32 @@ def test_orderflow_editor_updates_only_its_practice_config_and_survives_restart(
     row = prepare_topbot(db, user_id=USER, account_id=101, dry_run=True, contract_id="CON.F.US.MNQ.U26")
     db.commit()
     settings = OrderflowSettingsIn(contracts=2, daily_profit_target=850, daily_loss_limit=425,
-                                   take_profit_points=40.5, stop_loss_points=12.25, expected_updated_at=row.updated_at)
+                                   take_profit_points=37.5, stop_loss_points=25, entry_imbalance_threshold=.2,
+                                   expected_updated_at=row.updated_at)
     with pytest.raises(HTTPException) as denied:
         main.update_orderflow_settings(row.id, settings, db)
     assert denied.value.status_code == 400
     db.query(Account).filter_by(external_id="101").one().provider_simulated = True
     db.commit()
+    with pytest.raises(HTTPException) as too_weak:
+        main.update_orderflow_settings(row.id, settings.model_copy(update={"entry_imbalance_threshold": .05}), db)
+    assert too_weak.value.status_code == 400
     result = main.update_orderflow_settings(row.id, settings, db)
     assert result["enabled"] is False and result["max_daily_loss"] == 425
+    assert result["strategy_params"]["entry_imbalance_threshold"] == .2
+    assert result["strategy_params"]["imbalance_threshold"] == .1
+    assert result["strategy_params"]["take_profit_points"] == 37.5
     with pytest.raises(HTTPException) as stale:
         main.update_orderflow_settings(row.id, settings, db)
     assert stale.value.status_code == 409
+    legacy = settings.model_copy(update={"entry_imbalance_threshold": None, "expected_updated_at": row.updated_at})
+    result = main.update_orderflow_settings(row.id, legacy, db)
+    assert result["strategy_params"]["entry_imbalance_threshold"] == .2
     restarted = prepare_topbot(db, user_id=USER, account_id=101, dry_run=True, contract_id="CON.F.US.MNQ.Z26")
     assert restarted.strategy_params == result["strategy_params"]
     assert restarted.order_size == 2 and restarted.max_daily_loss == 425
+    other = prepare_topbot(db, user_id=USER, account_id=102, dry_run=True, contract_id="CON.F.US.MNQ.Z26")
+    assert "entry_imbalance_threshold" not in other.strategy_params
 
 
 def test_preset_is_mnq_only_and_reused_with_code_defaults(db):

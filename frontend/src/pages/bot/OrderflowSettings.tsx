@@ -17,6 +17,7 @@ function values(bot: BotConfig) {
     daily_profit_target: String(bot.strategy_params.daily_pnl_limit ?? 500),
     take_profit_points: String(bot.strategy_params.take_profit_points ?? 25),
     stop_loss_points: String(bot.strategy_params.initial_stop_points ?? 25),
+    entry_imbalance_pct: String((bot.strategy_params.entry_imbalance_threshold ?? bot.strategy_params.imbalance_threshold ?? .1) * 100),
     expected_updated_at: bot.updated_at,
   };
 }
@@ -27,6 +28,7 @@ export function OrderflowSettings({ bot, onChanged }: { bot: BotConfig; onChange
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const current = saved && Date.parse(saved.updated_at) > Date.parse(bot.updated_at) ? saved : bot;
+  const timerPercent = (current.strategy_params.imbalance_threshold ?? .1) * 100;
   const form = draft ?? values(current);
   async function save(event: FormEvent) {
     event.preventDefault();
@@ -38,6 +40,7 @@ export function OrderflowSettings({ bot, onChanged }: { bot: BotConfig; onChange
         expected_updated_at: draft.expected_updated_at, contracts: Number(draft.contracts),
         daily_loss_limit: Number(draft.daily_loss_limit), daily_profit_target: Number(draft.daily_profit_target),
         take_profit_points: Number(draft.take_profit_points), stop_loss_points: Number(draft.stop_loss_points),
+        ...(draft.entry_imbalance_pct === values(current).entry_imbalance_pct ? {} : { entry_imbalance_threshold: Number(draft.entry_imbalance_pct) / 100 }),
       });
       setSaved(result);
       setDraft(null);
@@ -51,15 +54,19 @@ export function OrderflowSettings({ bot, onChanged }: { bot: BotConfig; onChange
   return <section className="topbot-panel" aria-labelledby="orderflow-title">
     <h2 id="orderflow-title" className="text-base font-semibold">Orderflow Imbalance</h2>
     <p className="topbot-muted">{current.strategy_params.imbalance_direction === "following" ? "Bid-heavy → long · Ask-heavy → short" : "Bid-heavy → short · Ask-heavy → long"}
-      {" · "}{Number(current.strategy_params.imbalance_threshold ?? 0.1) * 100}% imbalance for {Number(current.strategy_params.persistence_seconds ?? 30)} seconds</p>
+      {" · "}{timerPercent}% imbalance for {current.strategy_params.persistence_seconds ?? 30} seconds to qualify</p>
     <form onSubmit={save}>
       <div className="topbot-comparison-filters">
         {fields.map(([key, label, step]) => <label key={key}>{label}
           <input type="number" required disabled={busy} min={step} step={step} max={key === "contracts" ? 2 : undefined}
             value={form[key]} onChange={e => { setDraft({ ...form, [key]: e.target.value }); setMessage(""); }} />
         </label>)}
+        <label>Minimum entry imbalance (%)
+          <input type="number" required disabled={busy} min={timerPercent} max={90} step="any"
+            value={form.entry_imbalance_pct} onChange={e => { setDraft({ ...form, entry_imbalance_pct: e.target.value }); setMessage(""); }} />
+        </label>
       </div>
-      <p className="topbot-muted">Size and bracket apply to new entries. Daily limits apply to this practice account’s current trading session.</p>
+      <p className="topbot-muted">TopBot checks the entry imbalance when it signals and again before sending the order. Size and bracket apply to new entries. Daily limits apply to this practice account’s current trading session.</p>
       <button className="topbot-run-button" type="submit" disabled={!draft || busy}>{busy ? "Saving…" : "Save settings"}</button>
       {draft && <button className="topbot-run-button" type="button" disabled={busy} onClick={() => { setDraft(null); setMessage(""); }}>Discard edits</button>}
       {message && <span className="topbot-muted" role="status"> {message}</span>}

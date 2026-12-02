@@ -68,7 +68,8 @@ export function TopBotEntryChecks({ monitor, contractId, fresh, ready, qualified
     { id: "depth", label: "Fresh two-sided depth", status: !fresh ? "unknown" : ready ? "passed" : "blocked",
       detail: fresh && ready ? "Worker depth is fresh and valid." : depthReason || "Waiting for fresh worker depth." },
     { id: "threshold", label: "Imbalance and duration", status: !fresh ? "unknown" : qualified && durationMet ? "passed" : "blocked",
-      detail: qualified && durationMet && fresh ? "Threshold and required duration met." : "Waiting for a sustained qualifying imbalance." },
+      detail: fresh && durationMet ? qualified ? "Threshold and required duration met." : "Duration met. Waiting for the minimum entry imbalance."
+        : "Waiting for a sustained qualifying imbalance." },
     { id: "run", label: "Bot running", status: !monitoring ? "unknown" : activity?.config.enabled && run?.status === "running" ? "passed" : "blocked",
       detail: monitoring ? run?.status === "running" && activity?.config.enabled ? "Run is enabled." : "Start or resume the bot to allow entries." : "Waiting for current bot status." },
     { id: "worker", label: "Worker health", status: !monitoring ? "unknown" : monitor?.status.color === "green" ? "passed" : "unknown",

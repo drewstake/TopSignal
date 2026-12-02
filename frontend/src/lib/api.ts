@@ -2502,7 +2502,7 @@ export const botsApi = {
     }),
   saveOrderflowSettings: (botConfigId: number, settings: {
     contracts: number; daily_loss_limit: number; daily_profit_target: number;
-    take_profit_points: number; stop_loss_points: number; expected_updated_at: string;
+    take_profit_points: number; stop_loss_points: number; entry_imbalance_threshold?: number; expected_updated_at: string;
   }) => requestJson<BotConfig>(`/api/bots/${botConfigId}/orderflow-settings`, { method: "PATCH", body: settings }),
   deleteConfig: (botConfigId: number) =>
     requestJson<void>(`/api/bots/${botConfigId}`, {

@@ -40,6 +40,19 @@ it("shows the contrarian long side and only the worker-observed persistence", as
   expect(screen.getByRole("meter").getAttribute("aria-valuenow")).toBeNull();
 });
 
+it("keeps the timer qualified while a stronger entry reading is pending", async () => {
+  const call = vi.spyOn(botsApi, "getTopBotDepth").mockResolvedValue(reading({ imbalance: -.15, persistence_seconds: 31 }));
+  render(<TopBotLiveImbalance {...props} entryThreshold={.2} following />); await flush();
+  expect(screen.getByText("Entry threshold ±20% · Timer threshold ±10%")).toBeTruthy();
+  expect(screen.getByText("31.0 / 30s")).toBeTruthy();
+  const check = screen.getByText("Imbalance and duration").closest("li");
+  expect(check?.getAttribute("data-status")).toBe("blocked");
+  expect(check?.textContent).toContain("Waiting for the minimum entry imbalance");
+  call.mockImplementation(async () => reading({ imbalance: -.2, persistence_seconds: 32 }));
+  await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+  expect(check?.getAttribute("data-status")).toBe("passed");
+});
+
 it("shows a qualified 99-level book without requiring 100 levels", async () => {
   vi.spyOn(botsApi, "getTopBotDepth").mockResolvedValue(reading({ ready: true, bid_levels: 99, imbalance: -.2, persistence_seconds: 31 }));
   render(<TopBotLiveImbalance {...props} />); await flush();

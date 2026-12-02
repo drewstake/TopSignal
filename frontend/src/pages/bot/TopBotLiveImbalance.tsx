@@ -20,12 +20,12 @@ function resetReason(reset: NonNullable<TopBotDepthObservation["depth"]["qualifi
   const reasons: Record<string, string> = { side_changed: "Imbalance changed sides", sequence_gap: "Depth updates were skipped",
     depth_gap: "Depth updates paused for more than 2 seconds", stale_timestamp: "Depth timestamp was stale or invalid",
     missing_timestamp: "Depth timestamp was missing", disconnected: "Depth feed disconnected", provider_reset: "Provider rebuilt the book",
-    invalid_book: "Book became empty or crossed", invalid_depth: "Invalid depth update", threshold_changed: "Entry threshold changed" };
+    invalid_book: "Book became empty or crossed", invalid_depth: "Invalid depth update", threshold_changed: "Timer threshold changed" };
   return reasons[reset.reason] ?? "Depth continuity was lost";
 }
 
-export function TopBotLiveImbalance({ contractId, threshold, requiredSeconds, enabled, monitor, following = false }: {
-  contractId: string; threshold: number; requiredSeconds: number; enabled: boolean; monitor?: EntryMonitor; following?: boolean;
+export function TopBotLiveImbalance({ contractId, threshold, entryThreshold, requiredSeconds, enabled, monitor, following = false }: {
+  contractId: string; threshold: number; entryThreshold?: number; requiredSeconds: number; enabled: boolean; monitor?: EntryMonitor; following?: boolean;
 }) {
   const visible = usePageVisibility();
   const [sample, setSample] = useState<Sample | null>(null);
@@ -67,7 +67,9 @@ export function TopBotLiveImbalance({ contractId, threshold, requiredSeconds, en
   const value = depth?.imbalance;
   const hasValue = finite(value) && Math.abs(value) <= 1;
   const limit = finite(observation?.threshold) && observation.threshold > 0 ? observation.threshold : threshold;
-  const qualified = fresh && depth?.ready === true && hasValue && Math.abs(value) >= limit;
+  const entryLimit = Math.max(limit, entryThreshold ?? limit);
+  const qualified = fresh && depth?.ready === true && hasValue && Math.abs(value) > 0 && Math.abs(value) >= limit;
+  const entryStrengthMet = qualified && Math.abs(value) >= entryLimit;
   const sustained = qualified && finite(depth?.persistence_seconds) ? Math.max(0, depth.persistence_seconds) : 0;
   const bidSide = following ? "long" : "short";
   const askSide = following ? "short" : "long";
@@ -78,12 +80,13 @@ export function TopBotLiveImbalance({ contractId, threshold, requiredSeconds, en
     <div className="topbot-section-heading"><h3>Live DOM imbalance</h3><span>{state}</span></div>
     <div className="topbot-imbalance-reading">
       <strong>{hasValue ? `${value > 0 ? "+" : ""}${(value * 100).toFixed(1)}%` : "—"}</strong>
-      <div><span>{hasValue ? side : "Waiting for worker depth"}</span><small>{!fresh && hasValue ? "Last received · " : ""}Entry threshold ±{(limit * 100).toFixed(0)}%</small></div>
+      <div><span>{hasValue ? side : "Waiting for worker depth"}</span><small>{!fresh && hasValue ? "Last received · " : ""}Entry threshold ±{(entryLimit * 100).toLocaleString("en-US")}%
+        {entryLimit > limit && ` · Timer threshold ±${(limit * 100).toLocaleString("en-US")}%`}</small></div>
     </div>
     <div className="topbot-imbalance-meter" role="meter" aria-label="Signed bid/ask imbalance" aria-valuemin={-100} aria-valuemax={100} aria-valuenow={fresh && hasValue ? value * 100 : undefined}
       aria-valuetext={fresh && hasValue ? `${(value * 100).toFixed(1)} percent; ${side}` : "No fresh imbalance reading"}>
-      <span className="topbot-imbalance-threshold" style={{ left: `${50 - limit * 50}%` }} />
-      <span className="topbot-imbalance-threshold" style={{ left: `${50 + limit * 50}%` }} />
+      <span className="topbot-imbalance-threshold" style={{ left: `${50 - entryLimit * 50}%` }} />
+      <span className="topbot-imbalance-threshold" style={{ left: `${50 + entryLimit * 50}%` }} />
       {fresh && hasValue && <span className="topbot-imbalance-marker" style={{ left: `${50 + value * 50}%` }} />}
     </div>
     <div className="topbot-imbalance-labels"><span>Ask-heavy / {askSide}</span><span>0%</span><span>Bid-heavy / {bidSide}</span></div>
@@ -93,12 +96,12 @@ export function TopBotLiveImbalance({ contractId, threshold, requiredSeconds, en
       <div><dt>Time above threshold</dt><dd>{fresh && depth?.ready ? `${sustained.toFixed(1)} / ${requiredSeconds}s` : "—"}</dd><small>{qualified ? sustained >= requiredSeconds ? "Duration met · other entry checks still apply" : "Building persistence" : "Not qualifying"}</small></div>
     </dl>
     <TopBotEntryChecks monitor={enabled && visible ? monitor : undefined} contractId={contractId} fresh={fresh}
-      ready={depth?.ready === true} qualified={qualified} durationMet={sustained >= requiredSeconds}
+      ready={depth?.ready === true} qualified={entryStrengthMet} durationMet={qualified && sustained >= requiredSeconds}
       episodeAt={depth?.episode_at} depthReason={depth?.reason} now={Date.now()} />
     <p className="topbot-muted">{!fresh ? "Waiting for fresh worker depth. Entry qualification is not confirmed."
       : !depth?.ready ? "Waiting for fresh, valid depth on both sides."
         : qualified ? "Uses up to 100 available levels per side. Level-count changes alone do not reset the timer; threshold breaks, side changes, or lost depth continuity do."
-          : `Below the entry threshold. The ${requiredSeconds}-second timer starts when either side reaches the threshold.`}</p>
+          : `The ${requiredSeconds}-second timer starts when either side reaches ${(limit * 100).toLocaleString("en-US")}% imbalance.`}</p>
     {depth?.qualification_reset && <p className="topbot-muted">Last timer reset: {resetReason(depth.qualification_reset)} · {time(depth.qualification_reset.at)} ET. Brief changes can occur between screen updates.</p>}
     <p className="topbot-footnote">(Bids − asks) ÷ (bids + asks) · Up to 100 available levels per side · Worker updates every second. {depth?.observed_at ? `Depth at ${new Date(depth.observed_at).toLocaleTimeString("en-US", { timeZone: "America/New_York", hour12: false })} ET.` : depth?.reason}</p>
   </div>;

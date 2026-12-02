@@ -1100,6 +1100,7 @@ export interface BotStrategyParams {
   initial_stop_points?: number;
   exit_mode?: "fixed" | "trailing";
   imbalance_threshold?: number;
+  entry_imbalance_threshold?: number;
   persistence_seconds?: number;
   daily_entry_limit_enabled?: boolean;
   fixed_bracket_session?: string | null;
