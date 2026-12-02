@@ -60,7 +60,7 @@ export function useTopBotMonitor(accountId: number | null, pending: boolean, una
                 : { color: "yellow", label: "Run recorded · worker needs attention" };
             } catch { status = { color: "yellow", label: "Worker status unavailable" }; }
           }
-          return { ...base, bot: activity.config, activity: scoped, status };
+          return { ...base, updatedAt: new Date().toISOString(), bot: activity.config, activity: scoped, status };
         })(), requestController, "Bot status check timed out", 15_000);
         if (!disposed) setSnapshot(previous => ({ ...next,
           bot: JSON.stringify(previous.bot) === JSON.stringify(next.bot) ? previous.bot : next.bot,

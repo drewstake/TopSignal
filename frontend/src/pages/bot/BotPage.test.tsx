@@ -6,6 +6,7 @@ import { MemoryRouter } from "react-router-dom";
 import { botsApi } from "../../lib/api";
 import type { BotActivity, BotConfig } from "../../lib/types";
 import { BotPage } from "./BotPage";
+import { decisionIsStale } from "./topBotPresentation";
 
 const context = vi.hoisted(() => ({
   accounts: [{ id: 1, trade_data_source: "projectx" }, { id: 2, trade_data_source: "projectx" }],
@@ -46,6 +47,37 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
 const botStatus = () => within(screen.getByRole("banner")).getByRole("status");
+
+it("ages a depth evaluation from its own recorded time, including candle-less HOLDs", () => {
+  const created = "2026-12-02T00:10:26Z";
+  const decision: BotActivity["decisions"][number] = {
+    id: 51, bot_config_id: 10, bot_run_id: 1, account_id: 1, contract_id: "contract", symbol: null,
+    decision_type: "signal", action: "HOLD", reason: "Waiting for imbalance", price: null, quantity: null,
+    created_at: created, candle_timestamp: null, raw_payload: { depth_entry: {} },
+  };
+  const scoped = { ...activity, config: { ...bot, timeframe_unit: "minute" as const, timeframe_unit_number: 5 } };
+  expect(decisionIsStale(decision, scoped, Date.parse(created) + 30_000)).toBe(false);
+  expect(decisionIsStale(decision, scoped, Date.parse(created) + 1_200_000)).toBe(true);
+  expect(decisionIsStale({ ...decision, raw_payload: {} }, scoped, Date.parse(created))).toBe(true);
+});
+
+it("explains the open-position pause and keeps yesterday's risk event in history", async () => {
+  const old = "2026-11-30T01:31:04Z";
+  const active = { ...activity, runs: [{ ...activity.runs[0], dry_run: false }],
+    decisions: [{ id: 51, bot_config_id: 10, account_id: 1, bot_run_id: 1, action: "SELL",
+      reason: "Depth entry", created_at: old, candle_timestamp: null }] as BotActivity["decisions"],
+    risk_events: [{ id: 30, bot_config_id: 10, account_id: 1, bot_run_id: 1, severity: "critical",
+      code: "recent_live_submission_settling", created_at: old, message: "Historical settlement warning" }],
+    profit_guard: { available: true, observed_at: new Date().toISOString(), has_open_position: true },
+  } as BotActivity;
+  vi.mocked(botsApi.getActivity).mockResolvedValue(active);
+  render(<MemoryRouter><BotPage /></MemoryRouter>);
+  const banner = within(screen.getByRole("banner"));
+  expect(await banner.findByText(/Entry evaluations paused while/)).toBeTruthy();
+  expect(banner.queryByText(/overdue|Historical settlement warning/)).toBeNull();
+  expect(screen.getByText("Risk event history")).toBeTruthy();
+  expect(banner.getByRole("button", { name: "Stop new entries" })).toBeTruthy();
+});
 
 it("shows green only for a confirmed running bot and healthy worker", async () => {
   render(<MemoryRouter><BotPage /></MemoryRouter>);

@@ -67,9 +67,9 @@ export function BotRunControl({ accountId, bot, activity, demoMode, onChanged }:
   return <div className="bot-run-control">
     <button className="topbot-run-button" disabled={busy || accountId == null || demoMode}
       title={controlNote ?? undefined}
-      aria-describedby={controlNote ? "bot-run-note" : undefined}
+      aria-description={controlNote ?? undefined}
       onClick={() => void act()}>{busy ? "Updating…" : running ? "Stop new entries" : "Start practice bot"}</button>
-    {controlNote && <small id="bot-run-note">{controlNote}</small>}
+    {controlNote && (demoMode || accountId == null) && <small>{controlNote}</small>}
     {actionError && <p role="alert" className="text-sm text-app-negative">{actionError}</p>}
   </div>;
 }

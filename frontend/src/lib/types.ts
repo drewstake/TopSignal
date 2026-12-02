@@ -1550,7 +1550,9 @@ export interface DailyStopAccount {
 }
 
 export interface BotActivity {
+  submission_warning?: string | null;
   profit_guard?: {
+    has_open_position?: boolean | null;
     available: boolean; trading_day?: string; target?: number; loss_limit?: number; arm_at?: number | null; floor?: number | null;
     armed?: boolean; trigger?: string | null; triggered_at?: string | null; trigger_pnl?: number | null;
     observed_at?: string | null; pnl?: number | null; peak_pnl?: number | null;

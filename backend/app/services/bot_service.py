@@ -2780,7 +2780,10 @@ def get_bot_activity(
         decision_query = decision_query.filter(BotDecision.raw_payload["execution_mode"].as_string() == execution_mode)
     if signals_only:
         decision_query = decision_query.filter(BotDecision.decision_type.in_(["signal", "risk_reject"]), BotDecision.action.in_(["BUY", "SELL"]))
-    decisions = decision_query.order_by(BotDecision.candle_timestamp.desc(), BotDecision.id.desc()).limit(bounded_limit).all()
+    # The activity feed describes recorded decisions. Depth HOLDs have no candle,
+    # and actionable depth signals use an episode timestamp, not a candle close.
+    order_time = BotDecision.candle_timestamp if signals_only or start is not None or end is not None else BotDecision.created_at
+    decisions = decision_query.order_by(order_time.desc(), BotDecision.id.desc()).limit(bounded_limit).all()
     attempt_query = db.query(BotOrderAttempt).filter(
         BotOrderAttempt.user_id == user_id, BotOrderAttempt.bot_config_id == bot_config_id)
     if start is not None:
@@ -2816,12 +2819,21 @@ def get_bot_activity(
         .limit(min(bounded_limit, 200))
         .all()
     )
+    submission_warning = None
+    if config.enabled and config.execution_mode == "live" and not signals_only and start is None and end is None:
+        unresolved = db.query(BotOrderAttempt.id).filter_by(user_id=user_id, account_id=config.account_id,
+            execution_mode="live").filter(BotOrderAttempt.status.in_(("pending", "submission_unknown"))).first()
+        if unresolved:
+            submission_warning = "New entries are blocked until the pending order submission is reconciled."
+        elif _recent_live_submission_count(db, user_id=user_id, account_id=config.account_id):
+            submission_warning = "New entries are paused while a recent order submission settles."
     return {
         "config": config,
         "runs": runs,
         "decisions": decisions,
         "order_attempts": attempts,
         "risk_events": risk_events,
+        "submission_warning": submission_warning,
     }
 
 

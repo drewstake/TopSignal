@@ -212,6 +212,6 @@
 .recordings-body > .topbot-panel { border: 0; padding: 0; background: transparent; }
 @media (max-width: 639px) {
   .glance-action { flex-wrap: wrap; }
-  .glance-action > p { flex-basis: 12rem; }
+  .glance-decision { flex-basis: 12rem; }
   .recordings-body { padding: 12px; }
 }

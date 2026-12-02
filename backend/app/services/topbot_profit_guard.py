@@ -56,7 +56,7 @@ def read(owner, account_id, *, limit=TARGET, now=None):
     return _current_policy(state if state["trading_day"] == trading_day_key(now) else _empty(now), limit)
 
 
-def observe(owner, account_id, pnl, *, limit=TARGET, now=None):
+def observe(owner, account_id, pnl, *, limit=TARGET, now=None, has_open_position=None):
     if isinstance(pnl, bool) or not isinstance(pnl, (float, int)) or not math.isfinite(pnl):
         raise ValueError("Daily profit protection requires finite complete account P&L")
     now = as_utc(now or datetime.now(timezone.utc))
@@ -72,7 +72,7 @@ def observe(owner, account_id, pnl, *, limit=TARGET, now=None):
             state = _empty(now)
         state = _current_policy(state, limit)
         previous_trigger = state["trigger"]
-        state.update(pnl=float(pnl), observed_at=now.isoformat(), error=None,
+        state.update(pnl=float(pnl), observed_at=now.isoformat(), error=None, has_open_position=has_open_position,
                      peak_pnl=max(state["peak_pnl"] if state["peak_pnl"] is not None else pnl, pnl))
         if not state["trigger"]:
             if pnl >= state["target"]:
@@ -162,8 +162,7 @@ def poll(owner, account_id, contract_id, client, limit=TARGET, *, now=None):
         if unrealized is None:
             raise ValueError("Complete account unrealized P&L is unavailable")
         total += unrealized
-    state = observe(owner, account_id, total, limit=limit, now=checked_at)
-    return {**state, "has_open_position": has_open_position}
+    return observe(owner, account_id, total, limit=limit, now=checked_at, has_open_position=has_open_position)
 
 
 def public_status(owner, account_id, *, limit=TARGET, now=None):

@@ -1,4 +1,5 @@
 import type { BotActivity, BotDecision } from "../../lib/types";
+import { latestBotRun } from "./botRunPresentation";
 import { candleEndMs, openSessionElapsedSeconds } from "./botMarketContext";
 import { intervalSecondsFor } from "./botCandleGaps";
 
@@ -6,13 +7,19 @@ export const timeLabel = (value: string | null | undefined) => value && Number.i
   ? new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit", timeZone: "America/New_York", timeZoneName: "short" }).format(new Date(value)) : "Not available";
 export const priceLabel = (value: unknown) => typeof value === "number" && Number.isFinite(value)
   ? value.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : "—";
-export const latestDecision = (activity: BotActivity | null) => activity?.decisions.slice()
-  .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at) || b.id - a.id)[0] ?? null;
+export function latestDecision(activity: BotActivity | null) {
+  const run = latestBotRun(activity);
+  return activity?.decisions.filter(row => !run || row.bot_run_id === run.id)
+    .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at) || b.id - a.id)[0] ?? null;
+}
 
 export function decisionIsStale(decision: BotDecision, activity: BotActivity, now: number) {
   const { config } = activity;
-  if (!decision.candle_timestamp) return true;
-  const end = candleEndMs(Date.parse(decision.candle_timestamp), config.timeframe_unit, config.timeframe_unit_number);
+  const depthDecision = decision.raw_payload?.depth_entry != null ||
+    (config.strategy_type === "topbot_adaptive" && config.strategy_params?.revision === "dom_contrarian_v1");
+  const end = depthDecision ? Date.parse(decision.created_at)
+    : decision.candle_timestamp ? candleEndMs(Date.parse(decision.candle_timestamp), config.timeframe_unit, config.timeframe_unit_number)
+    : NaN;
   if (!Number.isFinite(end) || end > now) return true;
   const threshold = Math.max(60, config.max_data_staleness_seconds ?? 0,
     intervalSecondsFor(config.timeframe_unit, config.timeframe_unit_number) * 3);

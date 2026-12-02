@@ -87,7 +87,8 @@ function TopBotDashboard({ accountId, pending, unavailable, demoMode }: {
   const strategyUnconfigured = monitor.status.label === "Inactive · strategy not configured";
   const run = latestBotRun(monitor.activity);
   const decision = latestDecision(strategyActivity);
-  const stale = decision && strategyActivity && (monitor.error || decisionIsStale(decision, strategyActivity, now));
+  const asOf = Math.max(now, Date.parse(monitor.updatedAt ?? "") || 0);
+  const stale = decision && strategyActivity && (monitor.error || decisionIsStale(decision, strategyActivity, asOf));
   const mode = run?.status === "running" ? (run.dry_run ? "dry_run" : "live") : monitor.bot?.execution_mode;
   let modeLabel = "Unknown";
   if (demoMode) modeLabel = "Demo";
@@ -96,8 +97,11 @@ function TopBotDashboard({ accountId, pending, unavailable, demoMode }: {
   else if (!monitor.bot && monitor.updatedAt && !monitor.error) modeLabel = "Monitor only";
 
   const guard = monitor.activity?.profit_guard;
-  const risk = monitor.activity?.risk_events.filter(row => row.severity !== "info" && row.bot_run_id === run?.id)
-    .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))[0];
+  const guardAge = asOf - Date.parse(guard?.observed_at ?? "");
+  const positionPausesEntries = visible && monitor.status.color === "green" && run?.status === "running" && !run.dry_run
+    && guard?.available && !guard.error && !guard.trigger && guard.has_open_position && guardAge >= 0 && guardAge <= 30_000;
+  const submissionWarning = monitor.activity?.submission_warning;
+  const decisionOverdue = run?.status === "running" && stale && !positionPausesEntries;
   let waiting = "No decision recorded.";
   if (strategyUnconfigured) waiting = "Waiting for entry, exit and risk rules.";
   else if (monitor.error) waiting = monitor.updatedAt ? "Showing the last confirmed account state." : "Waiting for an account status update.";
@@ -115,14 +119,21 @@ function TopBotDashboard({ accountId, pending, unavailable, demoMode }: {
         <TopBotPosition key={market?.contract_id} accountId={reportAccount} contractId={market?.contract_id} demoMode={demoMode} />
       </dl>
       <div className="glance-action">
-        <p className="min-w-0 flex-1 break-words text-sm">{decision ? <>
-          <span className={stale ? "text-app-warning" : "text-app-muted"}>{stale ? "Stale decision" : "Last decision"} · {timeLabel(decision.created_at)}</span><br/>
-          <strong>{decision.action === "HOLD" ? "Hold" : decision.action}</strong> · {decision.reason}
-        </> : waiting}</p>
+        <div className="glance-decision min-w-0 flex-1 break-words text-sm">
+          {positionPausesEntries && <p>Entry evaluations paused while the account has an open position.</p>}
+          <p>{decision ? <>
+            <span className={decisionOverdue ? "text-app-warning" : "text-app-muted"}>
+              {monitor.error ? "Last known decision" : decisionOverdue ? "Decision update overdue" : "Last recorded decision"} · {timeLabel(decision.created_at)}
+            </span><br/>
+            <strong>{decision.action === "HOLD" ? "Hold" : decision.action}</strong> · {decision.reason}
+          </> : waiting}</p>
+        </div>
         <BotRunControl accountId={reportAccount} bot={monitor.bot} activity={monitor.activity} demoMode={demoMode} onChanged={onChanged} />
       </div>
       {guard && (guard.trigger || guard.error || !guard.available) && <p role="alert" className="glance-warning">Daily trading guard · {guard.message || guard.error || guard.trigger?.replaceAll("_", " ") || "Unavailable"}</p>}
-      {risk && <p className="glance-warning">Last risk warning · {timeLabel(risk.created_at)} · {risk.message}</p>}
+      {submissionWarning && <p className="glance-warning" role="alert">
+        {monitor.error ? `Last checked ${timeLabel(monitor.updatedAt)} · ` : ""}{submissionWarning}
+      </p>}
     </header>
     <div className="bot-live-workspace">
       <section className="topbot-chart-shell" aria-label="Live market chart">
@@ -156,7 +167,7 @@ function TopBotDashboard({ accountId, pending, unavailable, demoMode }: {
       </section>
       <section aria-labelledby="bot-evaluation-history">
         <h2 id="bot-evaluation-history">Evaluation history</h2>
-        <TopBotEvaluation activity={strategyActivity} now={now} failed={Boolean(monitor.error)} strategyUnconfigured={strategyUnconfigured} />
+        <TopBotEvaluation activity={strategyActivity} now={asOf} positionPausesEntries={Boolean(positionPausesEntries)} failed={Boolean(monitor.error)} strategyUnconfigured={strategyUnconfigured} />
         {reportAccount != null && <TopBotEdgePanel state={edge} now={now} />}
         {reportAccount != null && monitor.bot?.account_id === reportAccount && monitor.bot.strategy_params?.revision === "dom_contrarian_v1" &&
           <BlockedTradesPanel key={monitor.bot.id} account={reportAccount} config={monitor.bot.id} />}

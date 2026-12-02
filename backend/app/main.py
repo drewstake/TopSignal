@@ -3680,6 +3680,7 @@ def get_trading_bot_activity(
     return {
         "config": serialize_bot_config(payload["config"]),
         "profit_guard": profit_guard,
+        "submission_warning": payload.get("submission_warning"),
         "runs": [serialize_bot_run(row) for row in payload["runs"]],
         "decisions": [serialize_bot_decision(row) for row in payload["decisions"]],
         "order_attempts": [serialize_bot_order_attempt(row) for row in payload["order_attempts"]],

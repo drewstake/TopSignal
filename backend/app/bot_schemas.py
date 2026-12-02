@@ -742,6 +742,7 @@ class BotEvaluationOut(BaseModel):
 
 
 class BotActivityOut(BaseModel):
+    submission_warning: str | None = None
     config: BotConfigOut
     runs: list[BotRunOut]
     decisions: list[BotDecisionOut]

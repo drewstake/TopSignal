@@ -108,8 +108,10 @@ def test_poll_combines_net_realized_with_liquidation_side_unrealized(monkeypatch
     state = guard.poll(USER_A, 9001, CONTRACT_ID, client, now=NOW)
     assert state["pnl"] == expected and not state["armed"]
     assert state["has_open_position"]
+    assert guard.public_status(USER_A, 9001, now=NOW)["has_open_position"] is True
     client.positions = []
     assert not guard.poll(USER_A, 9001, CONTRACT_ID, client, now=NOW)["has_open_position"]
+    assert guard.public_status(USER_A, 9001, now=NOW)["has_open_position"] is False
     assert not client.place_order_calls and not client.close_position_calls
 
 

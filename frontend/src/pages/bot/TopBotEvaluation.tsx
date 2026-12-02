@@ -24,9 +24,9 @@ function Evidence({ title, entries }: { title: string; entries: string[] }) {
   return <div><h4>{title}</h4>{entries.length ? <ul>{entries.slice(0, 2).map(entry => <li key={entry}>{entry}</li>)}</ul> : <p>No evidence reported.</p>}</div>;
 }
 
-export function TopBotEvaluation({ activity, now, failed, strategyUnconfigured = false }: { activity: BotActivity | null; now: number; failed: boolean; strategyUnconfigured?: boolean }) {
+export function TopBotEvaluation({ activity, now, failed, positionPausesEntries = false, strategyUnconfigured = false }: { positionPausesEntries?: boolean; activity: BotActivity | null; now: number; failed: boolean; strategyUnconfigured?: boolean }) {
   const decision = latestDecision(activity);
-  const stale = decision && activity ? decisionIsStale(decision, activity, now) : false;
+  const stale = !positionPausesEntries && decision && activity ? decisionIsStale(decision, activity, now) : false;
   const attempt = activity?.order_attempts.find(row => row.bot_decision_id === decision?.id);
   const risks = decision ? activity?.risk_events.filter(row => row.bot_run_id === decision.bot_run_id && row.bot_run_id !== null
     && Math.abs(Date.parse(row.created_at) - Date.parse(decision.created_at)) < 60_000) ?? [] : [];
@@ -54,5 +54,10 @@ export function TopBotActivity({ activity }: { activity: BotActivity | null }) {
     {events.length ? <ol className="topbot-event-list">{events.map(event => <li key={event.key}>
       <span className="topbot-event-dot" /><div><div className="topbot-event-heading"><strong>{event.kind}</strong><span>{event.label}</span><time>{timeLabel(event.at)}</time></div><p>{event.text}</p></div>
     </li>)}</ol> : <p className="topbot-muted">No activity yet.</p>}
+    {!!activity?.risk_events.length && <details>
+      <summary>Risk event history</summary>
+      <ul className="topbot-risk-list">{activity.risk_events.map(event =>
+        <li key={event.id}><time>{timeLabel(event.created_at)}</time> · {event.message}</li>)}</ul>
+    </details>}
   </section>;
 }

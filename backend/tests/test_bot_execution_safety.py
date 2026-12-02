@@ -294,6 +294,42 @@ def _add_worker_lease(db: Session, *, owner_id: str) -> BotWorkerLeaseToken:
     )
 
 
+def test_activity_selects_decisions_by_record_time_before_limiting(db_session):
+    _, config = _add_account_and_config(db_session)
+    now = datetime.now(timezone.utc)
+    for minute, candle in [(1, now), (2, None), (3, now - timedelta(minutes=5))]:
+        db_session.add(BotDecision(user_id=USER_A, bot_config_id=config.id, account_id=config.account_id,
+                                   contract_id=CONTRACT_ID, decision_type="signal", action="HOLD",
+                                   reason=str(minute), candle_timestamp=candle, created_at=now + timedelta(minutes=minute)))
+    db_session.commit()
+    result = bot_service.get_bot_activity(db_session, user_id=USER_A, bot_config_id=config.id, limit=2)
+    assert [row.reason for row in result["decisions"]] == ["3", "2"]
+
+
+def test_activity_reports_only_current_account_submission_blocks(db_session):
+    _, config = _add_account_and_config(db_session, execution_mode="live")
+    def warning():
+        return bot_service.get_bot_activity(db_session, user_id=USER_A, bot_config_id=config.id)["submission_warning"]
+    now = datetime.now(timezone.utc)
+    old = now - timedelta(days=1)
+    attempt = BotOrderAttempt(user_id=USER_A, bot_config_id=config.id, account_id=config.account_id,
+                              contract_id=CONTRACT_ID, execution_mode="live", side="SELL", size=1,
+                              status="submitted", created_at=old, updated_at=old)
+    db_session.add(attempt)
+    db_session.commit()
+    assert warning() is None
+    attempt.updated_at = now
+    db_session.commit()
+    assert "settles" in warning()
+    attempt.status = "submission_unknown"
+    attempt.updated_at = old
+    db_session.commit()
+    assert "reconciled" in warning()
+    attempt.account_id = config.account_id + 1
+    db_session.commit()
+    assert warning() is None
+
+
 def test_csv_import_account_is_rejected_before_any_projectx_bot_call(db_session):
     _, config = _add_account_and_config(
         db_session,
