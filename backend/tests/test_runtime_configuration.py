@@ -25,3 +25,23 @@ def test_backup_follows_task_release_and_rejects_stale_ambiguous_selector(tmp_pa
     current[0].parent.mkdir(parents=True); current[0].write_text('fixture')
     with pytest.raises(ValueError, match='immutable'):
         runtime_environment_file(config)
+
+
+def test_backup_reads_literal_release_from_powershell_command(tmp_path, monkeypatch):
+    releases = tmp_path / 'releases'
+    release = releases / "operator's release"
+    env = release / 'backend' / '.env'
+    env.parent.mkdir(parents=True)
+    env.write_text('fixture')
+    literal = str(release).replace("'", "''")
+    prefix = f"""-NoProfile -NonInteractive -Command "$env:TMP=$env:TEMP; & '{literal}/scripts/run-production.ps1' """
+    action = dict(Execute='powershell.exe', Arguments=prefix + f"-RepoRoot '{literal}' -Port 8000" + '"')
+    monkeypatch.setattr('tools.runtime_configuration.subprocess.run',
+                        lambda *args, **kwargs: SimpleNamespace(stdout=json.dumps(action)))
+    config = dict(runtime_task_name='TopSignal Personal Device', release_root=str(releases))
+    assert runtime_environment_file(config) == env
+    for invalid in (f"""-RepoRoot '{literal}' -RepoRoot "{release}" """,
+                    f"-RepoRoot unquoted -RepoRoot '{literal}'", f"-RepoRoot '{literal}"):
+        action['Arguments'] = prefix + invalid + '"'
+        with pytest.raises(ValueError, match='ambiguous'):
+            runtime_environment_file(config)

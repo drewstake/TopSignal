@@ -29,10 +29,15 @@ def runtime_environment_file(config):
     if not isinstance(action, dict) or not str(action.get('Execute', '')).lower().endswith('powershell.exe'):
         raise ValueError('One immutable runtime task action required')
     arguments = action.get('Arguments', '')
-    roots = re.findall(r'(?i)(?:^|\s)-RepoRoot\s+"([^"\r\n]+)"', arguments)
-    if len(roots) != 1 or 'run-production.ps1' not in arguments.lower():
+    parts = re.split(r'(?i)(?:^|\s)-RepoRoot\b', arguments)
+    if len(parts) != 2 or 'run-production.ps1' not in arguments.lower():
         raise ValueError('Runtime task release root is ambiguous')
-    selected = Path(roots[0])
+    # -File uses Windows double quotes. The deployed -Command wrapper uses
+    # a PowerShell single-quoted literal, where two apostrophes encode one.
+    root = re.match(r"""[ \t]+(?:"([^"\r\n]+)"|'((?:''|[^'\r\n])+)')(?=\s|"?$)""", parts[1])
+    if root is None:
+        raise ValueError('Runtime task release root is ambiguous')
+    selected = Path(root[1] if root[1] is not None else root[2].replace("''", "'"))
     if linked(selected):
         raise ValueError('Runtime task must select an immutable release directory')
     release = selected.resolve(strict=True)
