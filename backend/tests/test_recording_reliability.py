@@ -101,6 +101,53 @@ def recording(tmp_path, **options):
     return cap
 
 
+def test_reviewed_storage_policy_recovers_blocked_writer_and_keeps_old_captures(tmp_path, monkeypatch):
+    old = legacy_capture(tmp_path, days_old=31)
+    original_bytes = old.read_bytes()
+    policy = tmp_path / evidence.STORAGE_POLICY
+    original_failed = Capture._failed
+
+    def retry_soon(self, error):
+        original_failed(self, error)
+        return .02
+
+    monkeypatch.setattr(Capture, "_failed", retry_soon)
+    monkeypatch.setattr(evidence, "SCAN_SECONDS", 0)
+    cap = Capture("owner", CONTRACT, root=tmp_path, budget=1, free_floor=0)
+    try:
+        assert wait_for(lambda: cap.blocked_reason == "evidence_budget_reached")
+        temporary = policy.with_suffix(".tmp")
+        temporary.write_text(json.dumps({"max_bytes": 128 * 1024**3, "review_after_days": None}))
+        temporary.replace(policy)
+        assert wait_for(lambda: cap.state == "recording")
+        cap.append(update(1), datetime.now(UTC), [])
+        assert wait_for(lambda: cap.durable_events == 1)
+        status = cap.status()
+        assert status["budget_bytes"] == 128 * 1024**3
+        assert status["storage"]["review_due_at"] is None
+        assert status["recoveries"] == 1 and status["blocked_reason"] is None
+    finally:
+        cap.close()
+    assert old.read_bytes() == original_bytes
+    assert events(cap.path)[1][0]["event_index"] == 1
+
+
+@pytest.mark.parametrize(("policy", "reason"), [
+    ({"max_bytes": 128 * 1024**3}, "invalid_storage_policy"),
+    ({"max_bytes": True, "review_after_days": None}, "invalid_storage_policy"),
+    ({"max_bytes": 128 * 1024**3, "review_after_days": False}, "invalid_storage_policy"),
+    ({"max_bytes": 128 * 1024**3, "review_after_days": None}, "disk_free_floor"),
+])
+def test_worker_storage_policy_preserves_guards(tmp_path, policy, reason):
+    (tmp_path / evidence.STORAGE_POLICY).write_text(json.dumps(policy))
+    cap = Capture("owner", CONTRACT, root=tmp_path, free_floor=2**63 - 1)
+    try:
+        assert wait_for(lambda: cap.state == "storage_blocked")
+        assert cap.blocked_reason == reason
+    finally:
+        cap.close()
+
+
 # --- worker evidence: startup -------------------------------------------------
 
 def test_slow_older_captures_do_not_hold_a_new_capture_in_starting(tmp_path, monkeypatch):

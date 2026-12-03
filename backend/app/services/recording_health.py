@@ -53,7 +53,7 @@ def _worker_evidence(owner, now, problems):
         if state not in {'recording', 'closed'}:
             problems.append(dict(code='worker_evidence_'+state, contract_id=contract,
                                  category=status.get('error_category'), reason=status.get('blocked_reason'),
-                                 action={'storage_blocked': 'Review evidence storage: budget, free space or the 30-day review boundary. Nothing is deleted automatically.',
+                                 action={'storage_blocked': 'Check the reported reason, the worker evidence storage policy and free disk space.',
                                          'retrying': 'Local storage is contended or failing; the writer is retrying.',
                                          'stalled': 'The writer has made no progress for five seconds; check the data disk.',
                                          'starting': 'The capture has not committed its first batch yet.'}.get(
@@ -70,7 +70,7 @@ def _worker_evidence(owner, now, problems):
         if due is not None and due > -REVIEW_WARNING_SECONDS and state != 'storage_blocked':
             problems.append(dict(code='worker_evidence_review_boundary_near', contract_id=contract,
                                  due_at=status['storage']['review_due_at'],
-                                 action='Recording stops at the 30-day review boundary until older captures are reviewed and archived with a verified backup.'))
+                                 action='Review the worker evidence storage policy before the configured age limit stops recording.'))
     return rows
 
 

@@ -117,8 +117,8 @@ writer phase/timing and stalled progress. Only committed events are durable.
 Saved status from a dead process does not certify current liveness; a forced
 termination may leave an unknown uncommitted tail.
 
-The existing 20 GiB evidence budget, 10 GiB disk-free floor and 30-day review
-boundary remain. No automatic purge is added. Research results and registrations
+Source captures follow the [worker evidence storage policy](topbot-worker-evidence.md)
+and its 10 GiB disk-free floor. Research results and registrations
 are local, owner-scoped SQLite under `topbot-exit-study-v1`, with a 256 MiB
 per-owner result-store bound and 10 GiB free-space floor. Result corrections
 append a new hash/revision referring to the original; original rows are retained.

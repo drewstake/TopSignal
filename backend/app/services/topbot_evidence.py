@@ -27,6 +27,7 @@ DEFAULT_BUDGET = 20 * 1024**3
 FREE_FLOOR = 10 * 1024**3
 REVIEW_SECONDS = 30 * 86400
 SCAN_SECONDS = 30
+STORAGE_POLICY = "storage-policy.json"
 CHECKPOINT_BYTES = 64 * 1024**2
 CHECKPOINT_SECONDS = 60
 START_INDEX = "capture-starts.json"
@@ -284,7 +285,10 @@ class Capture:
         self.last_commit_seconds = self.max_commit_seconds = None
         self.storage = {}
         self.checkpoint = {"runs": 0}
-        self.budget, self.free_floor = budget, free_floor
+        self.default_budget = self.budget = budget
+        self.free_floor = free_floor
+        self.review_seconds = REVIEW_SECONDS
+        self.next_policy_check = None
         self.thread = Thread(target=self._run, daemon=True, name="topbot-evidence")
         self.thread.start()
 
@@ -352,22 +356,50 @@ class Capture:
         self.phase_seconds[self.phase] = round(monotonic()-self.phase_started, 6)
         self.phase, self.phase_started = name, monotonic()
 
+    def _refresh_storage_policy(self):
+        now = monotonic()
+        if self.next_policy_check is not None and now < self.next_policy_check:
+            return
+        budget, review_seconds = self.default_budget, REVIEW_SECONDS
+        try:
+            with (self.root / STORAGE_POLICY).open("rb") as source:
+                raw = source.read(4097)
+            if len(raw) > 4096:
+                raise ValueError("oversize evidence storage policy")
+            policy = json.loads(raw)
+            budget = policy["max_bytes"]
+            days = policy["review_after_days"]
+            if type(budget) is not int or not 0 < budget <= 2**63 - 1:
+                raise ValueError("invalid evidence byte limit")
+            if days is not None and (type(days) is not int or not 1 <= days <= REVIEW_SECONDS // 86400):
+                raise ValueError("invalid evidence review interval")
+            review_seconds = None if days is None else days * 86400
+        except FileNotFoundError:
+            pass  # Existing installations retain their original byte and age limits.
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            self.blocked_reason = "invalid_storage_policy"
+            raise OverflowError("evidence_storage_review_required") from exc
+        self.budget, self.review_seconds = budget, review_seconds
+        self.next_policy_check = now + SCAN_SECONDS
+
     def _capacity(self, growth=0):
+        self._refresh_storage_policy()
         usage = inventory(self.root).usage(wait=0. if growth else 1.)
         free = shutil.disk_usage(self.root).free
         reserve = 16 * 1024**2 + growth*4  # SQLite pages plus WAL, conservatively.
         oldest = usage["oldest"]
+        review_due = oldest + self.review_seconds if oldest is not None and self.review_seconds is not None else None
         stamp = lambda value: datetime.fromtimestamp(value, timezone.utc).isoformat()
         self.storage = {"evidence_bytes": usage["used"], "disk_free_bytes": free,
                         "oldest_capture_started_at": stamp(oldest) if oldest else None,
-                        "review_due_at": stamp(oldest+REVIEW_SECONDS) if oldest else None,
+                        "review_due_at": stamp(review_due) if review_due is not None else None,
                         "estimated_capture_starts": usage["estimated_starts"],
                         "unreadable_capture_starts": usage["unreadable_starts"],
                         "scan_seconds": usage["scan_seconds"]}
         reason = ("evidence_budget_reached" if usage["used"] + reserve > self.budget else
                   "disk_free_floor" if free < self.free_floor+reserve else
-                  "retention_review_due" if oldest is not None
-                  and datetime.now(timezone.utc).timestamp()-oldest > REVIEW_SECONDS else None)
+                  "retention_review_due" if review_due is not None
+                  and datetime.now(timezone.utc).timestamp() > review_due else None)
         if reason:
             self.blocked_reason = reason
             raise OverflowError("evidence_storage_review_required")

@@ -69,20 +69,28 @@ cumulative loss, and does not block trading. A missing/corrupt event prevents
 exact-reproduction certification after that gap. Capture is never claimed durable
 until its SQLite batch commits. Crashes can lose a queued/uncommitted tail.
 
-The initial evidence-directory budget is **20 GiB**, with a **10 GiB free-space
-floor**, conservative space for SQLite/WAL growth, and a **30-day review boundary**.
-The writer checks capacity before each batch. It stops recording and reports
-`storage_blocked` rather than deleting data or changing trading rules. These
-bounds are for this additional stream; the independent recorder has its own
-budget. A directory override exists for isolated tests/controlled local storage,
+The worker checks its evidence budget and a **10 GiB free-space floor** before
+each batch, allowing headroom for SQLite and WAL growth. peteamdpc's reviewed
+policy provides **128 GiB** for worker evidence and keeps older captures
+available for replay. The independent raw recorder has its own budget.
+
+The writer reads `storage-policy.json` in the evidence directory at startup and
+rechecks about every 30 seconds, including while storage is blocked. Install a
+replacement atomically. The peteamdpc file contains
+`{"max_bytes":137438953472,"review_after_days":null}`. A positive review interval
+of 1–30 days stops writes when the oldest capture reaches that age. An explicit
+JSON `null` disables that age cutoff. With the file absent the defaults are
+20 GiB and 30 days. An invalid file stops writes with `invalid_storage_policy`.
+Existing recordings are retained at every limit.
+
+A directory override exists for isolated tests/controlled local storage,
 `TOPSIGNAL_TOPBOT_EVIDENCE_DIR`; production should use the cache default so backups
 include it. No historical input arrays or new history tables go to Supabase.
 
 Estimate growth from a representative capture before extending collection:
 compressed bytes / consumed events × expected events per day, plus SQLite/WAL
 headroom. For example, 100 compressed bytes/event at 300 events/second is roughly
-2.6 GB/day before database overhead. **The initial cap is not a promise of 30 days
-of capture.** Measure real sustained volume, inspect disk usage, and arrange
+2.6 GB/day before database overhead. Measure real sustained volume, inspect disk usage, and arrange
 verified backup and reviewed retention/capacity before a boundary is reached.
 No automatic deletion, billing change or historical-data restoration is included.
 
