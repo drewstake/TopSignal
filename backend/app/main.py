@@ -32,6 +32,7 @@ from urllib.parse import urlsplit
 
 from .services.account_refresh_requests import AccountRefreshRequests
 from .services.readiness_schema import schema_cache
+from .services import mnq_research_jobs as mnq_research
 from .database_errors import install_database_error_handlers
 
 from .input_bounds import MAX_DATABASE_ID, MAX_QUERY_OFFSET, MIN_SUPPORTED_DATE, MAX_SUPPORTED_DATE
@@ -3146,6 +3147,31 @@ def get_mnq_coverage(account_id: int, owner: str = Depends(_recorded_signal_owne
     from .services.databento_cache import default_cache_root
     from .services.mnq_coverage_report import report
     return dict(account_id=account_id, **report(default_cache_root(), owner, day, profile, lookback, horizon, section, offset))
+
+
+@app.get("/api/accounts/{account_id}/mnq-research")
+def get_mnq_research(account_id: int, owner: str = Depends(_recorded_signal_owner),
+                     dataset: mnq_research.Version | None = None, experiment: mnq_research.Version | None = None):
+    from .services.databento_cache import default_cache_root
+    try:
+        return dict(account_id=account_id, **mnq_research.dashboard(default_cache_root(), owner, dataset, experiment))
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "Research version not found.") from exc
+    except (OSError, ValueError) as exc:
+        raise HTTPException(503, "Saved MNQ research could not be verified.") from exc
+
+
+@app.post("/api/accounts/{account_id}/mnq-research", status_code=202)
+def run_mnq_research(account_id: int, request: mnq_research.Action, owner: str = Depends(_recorded_signal_owner)):
+    from .services.databento_cache import default_cache_root
+    try:
+        return mnq_research.launch(default_cache_root(), owner, request)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "Research version not found.") from exc
+    except BlockingIOError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except (OSError, ValueError) as exc:
+        raise HTTPException(503, "The MNQ research worker is unavailable.") from exc
 
 
 @app.get("/api/accounts/{account_id}/recorded-signals")

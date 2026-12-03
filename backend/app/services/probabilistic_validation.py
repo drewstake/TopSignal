@@ -43,13 +43,18 @@ def audit_candles(rows: Sequence[Candle]) -> dict:
             "note": "Full 09:30–15:45 ET coverage; early-close days excluded. Feature warmup is checked separately."}
 
 
+def chronological_holdout(days: list[str], holdout_count: int) -> tuple[list[str], list[str]]:
+    """Keep whole ordered trading sessions together on either side of the split."""
+    return days[:-holdout_count], days[-holdout_count:]
+
+
 def walk_forward_plan(days: list[str], protocol: dict) -> dict:
     minimum = protocol["minimum_total_sessions"]
     holdout_count = protocol["untouched_final_sessions"]
     if len(days) < minimum:
         return {"status": "insufficient_data", "required_sessions": minimum, "available_sessions": len(days),
                 "folds": [], "holdout_sessions": [], "holdout_evaluated": False}
-    development, holdout = days[:-holdout_count], days[-holdout_count:]
+    development, holdout = chronological_holdout(days, holdout_count)
     train, calibration, validation = (protocol[key] for key in
                                       ("training_sessions", "calibration_sessions", "validation_sessions"))
     folds = []

@@ -21,3 +21,8 @@
 .mnq-coverage thead th { font-weight: 500; color: rgb(var(--theme-muted)); }
 .mnq-coverage td { white-space: nowrap; }
 .mnq-pager { align-items: center; }
+.mnq-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
+.mnq-research-section { display: grid; gap: 10px; }
+.mnq-research-section h4 { margin-top: 6px; font-weight: 600; }
+.mnq-method code { overflow-wrap: anywhere; }
+.mnq-controls select { max-width: 100%; }

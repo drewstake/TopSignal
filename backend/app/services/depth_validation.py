@@ -98,8 +98,13 @@ def scores(predictions: list[dict], samples: list[Example], *, horizon: int = 90
             prob = prediction["forecasts"][side]["probability_net_positive"]
             observed = (sample.net if horizon == 900 else sample.short_net[horizon])[index] > 0
             p.append(prob); y.append(observed); by_day[sample.day].append((prob - observed) ** 2)
-    if not p:
-        return {"brier": None, "log_loss": None, "reliability": [], "forecasts": 0, "daily_brier": {}}
+    return {**binary_probability_scores(p, y), "daily_brier": {d: float(np.mean(v)) for d, v in by_day.items()}}
+
+
+def binary_probability_scores(p, y):
+    """Brier, log loss and the existing ten-bin calibration table on one shared population."""
+    if not len(p):
+        return {"brier": None, "log_loss": None, "reliability": [], "forecasts": 0}
     p = np.asarray(p); y = np.asarray(y, dtype=float); safe = np.clip(p, 1e-9, 1 - 1e-9)
     reliability = []
     for i in range(10):
@@ -108,7 +113,7 @@ def scores(predictions: list[dict], samples: list[Example], *, horizon: int = 90
                             "predicted": float(p[selected].mean()) if selected.any() else None,
                             "observed": float(y[selected].mean()) if selected.any() else None})
     return {"brier": float(np.mean((p - y) ** 2)), "log_loss": float(np.mean(-y * np.log(safe) - (1 - y) * np.log1p(-safe))),
-            "reliability": reliability, "forecasts": len(p), "daily_brier": {d: float(np.mean(v)) for d, v in by_day.items()}}
+            "reliability": reliability, "forecasts": len(p)}
 
 
 def ledger(samples: list[Example], proposals: list[str], *, extra_cost: float = 0., vol_boundary: float = 0.) -> list[dict]:

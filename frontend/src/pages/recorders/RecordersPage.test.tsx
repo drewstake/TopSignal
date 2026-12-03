@@ -55,6 +55,49 @@ it("shows MNQ coverage for the selected account and recalculates decision window
   expect(streamProjectXMarketDepth).not.toHaveBeenCalled();
 });
 
+it("builds from coverage, freezes a cutoff and scores a new day with the saved version", async () => {
+  const dataset = "a".repeat(64), experiment = "b".repeat(64);
+  const dates = ["2026-11-30", "2026-12-01", "2026-12-02"];
+  const requests: unknown[] = [];
+  const sessions = dates.map(day => ({ day, rows: 10, eligible: 11, excluded: 1, reasons: { missing_best_level_sizes: 1 }, coverage_errors: 0 }));
+  const model = { brier: .25, paper: { trades: 1, ticks_per_trade: -2 }, calibration: [{ n: 10, predicted: .51, observed: .5 }] };
+  vi.mocked(requestJson).mockImplementation(async (path, options) => {
+    if (!path.endsWith("/mnq-research")) return new Promise(() => {});
+    if (options?.method === "POST") {
+      requests.push(options.body);
+      return { id: String(requests.length), state: "running", message: "Verifying", request: options.body };
+    }
+    const phase = requests.length;
+    return { account_id: 2, datasets: phase ? [{ version: dataset, first: dates[0], last: dates[2], rows: 30 }] : [],
+      dataset: phase ? { version: dataset, first: dates[0], last: dates[2], rows: 30, eligible: 33, excluded: 3, sessions } : null,
+      experiments: phase >= 2 ? [{ version: experiment, train_through: dates[1] }] : [], experiment: phase >= 2 ? experiment : null,
+      job: phase ? { id: String(phase), state: "ready", version: phase === 1 ? dataset : experiment, request: requests.at(-1) } : null,
+      card: phase >= 2 ? { version: experiment, train_through: dates[1], training: dates.slice(0, 2), training_rows: 20,
+        frozen_at: "2026-12-03T17:00:00Z", rows: 10, evaluated_days: phase - 1, pending: [], daily: [], initial_holdout: [dates[2]],
+        settings: { threshold: .55, latency_us: 250000, fee_usd_per_side: .61, slippage_ticks_per_side: 1 }, baseline: model,
+        imbalance: model, difference: 0, ci95: null } : null };
+  });
+  const router = createMemoryRouter(appRouter.routes, { initialEntries: ["/recorders?account=2&view=coverage"] });
+  render(<RouterProvider router={router} />);
+  fireEvent.click(await screen.findByRole("button", { name: "Build research dataset" }));
+  await screen.findByText("No saved datasets for these recordings.");
+  fireEvent.change(screen.getByLabelText("First trade date"), { target: { value: dates[0] } });
+  fireEvent.change(screen.getByLabelText("Last trade date"), { target: { value: dates[2] } });
+  fireEvent.click(screen.getByRole("button", { name: "Build research dataset" }));
+  await screen.findByText("33 eligible = 30 exported + 3 excluded");
+  fireEvent.change(screen.getByLabelText("Train through"), { target: { value: dates[1] } });
+  fireEvent.click(screen.getByRole("button", { name: "Freeze models and score holdout" }));
+  const card = within(await screen.findByRole("region", { name: "Paired forecast scorecard" }));
+  expect(card.getByText("Evaluated trading days").nextElementSibling?.textContent).toBe("1");
+  fireEvent.change(screen.getByLabelText("Completed session to score"), { target: { value: "2026-12-03" } });
+  fireEvent.click(screen.getByRole("button", { name: "Score with frozen models" }));
+  await waitFor(() => expect(card.getByText("Evaluated trading days").nextElementSibling?.textContent).toBe("2"));
+  expect(requests).toEqual([{ action: "build", first: dates[0], last: dates[2] },
+    { action: "fit", dataset, train_through: dates[1] }, { action: "score", experiment, day: "2026-12-03" }]);
+  fireEvent.click(screen.getByRole("button", { name: "Back to coverage" }));
+  await screen.findByRole("heading", { name: "Daily MNQ coverage" });
+});
+
 it("opens an old bookmark, compares prior-day signals and preserves the selected account going both ways", async () => {
   Element.prototype.scrollIntoView = vi.fn();
   const calls: number[] = [];

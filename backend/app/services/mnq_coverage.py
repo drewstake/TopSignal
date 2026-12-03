@@ -180,14 +180,15 @@ def optional_cache(root, owner):
             index.close()
 
 
-def segment_facts(index, marker, m, totals):
+def segment_facts(index, marker, m, totals, observe=None):
     raw = marker.parent / m["file"]
     signature = child_signature(raw, marker.parent)
     if signature[2] != m["bytes"]:
         raise ValueError("Recording length changed")
     identity = sha256(json.dumps([CACHE_VERSION, m, signature], sort_keys=True).encode()).hexdigest()
     key = str(marker.relative_to(totals))
-    old = cached_fact(index, key, identity)
+    # A dataset needs the verified observations themselves, even on a summary cache hit.
+    old = cached_fact(index, key, identity) if observe is None else None
     if old is not None:
         return old
     rows = verified_rows(marker, m, totals)
@@ -196,11 +197,13 @@ def segment_facts(index, marker, m, totals):
     spans = summarize_segment(rows, m["capture_id"])
     if child_signature(raw, marker.parent) != signature:
         raise ValueError("Recording changed during verification")
+    if observe is not None:
+        observe(key, m, rows)
     save_fact(index, key, identity, spans)
     return spans
 
 
-def market_facts(root, owner, start, end):
+def market_facts(root, owner, start, end, *, observe=None):
     totals = root / "depth-recordings-v1" / "totals"
     spans, errors, through = [], 0, None
     if not totals.is_dir():
@@ -246,7 +249,7 @@ def market_facts(root, owner, start, end):
                             previous = m["last_index"]
                             continue
                         try:
-                            facts = segment_facts(index, marker, m, totals)
+                            facts = segment_facts(index, marker, m, totals, observe)
                         except ERRORS:
                             spans.append([int(first), int(last)+1, "", "unreadable"])
                             raise

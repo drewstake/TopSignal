@@ -1,6 +1,8 @@
 import { useEffect, useState, type FormEvent } from "react";
+import { useSearchParams } from "react-router-dom";
 import { requestJson } from "../../lib/api";
 import { usePageVisibility } from "../bot/usePageVisibility";
+import { MnqResearch } from "./MnqResearch";
 import "./MnqCoverage.css";
 
 type Profile = "market" | "worker";
@@ -31,6 +33,14 @@ function duration(seconds: number | undefined) {
 const percent = (n: number, d: number) => d ? `${(100 * n / d).toLocaleString("en-US", { maximumFractionDigits: 2 })}%` : "—";
 
 export function MnqCoverage({ accountId }: { accountId: number }) {
+  const [search, setSearch] = useSearchParams();
+  const research = search.get("research") === "imbalance";
+  function showResearch(open: boolean) {
+    const next = new URLSearchParams(search);
+    if (open) next.set("research", "imbalance");
+    else next.delete("research");
+    setSearch(next);
+  }
   const [day, setDay] = useState("");
   const [profile, setProfile] = useState<Profile>("market");
   const [model, setModel] = useState({ lookback: 60, horizon: 60 });
@@ -42,7 +52,7 @@ export function MnqCoverage({ accountId }: { accountId: number }) {
   const key = [accountId, day, profile, model.lookback, model.horizon, section, offset, attempt].join("/");
   const visible = usePageVisibility();
   useEffect(() => {
-    if (!visible) return;
+    if (!visible || research) return;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
     async function refresh() {
@@ -64,7 +74,7 @@ export function MnqCoverage({ accountId }: { accountId: number }) {
     }
     void refresh();
     return () => { controller.abort(); clearTimeout(timer); };
-  }, [accountId, day, profile, model, section, offset, key, visible]);
+  }, [accountId, day, profile, model, section, offset, key, visible, research]);
 
   const data = snapshot?.key === key ? snapshot.data : null;
   const detail = data?.detail;
@@ -75,9 +85,12 @@ export function MnqCoverage({ accountId }: { accountId: number }) {
     setModel({ lookback: Number(fields.get("lookback")), horizon: Number(fields.get("horizon")) });
     setOffset(0);
   }
+  if (research) return <MnqResearch accountId={accountId} initialDay={data?.recent.find(s => s.complete)?.day ?? ""}
+    onBack={() => showResearch(false)} />;
   return <section className="mnq-coverage" aria-labelledby="mnq-coverage-title">
-    <header><h2 id="mnq-coverage-title">Daily MNQ coverage</h2>
-      <p>Choose a trade date and the inputs your model needs. All times are Eastern.</p></header>
+    <header className="mnq-heading"><div><h2 id="mnq-coverage-title">Daily MNQ coverage</h2>
+      <p>Choose a trade date and the inputs your model needs. All times are Eastern.</p></div>
+      <button type="button" onClick={() => showResearch(true)}>Build research dataset</button></header>
     <div className="mnq-controls">
       <label>Trade date<input type="date" value={day || data?.day || ""} onChange={e => chooseDay(e.target.value)} /></label>
       <label>Model inputs<select value={profile} onChange={e => { setProfile(e.target.value as Profile); setOffset(0); }}>
