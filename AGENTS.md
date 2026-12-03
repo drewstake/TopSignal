@@ -7,6 +7,17 @@ Follow [the runbook](docs/releasing.md), preserve unrelated work and keep the lo
 app closed. Verify the served page before telling the user to refresh peteamdpc.
 Report the release lane and timing.
 
+For every push or deployment, use the following PR template. Put it in the PR
+description when using a PR. For a direct push, including `release -- ship`,
+put it in the commit body after a short subject and a blank line. Fill in each
+Markdown heading with details specific to the change.
+
+- `## What changed` — Summarize the edits in plain language.
+- `## Why` — Explain the problem or reason for the change.
+- `## Impact` — Describe what users, operators, or developers will experience.
+- `## Validation` — List the checks run and their results. Identify any checks
+  still pending at push time.
+
 If the user asks to prepare and hold for “okay deploy”, push and stage with
 `--prepare-only`, then resume the prepared SHA on approval. Surface a research
 wait promptly and follow the runbook for release-specific approval.
