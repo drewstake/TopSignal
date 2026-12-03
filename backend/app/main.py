@@ -3137,6 +3137,17 @@ def _recorded_signal_owner(account_id: int, response: Response, db: Session = De
     return owner
 
 
+@app.get("/api/accounts/{account_id}/mnq-coverage")
+def get_mnq_coverage(account_id: int, owner: str = Depends(_recorded_signal_owner),
+                     day: date | None = Query(None, ge=MIN_SUPPORTED_DATE, le=MAX_SUPPORTED_DATE),
+                     profile: Literal["market", "worker"] = "market",
+                     lookback: int = Query(60, ge=0, le=14400), horizon: int = Query(60, ge=0, le=14400),
+                     section: Literal["gaps", "windows"] = "gaps", offset: int = Query(0, ge=0, le=86400)):
+    from .services.databento_cache import default_cache_root
+    from .services.mnq_coverage_report import report
+    return dict(account_id=account_id, **report(default_cache_root(), owner, day, profile, lookback, horizon, section, offset))
+
+
 @app.get("/api/accounts/{account_id}/recorded-signals")
 def list_recorded_signals(account_id: int, owner: str = Depends(_recorded_signal_owner),
                           day: date | None = Query(None, ge=MIN_SUPPORTED_DATE, le=MAX_SUPPORTED_DATE),

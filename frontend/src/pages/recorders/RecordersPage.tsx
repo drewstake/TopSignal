@@ -8,6 +8,7 @@ import { SignalPanel } from "../bot/TopBotEdgePanel";
 import { TopBotResearchStatus } from "../bot/TopBotResearchStatus";
 import { TopBotTradeRecorder } from "../bot/TopBotTradeRecorder";
 import { CaptureHealth } from "./CaptureHealth";
+import { MnqCoverage } from "./MnqCoverage";
 import { RecordedLiquidity } from "./RecordedLiquidity";
 import { RecordedSignalReplay } from "./RecordedSignalReplay";
 import "../bot/TopBotDashboard.css";
@@ -29,7 +30,7 @@ export function RecordersPage() {
 
 function AccountRecordings({ accountId }: { accountId: number }) {
   const [search, setSearch] = useSearchParams();
-  const views = { trades: "Trade recordings", signals: "Signal replay", liquidity: "Recorded liquidity", research: "Research & comparisons" };
+  const views = { trades: "Trade recordings", coverage: "MNQ coverage", signals: "Signal replay", liquidity: "Recorded liquidity", research: "Research & comparisons" };
   const requested = search.get("view") ?? "trades";
   const view = Object.hasOwn(views, requested) ? requested : "trades";
   const report = useImbalanceReport(view === "liquidity" || view === "research" ? accountId : null);
@@ -42,6 +43,7 @@ function AccountRecordings({ accountId }: { accountId: number }) {
       }}>{label}</button>)}</nav>
     <div className="recordings-body">
       {view === "trades" && <TopBotTradeRecorder accountId={accountId} initiallyExpanded />}
+      {view === "coverage" && <MnqCoverage key={accountId} accountId={accountId} />}
       {view === "signals" && <RecordedSignalReplay accountId={accountId} />}
       {view === "liquidity" && <RecordedLiquidity accountId={accountId} recordedContract={report.data?.contract} />}
       {view === "research" && <>

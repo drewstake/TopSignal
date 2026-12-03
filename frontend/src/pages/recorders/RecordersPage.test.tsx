@@ -23,6 +23,38 @@ vi.mock("../bot/TopBotResearchStatus", () => ({ TopBotResearchStatus: () => <sec
 vi.mock("../../app/AccountAccess", () => ({ AccountAccess: ({ children }: { children: React.ReactNode }) => children }));
 afterEach(() => { cleanup(); vi.resetAllMocks(); window.localStorage.clear(); });
 
+it("shows MNQ coverage for the selected account and recalculates decision windows", async () => {
+  Element.prototype.scrollIntoView = vi.fn();
+  vi.mocked(requestJson).mockImplementation(async (path, options) => {
+    if (path !== "/api/accounts/2/mnq-coverage") return new Promise(() => {});
+    const query = options?.query ?? {};
+    const day = query.day || "2026-12-03";
+    const window = query.section === "windows";
+    const reason = query.profile === "worker" ? "Worker inputs saved, continuity unverified" : "No saved observations";
+    return { day, account_id: 2, current: false, state: "ready", recent: [{ day: "2026-12-02", status: "Selected windows", eligible: 60, longest: 180 }],
+      detail: { day, elapsed: 200, scheduled: 200, complete: true, usable: 180, eligible: 60, longest: 180, window_count: 1,
+        status: "Selected windows", as_of: "2026-12-03T17:00:00Z", through: 1796317200, errors: 0, parts: [],
+        total: 1, offset: 0, page_size: 20, rows: [{ start: 1796310000, end: 1796310060,
+          reason, contract: window ? "CON.F.US.MNQ.Z26" : null }] } };
+  });
+  const router = createMemoryRouter(appRouter.routes, { initialEntries: ["/recorders?account=2&view=coverage"] });
+  render(<RouterProvider router={router} />);
+  const view = within(await screen.findByRole("region", { name: "Daily MNQ coverage" }));
+  await view.findByText("No saved observations");
+  fireEvent.change(view.getByLabelText("Model inputs"), { target: { value: "worker" } });
+  await view.findByText("Worker inputs saved, continuity unverified");
+  fireEvent.change(view.getByLabelText("Lookback (s)"), { target: { value: "30" } });
+  fireEvent.click(view.getByRole("button", { name: "Apply" }));
+  await view.findByText("Worker inputs saved, continuity unverified");
+  fireEvent.click(view.getByRole("button", { name: "Eligible decision windows" }));
+  await view.findByText("CON.F.US.MNQ.Z26");
+  fireEvent.click(view.getByRole("button", { name: "2026-12-02" }));
+  await view.findByRole("heading", { name: /2026-12-02 · Selected windows/ });
+  const calls = vi.mocked(requestJson).mock.calls.filter(([path]) => path.endsWith("/mnq-coverage"));
+  expect(calls.at(-1)?.[1]?.query).toMatchObject({ profile: "worker", section: "windows", lookback: 30, horizon: 60, day: "2026-12-02" });
+  expect(streamProjectXMarketDepth).not.toHaveBeenCalled();
+});
+
 it("opens an old bookmark, compares prior-day signals and preserves the selected account going both ways", async () => {
   Element.prototype.scrollIntoView = vi.fn();
   const calls: number[] = [];
