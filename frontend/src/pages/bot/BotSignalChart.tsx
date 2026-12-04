@@ -36,7 +36,7 @@ import {
 import { ENABLE_PERF_LOGS, logPerfInfo } from "../../lib/perf";
 import { APP_THEME_CHANGED_EVENT } from "../../lib/theme";
 import { DEMO_AS_OF_ISO } from "../../lib/demoScenario";
-import type { BotActivity, BotConfig, BotEvaluation, BotTimeframeUnit, ProjectXMarketCandle, ProjectXMarketPrice } from "../../lib/types";
+import type { BotActivity, BotConfig, BotDecision, BotEvaluation, BotTimeframeUnit, ProjectXMarketCandle, ProjectXMarketPrice } from "../../lib/types";
 import {
   buildBotCandleCacheKey,
   filterMarketCandlesForWindow,
@@ -154,6 +154,7 @@ import {
   type BotDrawingStorageScope,
 } from "./botDrawingStorage";
 import {
+  buildActivityEvaluation,
   buildEvaluationOverlayModel,
   decisionMatchesBotMarket,
   isActionableEvaluation,
@@ -265,6 +266,8 @@ interface ChartHandles {
 interface BotSignalChartProps {
   /** Monitoring view: candles, volume and recorded executions; no manual TA tools. */
   monitorOnly?: boolean;
+  /** Latest decision confirmed by the live monitor for the running bot. */
+  monitorDecision?: BotDecision | null;
   bot: BotConfig | null;
   /** Read-only market chart when no saved bot is selected. Never authorizes execution. */
   market?: BotChartMarket | null;
@@ -342,7 +345,7 @@ interface LiquidityDragState {
 
 // Every chart, including the MNQ monitor, reads its exact contract's history
 // from ProjectX. The retired Databento archive is not a chart dependency.
-export function BotSignalChart({ monitorOnly = false, bot: savedBot, market, demoMode = false, authenticatedCacheScope, activity, lastEvaluation, refreshToken, onMarketData }: BotSignalChartProps) {
+export function BotSignalChart({ monitorOnly = false, monitorDecision, bot: savedBot, market, demoMode = false, authenticatedCacheScope, activity, lastEvaluation, refreshToken, onMarketData }: BotSignalChartProps) {
   const pageVisible = usePageVisibility();
   // Streams survive brief tab switches; polling still pauses immediately.
   const streamsEnabled = useStreamVisibility();
@@ -600,16 +603,19 @@ export function BotSignalChart({ monitorOnly = false, bot: savedBot, market, dem
       actionableEvaluationsRef.current.set(lastEvaluation.config.id, lastEvaluation);
     }
   }, [lastEvaluation]);
-  const latestActionableEvaluation = useMemo(
-    () =>
-      selectLatestActionableEvaluation({
-        bot: savedBot,
-        activity,
-        lastEvaluation,
-        cachedEvaluation: savedBot ? actionableEvaluationsRef.current.get(savedBot.id) ?? null : null,
-      }),
-    [activity, savedBot, lastEvaluation],
-  );
+  const overlayEvaluation = useMemo(() => {
+    if (monitorOnly) {
+      return savedBot && monitorDecision && decisionMatchesBotMarket(monitorDecision, savedBot)
+        ? buildActivityEvaluation(savedBot, monitorDecision)
+        : null;
+    }
+    return selectLatestActionableEvaluation({
+      bot: savedBot,
+      activity,
+      lastEvaluation,
+      cachedEvaluation: savedBot ? actionableEvaluationsRef.current.get(savedBot.id) ?? null : null,
+    });
+  }, [activity, savedBot, lastEvaluation, monitorOnly, monitorDecision]);
   const latestClosedCandle = useMemo(
     () =>
       marketDataMatchesContext
@@ -617,13 +623,10 @@ export function BotSignalChart({ monitorOnly = false, bot: savedBot, market, dem
         : null,
     [candles, marketDataMatchesContext],
   );
-  const evaluationOverlayModel = useMemo(
-    () =>
-      buildEvaluationOverlayModel(latestActionableEvaluation, {
-        latestClosedTimestamp: latestClosedCandle?.timestamp ?? null,
-      }),
-    [latestActionableEvaluation, latestClosedCandle?.timestamp],
-  );
+  const evaluationOverlayModel = useMemo(() => {
+    const model = buildEvaluationOverlayModel(overlayEvaluation, closedChartCandles);
+    return monitorOnly && model?.staleness.status !== "fresh" ? null : model;
+  }, [overlayEvaluation, closedChartCandles, monitorOnly]);
   const livePricePoint = useMemo<LivePricePoint | null>(() => {
     if (!marketDataMatchesContext) {
       return null;

@@ -1,5 +1,4 @@
-import type { BotActivity, BotConfig, BotDecision, BotEvaluation, BotTimeframeUnit } from "../../lib/types";
-import { intervalSecondsFor } from "./botCandleGaps";
+import type { BotActivity, BotConfig, BotDecision, BotEvaluation } from "../../lib/types";
 
 export const DEFAULT_EVALUATION_STALE_AFTER_BARS = 2;
 
@@ -62,13 +61,8 @@ export interface EvaluationOverlayModel {
   riskRewardRatioSource: "levels" | "api" | null;
 }
 
-export interface BuildEvaluationOverlayOptions {
-  /** Timestamp of the newest closed candle visible to the chart. */
-  latestClosedTimestamp?: string | Date | null;
-  timeframeUnit?: BotTimeframeUnit;
-  timeframeUnitNumber?: number;
-  staleAfterBars?: number;
-}
+/** Confirmed chart candles in ascending order, with timestamps in epoch seconds. */
+type ClosedChartBars = readonly { time: number }[];
 
 export interface SelectLatestActionableEvaluationInput {
   bot: BotConfig | null;
@@ -122,7 +116,7 @@ export function selectLatestActionableEvaluation({
  */
 export function buildEvaluationOverlayModel(
   evaluation: BotEvaluation | null,
-  options: BuildEvaluationOverlayOptions = {},
+  closedBars: ClosedChartBars = [],
 ): EvaluationOverlayModel | null {
   if (!evaluation || !isActionableDecision(evaluation.decision) || !isActionableEvaluationAction(evaluation.decision.action) || evaluation.status === "risk_blocked") {
     return null;
@@ -132,15 +126,7 @@ export function buildEvaluationOverlayModel(
   const levels = extractEvaluationOverlayLevels(evaluation);
   const geometry = buildEvaluationOverlayGeometry(action, levels);
   const timestampMs = evaluationCandleTimestampMs(evaluation);
-  const timeframeUnit = options.timeframeUnit ?? evaluation.config.timeframe_unit;
-  const timeframeUnitNumber = options.timeframeUnitNumber ?? evaluation.config.timeframe_unit_number;
-  const staleness = buildEvaluationOverlayStaleness(
-    timestampMs,
-    options.latestClosedTimestamp ?? null,
-    timeframeUnit,
-    timeframeUnitNumber,
-    options.staleAfterBars,
-  );
+  const staleness = buildEvaluationOverlayStaleness(timestampMs, closedBars);
   const apiRatio = finiteNonNegativeNumber(evaluation.analysis?.trade_evaluation?.features.risk_reward_ratio);
   const riskRewardRatio = geometry.riskRewardRatio ?? apiRatio;
 
@@ -222,41 +208,31 @@ export function evaluationCandleTimestampMs(evaluation: BotEvaluation): number |
 
 export function buildEvaluationOverlayStaleness(
   evaluationTimestampMs: number | null,
-  latestClosedTimestamp: string | Date | null,
-  timeframeUnit: BotTimeframeUnit,
-  timeframeUnitNumber: number,
+  closedBars: ClosedChartBars,
   staleAfterBars = DEFAULT_EVALUATION_STALE_AFTER_BARS,
 ): EvaluationOverlayStaleness {
   const threshold = Number.isFinite(staleAfterBars)
     ? Math.max(1, Math.trunc(staleAfterBars))
     : DEFAULT_EVALUATION_STALE_AFTER_BARS;
-  const latestClosedMs = timestampMs(latestClosedTimestamp);
-  const normalizedLatestTimestamp = latestClosedMs === null ? null : new Date(latestClosedMs).toISOString();
-  const intervalMs = intervalSecondsFor(timeframeUnit, timeframeUnitNumber) * 1000;
-  if (
-    evaluationTimestampMs === null ||
-    !Number.isFinite(evaluationTimestampMs) ||
-    latestClosedMs === null ||
-    !Number.isFinite(intervalMs) ||
-    intervalMs <= 0
-  ) {
-    return {
-      status: "unknown",
-      isStale: false,
-      barsBehind: null,
-      staleAfterBars: threshold,
-      latestClosedTimestamp: normalizedLatestTimestamp,
-    };
+  const latest = closedBars.at(-1);
+  const latestClosedTimestamp = latest ? new Date(latest.time * 1000).toISOString() : null;
+  if (!latest || evaluationTimestampMs === null || !Number.isFinite(evaluationTimestampMs)) {
+    return { status: "unknown", isStale: false, barsBehind: null, staleAfterBars: threshold, latestClosedTimestamp };
   }
 
-  const barsBehind = Math.max(0, Math.floor((latestClosedMs - evaluationTimestampMs) / intervalMs));
-  const isStale = barsBehind >= threshold;
+  let newerBars = 0;
+  for (let i = closedBars.length - 1; i >= 0 && closedBars[i].time * 1000 > evaluationTimestampMs; i--) {
+    newerBars++;
+  }
+  // Before the first loaded candle we know only a lower bound on the signal's age.
+  const barsBehind = newerBars === closedBars.length ? null : newerBars;
+  const isStale = newerBars >= threshold;
   return {
-    status: isStale ? "stale" : "fresh",
+    status: isStale ? "stale" : barsBehind === null ? "unknown" : "fresh",
     isStale,
     barsBehind,
     staleAfterBars: threshold,
-    latestClosedTimestamp: normalizedLatestTimestamp,
+    latestClosedTimestamp,
   };
 }
 
@@ -315,7 +291,7 @@ function activityConfigMatchesBotMarket(activity: BotActivity | null, bot: BotCo
   );
 }
 
-function buildActivityEvaluation(config: BotConfig, decision: BotDecision): BotEvaluation {
+export function buildActivityEvaluation(config: BotConfig, decision: BotDecision): BotEvaluation {
   return {
     status: "evaluated",
     correlation_id: null,

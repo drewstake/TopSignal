@@ -138,6 +138,7 @@ function TopBotDashboard({ accountId, pending, unavailable, demoMode }: {
     <div className="bot-live-workspace">
       <section className="topbot-chart-shell" aria-label="Live market chart">
         {monitor.bot ? <SignalChart key={monitor.bot.id} monitorOnly bot={monitor.bot} authenticatedCacheScope={monitor.scope}
+          monitorDecision={monitor.status.color === "green" && !stale ? decision : null}
           activity={monitor.activity} lastEvaluation={null} refreshToken={0} onMarketData={setSnapshot} />
           : <MarketChart monitorOnly enabled={!demoMode} onMarketData={setSnapshot} onMarketResolved={onMarketResolved} />}
       </section>

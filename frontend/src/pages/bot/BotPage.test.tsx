@@ -16,7 +16,8 @@ vi.mock("react-router-dom", async importOriginal => ({ ...await importOriginal<t
 vi.mock("../../lib/demoMode", () => ({ useDemoMode: () => ({ enabled: false }) }));
 vi.mock("./usePageVisibility", () => ({ usePageVisibility: () => true }));
 
-vi.mock("./BotSignalChart", () => ({ BotSignalChart: () => <div>Chart</div> }));
+vi.mock("./BotSignalChart", () => ({ BotSignalChart: ({ monitorDecision }: { monitorDecision?: BotActivity["decisions"][number] | null }) =>
+  <div data-decision-id={monitorDecision?.id}>Chart</div> }));
 vi.mock("./ProjectXSignalChart", () => ({ ProjectXSignalChart: () => <div>Market chart</div> }));
 vi.mock("./OrderBookPanel", () => ({ OrderBookPanel: () => <div>Order book</div> }));
 vi.mock("./LiquidityHeatmapPanel", () => ({ LiquidityHeatmapPanel: () => <div>Liquidity heatmap</div> }));
@@ -59,6 +60,19 @@ it("ages a depth evaluation from its own recorded time, including candle-less HO
   expect(decisionIsStale(decision, scoped, Date.parse(created) + 30_000)).toBe(false);
   expect(decisionIsStale(decision, scoped, Date.parse(created) + 1_200_000)).toBe(true);
   expect(decisionIsStale({ ...decision, raw_payload: {} }, scoped, Date.parse(created))).toBe(true);
+});
+
+it.each(["running", "stopped"] as const)("passes the latest run's decision to the chart only while running (%s)", async status => {
+  const at = new Date().toISOString();
+  const config = { ...bot, enabled: status === "running", timeframe_unit: "minute" as const, timeframe_unit_number: 5 };
+  const buy = { id: 51, bot_config_id: bot.id, bot_run_id: 1, account_id: 1, contract_id: "MNQ", symbol: "MNQ",
+    decision_type: "signal", action: "BUY" as const, price: 100, quantity: 1, reason: "Depth entry",
+    candle_timestamp: at, created_at: at, raw_payload: { depth_entry: {} } };
+  vi.mocked(botsApi.getActivity).mockResolvedValue({ ...activity, config, runs: [{ ...activity.runs[0], status }],
+    decisions: [{ ...buy, bot_run_id: 0, id: 52 }, buy] });
+  render(<MemoryRouter><BotPage /></MemoryRouter>);
+  const chart = await screen.findByText("Chart");
+  expect(chart.getAttribute("data-decision-id")).toBe(status === "running" ? "51" : null);
 });
 
 it("explains the open-position pause and keeps yesterday's risk event in history", async () => {

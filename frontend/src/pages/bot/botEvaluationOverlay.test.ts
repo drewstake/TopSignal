@@ -161,11 +161,7 @@ describe("buildEvaluationOverlayModel", () => {
         tradeLevels: { entry: 100, stop: 98, target: 104 },
         analysisTimestamp: "2026-07-09T14:00:00.000Z",
       }),
-      {
-        latestClosedTimestamp: "2026-07-09T14:10:00.000Z",
-        timeframeUnit: "minute",
-        timeframeUnitNumber: 5,
-      },
+      closedBars("2026-07-09T14:00:00Z", "2026-07-09T14:05:00Z", "2026-07-09T14:10:00Z"),
     );
 
     expect(model).not.toBeNull();
@@ -239,33 +235,35 @@ describe("evaluation timestamp and stale semantics", () => {
     expect(evaluationCandleTimestampMs(withDecision)).toBe(Date.parse("2026-07-09T14:15:00.000Z"));
   });
 
-  it("marks one newer bar fresh, two newer bars stale, and missing timestamps unknown", () => {
-    expect(
-      buildEvaluationOverlayStaleness(
-        Date.parse("2026-07-09T14:00:00.000Z"),
-        "2026-07-09T14:05:00.000Z",
-        "minute",
-        5,
-      ),
-    ).toMatchObject({ status: "fresh", isStale: false, barsBehind: 1 });
-    expect(
-      buildEvaluationOverlayStaleness(
-        Date.parse("2026-07-09T14:00:00.000Z"),
-        "2026-07-09T14:10:00.000Z",
-        "minute",
-        5,
-      ),
-    ).toMatchObject({ status: "stale", isStale: true, barsBehind: 2 });
-    expect(buildEvaluationOverlayStaleness(null, null, "minute", 5)).toMatchObject({
+  it("counts closed bars on the displayed timeframe across a weekend", () => {
+    const bars = closedBars("2026-12-04T21:45:00Z", "2026-12-06T23:00:00Z", "2026-12-06T23:15:00Z");
+    const signal = Date.parse("2026-12-04T21:48:00Z");
+    expect(buildEvaluationOverlayStaleness(signal, bars.slice(0, 2)))
+      .toMatchObject({ status: "fresh", isStale: false, barsBehind: 1 });
+    expect(buildEvaluationOverlayStaleness(signal, bars))
+      .toMatchObject({ status: "stale", isStale: true, barsBehind: 2 });
+  });
+
+  it("does not invent an exact bar count outside the loaded history", () => {
+    const bars = closedBars("2026-07-09T14:00:00Z", "2026-07-09T14:05:00Z");
+    const older = Date.parse("2026-07-09T13:00:00Z");
+    expect(buildEvaluationOverlayStaleness(older, bars.slice(0, 1)))
+      .toMatchObject({ status: "unknown", barsBehind: null });
+    expect(buildEvaluationOverlayStaleness(older, bars))
+      .toMatchObject({ status: "stale", barsBehind: null });
+    expect(buildEvaluationOverlayStaleness(null, [])).toMatchObject({
       status: "unknown",
       isStale: false,
       barsBehind: null,
     });
-    expect(
-      buildEvaluationOverlayStaleness(Number.NaN, "2026-07-09T14:10:00.000Z", "minute", 5, Number.NaN),
-    ).toMatchObject({ status: "unknown", barsBehind: null, staleAfterBars: 2 });
+    expect(buildEvaluationOverlayStaleness(Number.NaN, bars, Number.NaN))
+      .toMatchObject({ status: "unknown", barsBehind: null, staleAfterBars: 2 });
   });
 });
+
+function closedBars(...timestamps: string[]) {
+  return timestamps.map(stamp => ({ time: Date.parse(stamp) / 1000 }));
+}
 
 interface EvaluationOverrides {
   action?: BotEvaluation["decision"]["action"];

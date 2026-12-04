@@ -3,7 +3,7 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import * as api from "../../lib/api";
-import type { BotConfig, ProjectXMarketCandle } from "../../lib/types";
+import type { BotConfig, BotDecision, ProjectXMarketCandle } from "../../lib/types";
 import { BotSignalChart } from "./BotSignalChart";
 import { findCandleGaps, isFuturesSessionOpen } from "./botCandleGaps";
 import { buildBotCandleCacheKey, writeBotCandleCache } from "./botCandleCache";
@@ -14,6 +14,10 @@ import type { BotConfigListResponse } from "../../lib/types";
 
 const setMarkers = vi.hoisted(() => vi.fn());
 const chartSeries = vi.hoisted(() => ({ update: vi.fn(), setData: vi.fn() }));
+const priceLines = vi.hoisted(() => ({
+  create: vi.fn((options: { id?: string }) => ({ id: options.id, applyOptions: vi.fn() })),
+  remove: vi.fn(),
+}));
 const viewport = vi.hoisted(() => ({ getVisibleRange: vi.fn(), setVisibleRange: vi.fn(), fitContent: vi.fn() }));
 
 vi.mock("lightweight-charts", async (importOriginal) => {
@@ -21,7 +25,7 @@ vi.mock("lightweight-charts", async (importOriginal) => {
   const scale = { ...viewport, applyOptions: vi.fn(), getVisibleLogicalRange: () => null, subscribeVisibleLogicalRangeChange: vi.fn(),
     unsubscribeVisibleLogicalRangeChange: vi.fn(), setVisibleLogicalRange: vi.fn() };
   const series = { ...chartSeries, applyOptions: vi.fn(), priceScale: () => scale,
-    createPriceLine: () => ({ applyOptions: vi.fn() }), removePriceLine: vi.fn() };
+    createPriceLine: priceLines.create, removePriceLine: priceLines.remove };
   return { ...actual,
     createChart: () => ({ applyOptions: vi.fn(), resize: vi.fn(), addSeries: () => series, panes: () => [], timeScale: () => scale,
       paneSize: () => ({ width: 0, height: 0 }),
@@ -93,6 +97,38 @@ it("keeps the monitor chart free of drawing tools and redundant timeframe warmin
   expect(screen.queryByText("Stale candles")).toBeNull();
   expect(screen.getByText("Market closed")).not.toBeNull();
   expect(vi.mocked(api.botsApi.getCandles).mock.calls.every(([query]) => query.unit === "minute" && query.unitNumber === 5)).toBe(true);
+});
+
+it("clears expired or superseded monitor levels and keeps the recorded signal markers", async () => {
+  const marketBot = { ...bot, enabled: true };
+  const times = ["2026-09-04T20:45:00Z", "2026-09-04T20:50:00Z", "2026-09-04T20:55:00Z"];
+  vi.mocked(api.botsApi.getCandles).mockResolvedValue(times.map(timestamp => ({
+    id: null, contract_id: bot.contract_id, symbol: bot.symbol, unit: "minute", unit_number: 5, timestamp,
+    open: 100, high: 101, low: 99, close: 100, volume: 10, is_partial: false, live: false, fetched_at: null,
+  })));
+  const buy: BotDecision = { id: 51, bot_config_id: bot.id, bot_run_id: 4, account_id: bot.account_id,
+    contract_id: bot.contract_id, symbol: bot.symbol, created_at: times[0], candle_timestamp: times[0],
+    decision_type: "signal", action: "BUY", reason: "Entry", price: 100, quantity: 1 };
+  const sell: BotDecision = { ...buy, id: 52, created_at: times[2], candle_timestamp: times[2], action: "SELL" };
+  const activity = { config: marketBot, runs: [], decisions: [sell, buy], order_attempts: [], risk_events: [] };
+  vi.mocked(api.botsApi.getActivity).mockResolvedValue(activity);
+  const chart = (decision: BotDecision | null) => <BotSignalChart monitorOnly bot={marketBot}
+    authenticatedCacheScope="monitor-signals" activity={activity} monitorDecision={decision} lastEvaluation={null} refreshToken={0} />;
+  const view = render(chart(buy));
+  await settle();
+  const note = () => screen.queryByRole("note", { name: "Latest actionable evaluation overlay" });
+  expect(note()).toBeNull();
+  expect(setMarkers.mock.lastCall?.[0]).toEqual(expect.arrayContaining([expect.objectContaining({ shape: "arrowUp" })]));
+  view.rerender(chart(sell));
+  expect(note()?.textContent).toContain("Latest SELL");
+  const entry = priceLines.create.mock.results.at(-1)?.value;
+  expect(entry?.id).toBe("evaluation-entry");
+  view.rerender(chart({ ...sell, id: 53, action: "HOLD" }));
+  expect(note()).toBeNull();
+  expect(priceLines.remove).toHaveBeenCalledWith(entry);
+  view.rerender(chart(null));
+  expect(note()).toBeNull();
+  expect(setMarkers.mock.lastCall?.[0]).toEqual(expect.arrayContaining([expect.objectContaining({ shape: "arrowDown" })]));
 });
 
 it("loads bounded signal history for the chart range and selected execution mode", async () => {
