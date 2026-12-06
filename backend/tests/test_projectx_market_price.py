@@ -407,24 +407,18 @@ def test_registry_grace_reuses_the_live_provider_session_after_a_brief_viewer_ga
     asyncio.run(scenario())
 
 
-def test_feed_state_logs_distinguish_price_and_trade_hubs(caplog):
-    from app.services.projectx_market_trades import ProjectXMarketTradesSession
-
+def test_feed_state_logs_identify_the_shared_display_hub(caplog):
     async def scenario():
-        for factory in (ProjectXMarketPriceSession, ProjectXMarketTradesSession):
-            class Idle(factory):
-                async def _run_connection_loop(self):
-                    await asyncio.Event().wait()
-            session = Idle(client=object(), now=lambda: datetime.fromisoformat("2026-09-08T14:00:00+00:00"))
-            session.set_observation_user("viewer")
-            subscription = await session.subscribe(CONTRACT)
-            await session._broadcast_state("connected")
-            await subscription.close()
+        session = IdlePriceSession(client=object())
+        session.set_observation_user("viewer")
+        subscription = await session.subscribe(CONTRACT)
+        await session._broadcast_state("connected")
+        await subscription.close()
     with caplog.at_level("INFO"):
         asyncio.run(scenario())
     kinds = [json.loads(record.getMessage())["stream_kind"] for record in caplog.records
              if "projectx_feed_state" in record.getMessage()]
-    assert "price" in kinds and "trades" in kinds
+    assert "price" in kinds
 
 
 def test_event_loop_monitor_reports_backend_stalls(caplog):

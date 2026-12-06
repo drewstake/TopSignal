@@ -2178,7 +2178,9 @@ function parseMarketDepthState(value: unknown): ProjectXMarketDepthState | null 
   if (message !== undefined && message !== null && typeof message !== "string") {
     return null;
   }
-  return { contract_id: candidate.contract_id, state, message: message ?? null };
+  return { contract_id: candidate.contract_id, state, message: message ?? null,
+    ...(typeof candidate.observed_at_ms === "number" && Number.isSafeInteger(candidate.observed_at_ms)
+      && { observed_at_ms: candidate.observed_at_ms }) };
 }
 
 function parseMarketDepthSnapshot(value: unknown): ProjectXMarketDepthSnapshot | null {
@@ -2309,7 +2311,7 @@ export function streamProjectXMarketTrades(contractId: string, callbacks: Market
     if (!signal.aborted) callbacks.onState({ contract_id: contract, state: status, message });
   };
   const unsubscribe = subscribeToDemoModeChanges(({ enabled }) => {
-    if (enabled) { state("unavailable", "Trade bubbles unavailable in Demo Mode."); controller.abort(); }
+    if (enabled) { state("unavailable", "Live trade feed unavailable in Demo Mode."); controller.abort(); }
   });
   async function run() {
     if (!contract || isDemoModeEnabled()) { state("unavailable", "Live trade feed unavailable."); return; }
@@ -2423,13 +2425,11 @@ function parseMarketTradesSseFrame(frame: string): MarketTradesStreamEvent | nul
     }
   }
   if (dataLines.length === 0) {
+    if (event === "trades" || event === "state") throw new Error("Trade feed frame has no data.");
     return null;
   }
-  try {
-    return { event, data: JSON.parse(dataLines.join("\n")) as unknown };
-  } catch {
-    return null;
-  }
+  // A malformed batch interrupts coverage just like a truncated connection.
+  return { event, data: JSON.parse(dataLines.join("\n")) as unknown };
 }
 
 export const botsApi = {

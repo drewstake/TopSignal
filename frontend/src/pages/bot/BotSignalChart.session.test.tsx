@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import * as api from "../../lib/api";
 import type { BotConfig, BotDecision, ProjectXMarketCandle } from "../../lib/types";
@@ -65,6 +65,46 @@ afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstub
 const mount = () => render(<BotSignalChart bot={bot} authenticatedCacheScope="session-test" activity={null}
   lastEvaluation={null} refreshToken={0} />);
 const settle = async () => { await act(async () => { await vi.advanceTimersByTimeAsync(5_000); }); };
+
+it("opens Footprint on the disarmed monitor, keeps selected rows readable and isolates chart context changes", async () => {
+  vi.setSystemTime(new Date("2026-09-04T14:01:00Z"));
+  const stop = vi.fn();
+  const stream = vi.spyOn(api, "streamProjectXMarketTrades").mockReturnValue(stop);
+  const chart = (contract: string) => <BotSignalChart monitorOnly bot={{ ...bot, contract_id: contract }}
+    authenticatedCacheScope="footprint-user" activity={null} lastEvaluation={null} refreshToken={0} />;
+  const view = render(chart(bot.contract_id));
+  const toggle = screen.getByRole("button", { name: "Footprint" });
+  expect(stream).not.toHaveBeenCalled();
+  fireEvent.click(toggle);
+  const [delivery, callbacks] = stream.mock.calls[0];
+  expect(delivery).toBe(bot.contract_id);
+  const timestamp = "2026-09-04T14:01:00Z";
+  const buy = { id: "1", timestamp, side: "buy" as const, price: 20000, volume: 3 };
+  const sample = { contract_id: delivery, dropped: 0, trades: [buy, { ...buy, id: "2", volume: 2 },
+    { ...buy, id: "3", side: "sell" as const, volume: 4 }, { ...buy, id: "4", side: "unknown" as const, volume: 7 },
+    { ...buy, id: "5", price: 20000.25 }] };
+  await act(async () => { callbacks.onTrades(sample); await vi.advanceTimersByTimeAsync(250); });
+  expect(screen.getByText("ProjectX-reported buy/sell volume")).toBeTruthy();
+  expect(screen.getByText("Partial")).toBeTruthy();
+  const dataRows = () => within(screen.getByRole("table", { name: "Selected candle footprint" })).getAllByRole("row").slice(1, -1).map(row =>
+    Array.from(row.querySelectorAll("th,td"), c => c.textContent));
+  const expected = [["20,000.25", "0", "3", "+3", "0"], ["20,000.00", "4", "5", "+1", "7"]];
+  expect(dataRows()).toEqual(expected);
+  fireEvent.click(screen.getByRole("button", { name: "Zoom footprint out" }));
+  expect(dataRows()).toEqual(expected);
+  fireEvent.click(toggle);
+  expect(stop).toHaveBeenCalledOnce();
+  fireEvent.click(toggle);
+  expect(dataRows()).toEqual(expected);
+  fireEvent.click(screen.getByRole("button", { name: "Show 1m candles" }));
+  expect(screen.queryByRole("table", { name: "Selected candle footprint" })).toBeNull();
+  expect(stream.mock.calls.at(-1)![0]).toBe(delivery);
+  view.rerender(chart("CON.F.US.MNQ.Z26"));
+  callbacks.onTrades(sample);
+  await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+  expect(stream.mock.calls.at(-1)![0]).toBe("CON.F.US.MNQ.Z26");
+  expect(screen.queryByRole("table", { name: "Selected candle footprint" })).toBeNull();
+});
 
 it("loads every monitor chart timeframe, including 1D, from ProjectX without the Databento archive", async () => {
   const archive = vi.spyOn(api, "requestJson");

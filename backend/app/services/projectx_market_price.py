@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any, Mapping
 
+from .projectx_market_trades import MarketTradePublisher, MarketTradeQueue
 from .projectx_order_book import (
     ProjectXMarketDepthSession,
     _depth_entries,
@@ -32,6 +33,7 @@ class ProjectXMarketPriceSession(ProjectXMarketDepthSession):
         super().__init__(**kwargs)
         self._last_prices: dict[str, tuple] = {}
         self._last_price_events: dict[str, dict[str, Any]] = {}
+        self._prints = MarketTradePublisher()
 
     def _observe(self, method: str, **kwargs: Any) -> None:
         # The price viewer must not activate research capture or persistence.
@@ -69,6 +71,12 @@ class ProjectXMarketPriceSession(ProjectXMarketDepthSession):
         # Prices are absolute values. A slow viewer needs the latest value,
         # rather than a depth-book snapshot or an unbounded tick backlog.
         for queue in tuple(channel.subscribers):
+            if isinstance(queue, MarketTradeQueue):
+                if event["event"] == "state":
+                    queue.offer({"event": "state", "data": {
+                        **event["data"], "observed_at_ms": int(self._now().timestamp() * 1000),
+                    }})
+                continue
             if queue.full():
                 while not queue.empty():
                     queue.get_nowait()
@@ -93,9 +101,12 @@ class ProjectXMarketPriceSession(ProjectXMarketDepthSession):
                 channel = self._channels.get(contract_id)
                 if channel is None or not futures_session_is_open(self._now(), symbol=contract_id):
                     return
+                print_queues = [q for q in channel.subscribers if isinstance(q, MarketTradeQueue)]
                 for entry in _depth_entries(arguments[1]):
                     price = _parse_decimal(entry.get("price"))
                     timestamp = _parse_timestamp(entry.get("timestamp"))
+                    if print_queues:
+                        self._prints.publish(print_queues, contract_id, entry, price, timestamp, self._now)
                     if price is None or price <= 0 or timestamp is None:
                         continue
                     # A valid trade for a subscribed contract proves this hub

@@ -66,3 +66,17 @@ it("keeps unknown sides gray and flags malformed prints instead of inventing val
     .toMatchObject({ dropped: 1, trades: [{ side: "unknown", volume: 5 }] });
   expect(parseMarketTradeBatch({ ...batch, trades: Array(257).fill(batch.trades[0]) })).toBeNull();
 });
+
+it("retains provider loss bounds and reports a corrupt batch as a stream interruption", async () => {
+  const at = Date.parse(batch.trades[0].timestamp);
+  expect(parseMarketTradeBatch({ ...batch, dropped: 4, gap_from_ms: at - 60_000, gap_to_ms: at }))
+    .toMatchObject({ dropped: 4, gap_from_ms: at - 60_000, gap_to_ms: at });
+  const invalid = new Response(new ReadableStream({ start(controller) {
+    controller.enqueue(new TextEncoder().encode("event: trades\ndata: {broken}\n\n"));
+  } }));
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue(invalid));
+  const onState = vi.fn();
+  close = streamProjectXMarketTrades(contract, { onTrades: vi.fn(), onState });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(onState).toHaveBeenLastCalledWith(expect.objectContaining({ state: "disconnected" }));
+});

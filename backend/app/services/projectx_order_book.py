@@ -402,9 +402,10 @@ class ProjectXMarketDepthSession:
         contract_id: str,
         *,
         on_close: Callable[[OrderBookSubscription], Any] | None = None,
+        queue_factory: type[asyncio.Queue] = asyncio.Queue,
     ) -> OrderBookSubscription:
         normalized_contract_id = _normalize_contract_id(contract_id)
-        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=self._subscriber_queue_size)
+        queue = queue_factory(maxsize=self._subscriber_queue_size)
 
         async with self._lock:
             if self._closed:
@@ -1333,6 +1334,7 @@ class ProjectXOrderBookRegistry:
         user_id: str,
         client: ProjectXClient,
         contract_id: str,
+        queue_factory: type[asyncio.Queue] = asyncio.Queue,
     ) -> OrderBookSubscription:
         slot = await self._acquire_user_slot(user_id)
         try:
@@ -1353,6 +1355,7 @@ class ProjectXOrderBookRegistry:
             try:
                 return await session.subscribe(
                     contract_id,
+                    queue_factory=queue_factory,
                     on_close=lambda subscription: self._prune_user_subscription(
                         user_id,
                         subscription,

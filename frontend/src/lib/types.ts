@@ -1300,6 +1300,7 @@ export interface ProjectXMarketDepthState {
   contract_id: string;
   state: ProjectXMarketDepthConnectionState;
   message?: string | null;
+  observed_at_ms?: number;
 }
 
 export interface BotConfig {

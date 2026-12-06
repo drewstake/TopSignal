@@ -196,7 +196,7 @@ from .services.projectx_client import (
 )
 from .services.projectx_order_book import ProjectXOrderBookRegistry
 from .services.projectx_market_price import ProjectXMarketPriceSession, stream_market_prices
-from .services.projectx_market_trades import ProjectXMarketTradesSession, stream_market_trades
+from .services.projectx_market_trades import MarketTradeQueue, stream_market_trades
 from .services.projectx_streaming_runtime import (
     ProjectXAccountClassificationProbeTimeout,
     ProjectXAccountClassificationProbeUnavailable,
@@ -279,16 +279,12 @@ _bot_worker_runtime: BotWorkerRuntime | None = None
 # Once viewed, keep depth current on the backend until shutdown, including
 # while the browser is closed. Provider outages still invalidate stale books.
 _order_book_registry = ProjectXOrderBookRegistry(keep_alive_without_viewers=True)
-# Display price/print hubs outlive their last viewer briefly. Tab switches,
+# Price and print viewers share one contract-trades hub per user. Tab switches,
 # reloads and browser reconnects then reuse the live ProjectX subscription
 # instead of renegotiating it; idle sessions still close after the grace.
 _DISPLAY_STREAM_DISCONNECT_GRACE_SECONDS = 60.0
 _market_price_registry = ProjectXOrderBookRegistry(
     session_factory=ProjectXMarketPriceSession,
-    disconnect_grace_seconds=_DISPLAY_STREAM_DISCONNECT_GRACE_SECONDS,
-)
-_market_trades_registry = ProjectXOrderBookRegistry(
-    session_factory=ProjectXMarketTradesSession,
     disconnect_grace_seconds=_DISPLAY_STREAM_DISCONNECT_GRACE_SECONDS,
 )
 _ALLOWED_ORIGINS = [
@@ -397,7 +393,7 @@ async def app_lifespan(_: FastAPI):
                 except asyncio.CancelledError:
                     pass
             try:
-                await asyncio.gather(_order_book_registry.close(), _market_price_registry.close(), _market_trades_registry.close())
+                await asyncio.gather(_order_book_registry.close(), _market_price_registry.close())
             finally:
                 _stop_streaming_runtime()
                 from .services.market_observations import writer as market_observation_writer
@@ -2845,7 +2841,9 @@ async def stream_projectx_market_trades(
 ):
     user_id = get_authenticated_user_id()
     client = await run_in_threadpool(_stream_client_for_user, user_id)
-    subscription = await _market_trades_registry.subscribe(user_id=user_id, client=client, contract_id=contract_id)
+    subscription = await _market_price_registry.subscribe(
+        user_id=user_id, client=client, contract_id=contract_id, queue_factory=MarketTradeQueue,
+    )
 
     async def events():
         trades = stream_market_trades(request, subscription)

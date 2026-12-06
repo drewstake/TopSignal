@@ -60,6 +60,7 @@ import {
 } from "./botCandleGaps";
 import { candleEndMs, openSessionElapsedSeconds, isConfirmedClosedCandle, type BotMarketSnapshot } from "./botMarketContext";
 import { BotChartStateOverlay, BotChartStatus } from "./BotChartStatus";
+import { FootprintPanel } from "./FootprintPanel";
 import {
   ChartToolButton,
   ClearDrawingsIcon,
@@ -443,6 +444,7 @@ export function BotSignalChart({ monitorOnly = false, monitorDecision, bot: save
   const [selectedDrawingId, setSelectedDrawingId] = useState<string | null>(null);
   const [drawingOverlayRevision, setDrawingOverlayRevision] = useState(0);
   const [hoveredCandle, setHoveredCandle] = useState<HoveredCandle | null>(null);
+  const [showFootprint, setShowFootprint] = useState(false);
   const botTimeframeSelectionKey = buildBotTimeframeSelectionKey(bot);
   const [timeframeSelection, setTimeframeSelection] = useState<ChartTimeframeSelection>(() => ({
     key: buildBotTimeframeSelectionKey(bot),
@@ -464,6 +466,9 @@ export function BotSignalChart({ monitorOnly = false, monitorDecision, bot: save
   const chartViewportKey = `${authenticatedCacheScope ?? "scope-pending"}:${bot?.id ?? "none"}:${bot?.contract_id ?? ""}:${bot?.symbol ?? ""}:${selectedTimeframeId}`;
   const chartBotId = bot?.id ?? null;
   const chartContractId = bot?.contract_id ?? "";
+  const footprintContract = chartContractId.trim().toUpperCase();
+  const footprintAvailable = !demoMode && Boolean(authenticatedCacheScope) && /^CON\.F\.US\.MNQ\.[FGHJKMNQUVXZ]\d{1,4}$/.test(footprintContract);
+  const footprintActive = footprintAvailable && showFootprint;
   const warmContractKey = `${authenticatedCacheScope ?? "scope-pending"}:${bot?.id ?? "none"}:${bot?.contract_id ?? ""}:${bot?.symbol ?? ""}`;
   const warmBotRef = useRef<BotConfig | null>(savedBot);
   warmBotRef.current = savedBot;
@@ -3317,7 +3322,7 @@ export function BotSignalChart({ monitorOnly = false, monitorDecision, bot: save
           <div className="min-w-0">
             <CardTitle>Signal Chart</CardTitle>
             {!monitorOnly && <CardDescription className="mt-1">{subtitle}</CardDescription>}
-            {savedBot && <div className="mt-2 flex flex-wrap gap-2 text-xs text-app-muted">
+            {savedBot && !footprintActive && <div className="mt-2 flex flex-wrap gap-2 text-xs text-app-muted">
               <label className="inline-flex items-center gap-1.5">
                 <input type="checkbox" checked={showExecutions} onChange={event => {
                   const checked = event.currentTarget.checked;
@@ -3431,7 +3436,9 @@ export function BotSignalChart({ monitorOnly = false, monitorDecision, bot: save
                 );
               })}
             </div>
-            {!monitorOnly && <div className="inline-flex min-h-11 overflow-hidden rounded-md border border-app-border-strong/70 bg-app-surface/95 shadow-[0_10px_24px_-22px_rgb(var(--theme-shadow-color)/0.55)] sm:min-h-9" aria-label="Chart drawing tools">
+            {footprintAvailable && <Button variant={footprintActive ? "primary" : "secondary"} size="sm"
+              aria-pressed={footprintActive} onClick={() => setShowFootprint(value => !value)}>Footprint</Button>}
+            {!monitorOnly && !footprintActive && <div className="inline-flex min-h-11 overflow-hidden rounded-md border border-app-border-strong/70 bg-app-surface/95 shadow-[0_10px_24px_-22px_rgb(var(--theme-shadow-color)/0.55)] sm:min-h-9" aria-label="Chart drawing tools">
               <ChartToolButton
                 label="Cursor"
                 active={drawingTool === "cursor"}
@@ -3485,7 +3492,7 @@ export function BotSignalChart({ monitorOnly = false, monitorDecision, bot: save
               </ChartToolButton>
             </div>}
           </div>
-          <div className="flex flex-wrap items-center gap-2 sm:justify-end">
+          {!footprintActive && <div className="flex flex-wrap items-center gap-2 sm:justify-end">
             {!monitorOnly && <Button
               variant="secondary"
               size="sm"
@@ -3531,10 +3538,10 @@ export function BotSignalChart({ monitorOnly = false, monitorDecision, bot: save
               <RefreshIcon />
               <span>{refreshing ? "Refreshing" : "Refresh"}</span>
             </Button>
-          </div>
+          </div>}
         </div>
       <CardContent className="flex min-h-0 flex-col">
-        {!monitorOnly && <div className="flex flex-wrap items-center gap-x-4 gap-y-2 rounded-lg border border-app-border bg-app-bg/35 px-3 py-2 text-xs text-app-muted">
+        {!monitorOnly && !footprintActive && <div className="flex flex-wrap items-center gap-x-4 gap-y-2 rounded-lg border border-app-border bg-app-bg/35 px-3 py-2 text-xs text-app-muted">
           {showAverageLayers ? (
             <>
               <LegendDot
@@ -3578,7 +3585,10 @@ export function BotSignalChart({ monitorOnly = false, monitorDecision, bot: save
             onClick={() => toggleChartLayer("sellLiquidity")}
           />
         </div>}
-        <div className="bot-chart-viewport relative overflow-hidden rounded-xl border border-app-border bg-app-bg/45">
+        {footprintAvailable && <FootprintPanel key={chartViewportKey} contract={footprintContract}
+          intervalMs={intervalSecondsFor(chartTimeframe.unit, chartTimeframe.unitNumber) * 1000}
+          label={chartTimeframe.label} active={footprintActive} streamsEnabled={streamsEnabled} marketOpen={chartSessionOpen} />}
+        <div hidden={footprintActive} className="bot-chart-viewport relative overflow-hidden rounded-xl border border-app-border bg-app-bg/45">
           <div
             ref={containerRef}
             className="bot-chart-canvas h-full w-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-app-accent/60"
