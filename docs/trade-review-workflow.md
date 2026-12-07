@@ -395,7 +395,9 @@ Each strategy version has its own signal table, verified broker outcomes and
 paired paper totals. The JSON links each episode to decision and blocked-recorder
 IDs, timestamps, highs, coverage, skip reasons and verified fills.
 
-The trade-print subscriber runs on the host for configured MNQ contracts. It
+The continuously running independent study keeps the host's read-only market-depth
+connection open. Lower-high research takes MNQ trade prints on this same
+connection, including when the browser is closed or the bot is disarmed. It
 uses provider trade time for the bar minute and host receipt time for the
 decision cutoff. The recent five completed minutes and preceding five each
 need five observed minutes. A disconnect, dropped message, provider delay over

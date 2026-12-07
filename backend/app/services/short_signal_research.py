@@ -10,7 +10,8 @@ import re
 from threading import Lock
 from time import time
 
-from .projectx_market_trades import MarketTradeQueue
+from .projectx_market_trades import MarketTradePublisher
+from .projectx_order_book import ProjectXMarketDepthSession, _parse_decimal, _parse_timestamp
 
 MNQ = re.compile(r"CON\.F\.US\.MNQ\.[A-Z]\d{2}")
 MAX_PRINT_SILENCE = 10  # Seconds. A quiet or stalled trade subscription is uncertain.
@@ -25,14 +26,13 @@ def unknown(reason):
                 classification="unknown", coverage_reason=reason)
 
 
-class PrintWindow(MarketTradeQueue):
-    """A subscriber on the shared print hub. Only coverage intervals and new minute highs survive.
+class PrintWindow:
+    """Only coverage intervals and new minute highs survive on the shared research hub.
 
     offer runs synchronously at receipt, independent of the DOM worker. The decision
     recorder can query a slightly older cutoff after routing without using later prints.
     """
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
+    def __init__(self):
         self.lock = Lock()
         self.intervals = deque(maxlen=2048)
         self.highs = {}
@@ -110,6 +110,44 @@ class PrintWindow(MarketTradeQueue):
                     coverage_reason=None)
 
 
+class ShortResearchDepthSession(ProjectXMarketDepthSession):
+    """Tap the always-on study's existing read-only depth hub, including when the chart is closed."""
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.prints = MarketTradePublisher()
+
+    def _observes_trades(self, contract_id):
+        return super()._observes_trades(contract_id) or bool(
+            os.getenv("TOPSIGNAL_BOT_WORKER_ENABLED", "false").lower() == "true" and MNQ.fullmatch(contract_id))
+
+    def _broadcast_to_channel_locked(self, channel, event):
+        if event["event"] == "state":
+            tape = TAPES.get((self._observation_user_id, channel.book.contract_id))
+            if tape is not None:
+                tape.offer(event)
+        super()._broadcast_to_channel_locked(channel, event)
+
+    def _observe(self, method, **kwargs):
+        if method in ("capture_trade", "capture_gap"):
+            contract = kwargs["contract_id"]
+            tape = TAPES.get((self._observation_user_id, contract))
+            if tape is not None:
+                try:
+                    if method == "capture_gap":
+                        tape.offer(dict(event="trade_gap", data={}))
+                    else:
+                        # A current-generation GatewayTrade proves receipt even
+                        # when config discovery followed the connection handshake.
+                        if tape.connected is not True:
+                            tape.offer(dict(event="state", data={"state": "connected"}))
+                        trade = kwargs["payload"]
+                        self.prints.publish([tape], contract, trade, _parse_decimal(trade.get("price")),
+                                            _parse_timestamp(trade.get("timestamp")), self._now)
+                except (TypeError, ValueError, KeyError, OverflowError, OSError):
+                    tape.offer(dict(event="trade_gap", data={}))
+        super()._observe(method, **kwargs)
+
+
 def signal_receipt(config, decision, *, attempt=None, skip_reason=None):
     data = decision.raw_payload or {}
     depth = data.get("depth_entry") or {}
@@ -183,8 +221,8 @@ def print_health(owner, now):
     return result
 
 
-async def collect(sessions, client_factory, registry):
-    """Discover configured contracts even while disarmed. Never subscribe to account events."""
+async def collect(sessions):
+    """Discover configured scopes while disarmed, independently of the existing market connection."""
     global QUALIFICATION_SETTINGS
     if os.getenv("TOPSIGNAL_BOT_WORKER_ENABLED", "false").lower() != "true":
         return
@@ -210,35 +248,18 @@ async def collect(sessions, client_factory, registry):
                     snap["strategy_version_id"], now.timestamp()))
         return settings
 
-    def client_for(owner):
-        with sessions() as db:
-            return client_factory(db, user_id=owner)
-
-    subscriptions = {}
     try:
         while True:
             try:
                 QUALIFICATION_SETTINGS = await asyncio.to_thread(scopes)
                 wanted = QUALIFICATION_SETTINGS.keys()
-                for key in subscriptions.keys() - wanted:
+                for key in TAPES.keys() - wanted:
                     TAPES.pop(key, None)
-                    await subscriptions.pop(key).close()
-                for owner, contract in wanted - subscriptions.keys():
-                    client = await asyncio.to_thread(client_for, owner)
-                    sub = await registry.subscribe(user_id=owner, contract_id=contract,
-                                                   client=client, queue_factory=PrintWindow)
-                    tape = sub.queue
-                    if tape.connected is None:
-                        for event in sub.initial_events:
-                            if event["event"] == "state":
-                                tape.offer(event)
-                    subscriptions[owner, contract] = sub
-                    TAPES[owner, contract] = tape
+                for key in wanted - TAPES.keys():
+                    TAPES[key] = PrintWindow()
             except Exception as exc:
-                LOG.warning("short_signal_print_subscription_failed error_type=%s", type(exc).__name__)
+                LOG.warning("short_signal_scope_refresh_failed error_type=%s", type(exc).__name__)
             await asyncio.sleep(15)
     finally:
         QUALIFICATION_SETTINGS = {}
-        for key in subscriptions:
-            TAPES.pop(key, None)
-        await asyncio.gather(*(s.close() for s in subscriptions.values()), return_exceptions=True)
+        TAPES.clear()

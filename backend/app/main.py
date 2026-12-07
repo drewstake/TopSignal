@@ -195,6 +195,7 @@ from .services.projectx_client import (
     projectx_error_reason_code,
 )
 from .services.projectx_order_book import ProjectXOrderBookRegistry
+from .services.short_signal_research import ShortResearchDepthSession
 from .services.projectx_market_price import ProjectXMarketPriceSession, stream_market_prices
 from .services.projectx_market_trades import MarketTradeQueue, stream_market_trades
 from .services.projectx_streaming_runtime import (
@@ -278,7 +279,7 @@ _streaming_runtime = None
 _bot_worker_runtime: BotWorkerRuntime | None = None
 # Once viewed, keep depth current on the backend until shutdown, including
 # while the browser is closed. Provider outages still invalidate stale books.
-_order_book_registry = ProjectXOrderBookRegistry(keep_alive_without_viewers=True)
+_order_book_registry = ProjectXOrderBookRegistry(session_factory=ShortResearchDepthSession, keep_alive_without_viewers=True)
 # Price and print viewers share one contract-trades hub per user. Tab switches,
 # reloads and browser reconnects then reuse the live ProjectX subscription
 # instead of renegotiating it; idle sessions still close after the grace.
@@ -352,9 +353,7 @@ async def app_lifespan(_: FastAPI):
     from .services.blocked_replay_worker import supervise as supervise_blocked_replay
     blocked_replay_task = asyncio.create_task(supervise_blocked_replay(), name="blocked-trade-reader")
     from .services.short_signal_research import collect as collect_short_prints
-    short_prints_task = asyncio.create_task(collect_short_prints(
-        SessionLocal, _projectx_client_for_user_without_open_transaction, _market_price_registry),
-        name="short-signal-prints")
+    short_prints_task = asyncio.create_task(collect_short_prints(SessionLocal), name="short-signal-prints")
     from .services.liquidity_heatmap_history import HeatmapDeriverSupervisor
     heatmap_deriver = HeatmapDeriverSupervisor()
     try:

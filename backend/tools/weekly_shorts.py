@@ -267,7 +267,8 @@ def markdown(report):
     if study["manual"]:
         lines += ["## Owner-confirmed manual trades", ""]
         for m in study["manual"]:
-            lines.append(f"- {m['open_at']} · {m['quantity']:g} MNQ short · actual net {money(m['actual_net'])} USD. "
+            opened = trade_review.timestamp(m["open_at"]).astimezone(trade_review.ET)
+            lines.append(f"- {opened:%b %d, %H:%M:%S %Z} · {m['quantity']:g} MNQ short · actual net {money(m['actual_net'])} USD. "
                          + (m["observation"] or ""))
         lines.append("")
     return "\n".join(lines)

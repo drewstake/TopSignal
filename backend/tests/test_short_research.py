@@ -1,12 +1,17 @@
+import asyncio
 from datetime import UTC, datetime, timedelta
+import json
 from pathlib import Path
 import sys
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from app.services import blocked_trades, short_signal_research as research
 from app.services.market_archive import Archive
+from app.services import market_observations
+from app.services.projectx_order_book import ProjectXMarketDepthSession, ProjectXOrderBookRegistry
 from app.services.short_exit_replay import replay_pair, simulate_pair
 from app.services.topbot_evidence import Capture
 from app.services.topbot_depth import DepthState, feed
@@ -15,6 +20,7 @@ from app.services.topbot_strategy import DEFAULTS
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/"tools"))
 from capture_trade_review import short_signals
 from weekly_rebound import recap
+from weekly_shorts import markdown
 
 CONTRACT = "CON.F.US.MNQ.Z26"
 AT = datetime(2026, 12, 7, 15, 0, tzinfo=UTC)
@@ -61,6 +67,57 @@ def test_missing_minute_stale_interruption_and_late_arrival_stay_unknown():
     missing = tape.as_of(AT)
     assert (missing["classification"], missing["coverage_reason"], missing["earlier_high"], missing["recent_high"]) == (
         "unknown", "missing_trade_minute", 26855, None)
+
+
+def test_study_and_chart_share_one_depth_connection_and_private_print_tape(monkeypatch):
+    class StudyDepth(research.ShortResearchDepthSession):
+        def __init__(self, **kwargs):
+            super().__init__(now=lambda: AT, **kwargs)
+
+        async def _run_connection_loop(self):
+            await asyncio.Event().wait()
+
+    async def scenario():
+        monkeypatch.setenv("TOPSIGNAL_BOT_WORKER_ENABLED", "true")
+        monkeypatch.setenv("TOPSIGNAL_RAW_MARKET_CAPTURE_ENABLED", "false")
+        raw_write = Mock()
+        monkeypatch.setattr(market_observations.writer, "enqueue", raw_write)
+        receipt = [AT]
+        monkeypatch.setattr(research, "time", lambda: receipt[0].timestamp())
+        tape, other_tape = research.PrintWindow(), research.PrintWindow()
+        monkeypatch.setitem(research.TAPES, ("owner", CONTRACT), tape)
+        monkeypatch.setitem(research.TAPES, ("other", CONTRACT), other_tape)
+        registry = ProjectXOrderBookRegistry(session_factory=StudyDepth)
+        try:
+            study = await registry.subscribe(user_id="owner", client=object(), contract_id=CONTRACT)
+            chart = await registry.subscribe(user_id="owner", client=object(), contract_id=CONTRACT)
+            session = study.session
+            assert chart.session is session
+            socket = AsyncMock()
+            generation = await session._activate_connection(socket)
+            await session._subscribe_provider_if_active(CONTRACT)
+            await session._subscribe_provider_if_active(CONTRACT)
+            sent = [json.loads(call.args[0].rstrip("\x1e")) for call in socket.send.call_args_list]
+            assert [m["target"] for m in sent] == ["SubscribeContractMarketDepth", "SubscribeContractTrades"]
+            assert all(m["arguments"] == [CONTRACT] for m in sent)
+            for t in range(-602, 1, 2):
+                receipt[0] = AT+timedelta(seconds=t)
+                trade = dict(price=26855 if t < -300 else 26845.75, volume=2, timestamp=receipt[0].isoformat())
+                await session.process_signalr_frame(dict(type=1, target="GatewayTrade", arguments=[CONTRACT, trade]),
+                                                    connection_generation=generation)
+            assert tape.as_of(AT)["difference_points"] == -9.25 and not other_tape.highs
+            assert chart.queue.empty() and study.queue.empty()
+            # A retired connection's rejection cannot damage the current tape.
+            rejection = dict(type=3, invocationId=sent[1]["invocationId"], error="rejected")
+            await session.process_signalr_frame(rejection, connection_generation=generation-1)
+            assert tape.as_of(AT)["classification"] == "lower"
+            await session.process_signalr_frame(rejection, connection_generation=generation)
+            assert tape.as_of(AT)["classification"] == "unknown"
+            raw_write.assert_not_called()
+            assert not ProjectXMarketDepthSession(client=object())._observes_trades(CONTRACT)
+        finally:
+            await registry.close()
+    asyncio.run(scenario())
 
 
 def config():
@@ -235,6 +292,8 @@ def test_december_six_manual_print_path_never_enters_bot_totals(tmp_path):
     assert not study["by_version"] and not study["trades"] and not study["signals"]
     m, = study["manual"]
     assert m["attribution"] == "manual" and m["actual_net"] == 816.4
+    rendered = markdown(dict(short_research=study, week_ending="2026-12-11", through=AT.isoformat(), account=1, config=40))
+    assert "Dec 06, 22:51:28 EST" in rendered
     assert window(26845.75).as_of(AT)["difference_points"] == -9.25
     # These are traded prices. They do not establish an executable paper fill.
     path = [26828.5, 26803.5, 26828.5, 26790.75]

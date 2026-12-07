@@ -1161,12 +1161,15 @@ class ProjectXMarketDepthSession:
             )
             await self._send_observation_subscription_locked(websocket, contract_id, connection_generation, subscribe=False)
 
+    def _observes_trades(self, contract_id: str) -> bool:
+        from .market_observations import raw_capture_enabled
+        return raw_capture_enabled()
+
     async def _send_observation_subscription_locked(self, websocket: Any, contract_id: str, generation: int, *, subscribe: bool) -> None:
         if not self._observation_user_id:
             return
         try:
-            from .market_observations import raw_capture_enabled
-            if not raw_capture_enabled():
+            if not self._observes_trades(contract_id):
                 return
             payload = {"type": 1, "target": "SubscribeContractTrades" if subscribe else "UnsubscribeContractTrades",
                        "arguments": [contract_id], "invocationId": f"observations-{generation}-{int(subscribe)}|{contract_id}"}
