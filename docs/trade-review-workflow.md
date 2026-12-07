@@ -376,3 +376,53 @@ Recheck the November 20 identities, feature values and midpoint changes from the
 ```powershell
 backend/.venv/Scripts/python.exe backend/tools/verify_rebound_review.py backend/storage/databento/trade-review-v1/week-20261120
 ```
+
+## Weekly MNQ short research
+
+The weekly command above also writes `rebound-recap-shorts.md` and the
+`short_research` section in its JSON. For a week-to-date short recap, freeze
+the evidence on peteamdpc with `capture_trade_review.py --shorts-only` using
+the owner and a new cache directory as in the capture procedure. Copy the
+bundle to the review PC. Use this command with its path and the Friday session date.
+
+```powershell
+backend/.venv/Scripts/python.exe backend/tools/weekly_rebound.py --shorts-only --week-ending 2026-12-11 --bundle <frozen-evidence-directory>
+```
+
+The default outputs are `trade-review-v1/week-YYYYMMDD/short-recap-shorts.md`
+and `short-recap.json`. Use a new `--output` JSON filename for a later snapshot.
+Each strategy version has its own signal table, verified broker outcomes and
+paired paper totals. The JSON links each episode to decision and blocked-recorder
+IDs, timestamps, highs, coverage, skip reasons and verified fills.
+
+The trade-print subscriber runs on the host for configured MNQ contracts. It
+uses provider trade time for the bar minute and host receipt time for the
+decision cutoff. The recent five completed minutes and preceding five each
+need five observed minutes. A disconnect, dropped message, provider delay over
+two seconds, or silence over ten seconds interrupts coverage. A complete
+ten-minute span warms up the feature again. Late candle archives never revise
+a receipt. The earliest qualification counts once, including an observed
+qualification during a block. Later checks can supply the fill or skip reason.
+The authenticated recording-health response exposes the last valid print and
+coverage state under `short_signal_prints`.
+
+Each verified fixed-bracket short starts both paper exits at its broker fill.
+The alternative moves the stop to entry once buying back the filled size on
+the recorded asks gives 25 points of profit. The replay uses 250 ms for the
+amendment and stop execution, one adverse tick on the executable stop fill,
+a one-tick trade-through for the unchanged target, and $1.22 round-turn costs
+per contract. A quote gap, insufficient size, unverified ordering, or the end
+of recording before both exits leaves the pair unresolved. Existing exit-study
+jobs retain the paper result. The recap can also replay scoped worker captures
+when a frozen result is unavailable. Baseline reconciliation shows price, time,
+exit reason and net differences from broker legs. A loss reduced means a
+negative baseline net improved. A winner cut short means a positive baseline
+net fell.
+
+An owner-confirmed manual example can be recorded in the week's private
+`manual-attributions.json`. Each item contains `account`, `contract`, the
+complete list of broker `fill_ids` as strings, and an optional `observation`.
+Only a reconciled position matching those IDs appears in the manual section.
+The December 6 regression has highs of 26,855.00 and 26,845.75. From 26,828.50
+traded prices reached +25, returned through entry, then crossed 26,791.00.
+This records the observed sequence separately from an executable paper fill.

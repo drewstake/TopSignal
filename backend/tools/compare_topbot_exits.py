@@ -126,6 +126,17 @@ def main():
         except (FileNotFoundError, ValueError) as exc:
             # Unchanged recorded handling: unreadable or invalid evidence is missing, never zero.
             result = simulate(entry, [], gap_reason="evidence_unavailable_"+type(exc).__name__)
+        from app.services.short_exit_replay import eligible, replay_pair
+        if eligible(entry):
+            # The existing reader owns the retention window, IO priority and retry policy.
+            # This pair has its own protocol and does not participate in the ratio experiment.
+            last_progress = 0.
+            def paired_progress(value):
+                nonlocal last_progress
+                if time.monotonic()-last_progress >= 1:
+                    progress(value)
+                    last_progress = time.monotonic()
+            result["short_exit_pair"] = replay_pair(args.capture, args.capture.stem, owner, entry, progress=paired_progress)
         replay["seconds"] = round(time.monotonic()-started, 3)
         result["replay"] = replay
         print(json.dumps(result, allow_nan=False))

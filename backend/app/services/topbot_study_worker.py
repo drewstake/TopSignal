@@ -228,6 +228,10 @@ class StudyRecorder:
                              detail={"category": "index_progress", "index": payload["index_progress"]})
             elif code == 0 and isinstance(payload, dict) and "variants" in payload:
                 try:
+                    pair = payload.pop("short_exit_pair", None)
+                    if pair is not None:
+                        from .short_exit_replay import save_pair
+                        save_pair(job["owner"], job["account"], job["entry_id"], pair)
                     payload.update(job["enrollment"])
                     store.save(job["owner"], job["account"], payload)
                 except Exception as exc:

@@ -84,6 +84,9 @@ def candidate(config, decision, blocks, *, run_id):
                     index=ref["event_index"], receipt=ref["received_at"], bid=check["bid"], ask=check["ask"],
                     actual_entries=check.get("account_entries_today", 0),
                     block_messages=[b.message for b in blocks])
+    if decision.action == "SELL":
+        from .short_signal_research import signal_receipt
+        snapshot["short_signal"] = signal_receipt(config, decision, skip_reason=reason)
     return (str(config.user_id), int(config.account_id), int(config.id), config.contract_id,
             check["episode_at"], at.isoformat(), trading_day_key(at), reason, decision.action,
             params.get("entry_contracts", 1), json.dumps(snapshot, default=str, allow_nan=False))

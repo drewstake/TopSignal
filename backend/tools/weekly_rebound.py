@@ -119,7 +119,8 @@ def observations(cache, owner, contract, start, end):
                         for e in row['transitions']:
                             if e['kind'] == 'episode_qualified':
                                 yield dict(capture=cap.meta['capture_id'], episode=e['episode_at'],
-                                           contract=contract, at=at, heavy=e['direction'], source='Worker')
+                                           contract=contract, at=at, heavy=e['direction'], source='Worker',
+                                           short_signals=row.get('short_signals', []))
                 if at > end:
                     break
 
@@ -175,7 +176,7 @@ class CopiedMarket:
         return measure(at, quotes, gaps, prints, len(captures) == 1 and print_coverage(sorted(parts), at))
 
 
-def recap(data, signals, market, owner, account, config, start, end):
+def recap(data, signals, market, owner, account, config, start, end, *, short_study=None):
     attempts, plans = checked_attempts(data, owner, account, config)
     positions, fills, _, diagnostics, accounts = trade_review.ledger(data, owner, trade_review.timestamp(end), [account])
     if accounts[account].get('provider_simulated') is not True:
@@ -200,7 +201,7 @@ def recap(data, signals, market, owner, account, config, start, end):
         row = dict(s, session=trade_review.session(s['at']), **m)
         row.update(closed_outcome(m, closed.get(m['entry_id']), runners.get(m['entry_id'], {}), broker))
         direction, plan, _ = plans.get(m['version'], (None, {}, None))
-        if (s['heavy'] == 1 and direction == 'following' and plan.get('exit_mode') == 'fixed'
+        if (market is not None and s['heavy'] == 1 and direction == 'following' and plan.get('exit_mode') == 'fixed'
                 and plan.get('initial_stop_points') == 25 and plan.get('take_profit_points') == 40):
             row.update(market(s))
             split = counts[row['session'], s['contract'], m['version'], row['condition']]
@@ -219,10 +220,16 @@ def recap(data, signals, market, owner, account, config, start, end):
     summary = [dict(session=d, contract=c, version=v, condition=flag, **{k: counts[d,c,v,flag][k] for k in metrics})
                for d,c,v in sorted({k[:3] for k in counts}) for flag in ('flagged','unflagged','unknown')]
     linked = {r['entry_id'] for r in rows if r['entry_id']}
-    return dict(qualifications=rows, splits=summary, broker_diagnostics=diagnostics,
+    report = dict(qualifications=rows, splits=summary, broker_diagnostics=diagnostics,
                 unknown_setup_heavy_bids=sum(r['heavy']==1 and r['version'] is None for r in rows),
                 unmatched_broker_entries=sorted(i for i,p in closed.items() if i in runners
                     and start <= stamp(p['open_utc']) <= end and i not in linked))
+    if short_study is not None:
+        import weekly_shorts
+        report["short_research"] = weekly_shorts.report(data, attempts, matches, positions, fills,
+            owner, account, config, start, end, worker_signals=[s for r in rows for s in r.get("short_signals", ())],
+            **short_study)
+    return report
 
 
 def main():
@@ -231,6 +238,7 @@ def main():
     parser.add_argument('--cache', type=Path, default=Path(__file__).resolve().parents[1]/'storage/databento')
     parser.add_argument('--bundle', type=Path)
     parser.add_argument('--output', type=Path)
+    parser.add_argument('--shorts-only', action='store_true', help='Build the MNQ short recap without the held-bid study')
     parser.add_argument('--account', type=int, default=29593203)
     parser.add_argument('--config', type=int, default=40)
     args = parser.parse_args()
@@ -257,18 +265,31 @@ def main():
         raise ValueError('Expected one owned study configuration')
     contracts = {configs[0]['contract_id']} | {a['contract_id'] for a in data['bot_order_attempts']
         if (a['user_id'],a['bot_config_id'],a['account_id']) == (owner,args.config,args.account) and start <= stamp(a['created_at']) <= end}
-    if not (args.cache/'topbot-worker-evidence-v1'/hashlib.sha256(owner.encode()).hexdigest()).is_dir():
+    if not args.shorts_only and not (args.cache/'topbot-worker-evidence-v1'/hashlib.sha256(owner.encode()).hexdigest()).is_dir():
         raise ValueError('Copied owner-scoped worker evidence is unavailable')
-    signals = (s for c in sorted(contracts) for s in observations(args.cache, owner, c, start, end))
-    report = recap(data, signals, CopiedMarket(args.cache, owner, start), owner,args.account,args.config,start,end)
+    import weekly_shorts
+    annotations = folder/'manual-attributions.json'
+    manual = json.loads(annotations.read_bytes()) if annotations.is_file() else []
+    signals = () if args.shorts_only else (s for c in sorted(contracts) for s in observations(args.cache, owner, c, start, end))
+    market = None if args.shorts_only else CopiedMarket(args.cache, owner, start)
+    report = recap(data, signals, market, owner,args.account,args.config,start,end, short_study=dict(
+        cache=args.cache, saved=weekly_shorts.stored_pairs(bundle, manifest, args.account), manual=manual))
+    if args.shorts_only:
+        report = {"short_research": report["short_research"]}
     report.update(owner=owner, account=args.account, config=args.config, week_ending=day.isoformat(),
                   start=start, through=end, execution_sha256=manifest['files'][path.name]['sha256'])
-    output = args.output or folder/'rebound-recap.json'
+    output = args.output or folder/('short-recap.json' if args.shorts_only else 'rebound-recap.json')
+    markdown = output.with_name(output.stem+'-shorts.md')
+    if output.exists() or markdown.exists():
+        raise FileExistsError('Choose a new output name to preserve the frozen recap')
     output.parent.mkdir(parents=True, exist_ok=True)
     with output.open('x', encoding='utf-8') as f:
         json.dump(report, f, indent=2, allow_nan=False)
-    print(json.dumps(report['splits'], indent=2))
-    print(f"{len(report['qualifications'])} worker qualifications. {output}")
+    with markdown.open('x', encoding='utf-8') as f:
+        f.write(weekly_shorts.markdown(report))
+    if not args.shorts_only:
+        print(json.dumps(report['splits'], indent=2))
+    print(f"{output}\n{markdown}")
 
 
 if __name__ == '__main__':

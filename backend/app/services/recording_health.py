@@ -233,6 +233,8 @@ def report(owner, *, now=None):
                                  action='Sampled quotes are optional evidence; losses are counted, not reconstructed.'))
     except Exception as exc:
         result['broker_events'] = {'status_error': type(exc).__name__}
+    from .short_signal_research import print_health
+    result['short_signal_prints'] = print_health(owner, now)
     result['depth_recorder'] = _depth_recorder(owner, root, now, problems)
     result['independent_studies'] = _study_status(owner, root, now, result['depth_recorder'], problems)
     from .market_archive import backup_status

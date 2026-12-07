@@ -292,6 +292,10 @@ class Archive:
                             break
             record['artifact_status'] = 'preserved' if db.execute('SELECT 1 FROM artifacts WHERE id=?', (model_id,)).fetchone() else 'unavailable_or_changed'
         db.execute('INSERT INTO decisions VALUES (?,?,?,?)', (identity, record['at'], record['config'], pack(record)))
+        short = prepared.get('short_signal')
+        if short:
+            db.execute('INSERT INTO events VALUES (?,?,?,?,?)', ('short-signal:'+identity, 'mnq_short_signal',
+                       short['at'], prepared['contract'], pack(dict(short, account=prepared['account'], config=prepared['config']))))
 
     def reconstruct(self, decision_id):
         with self.reader() as db:
@@ -509,10 +513,17 @@ def prepare_decision(result):
     from .forward_results import location as forward_location
     close = stamp(as_utc(result.candles[-1].candle_timestamp) + timedelta(minutes=5)) if rows else None
     attempt = result.order_attempt
+    short = None
+    if d.action == 'SELL' and not (result.run and result.run.dry_run) and c.execution_mode == 'live':
+        from .short_signal_research import signal_receipt
+        reason = ', '.join(str(r.code) for r in result.risk_events)
+        if not reason and result.status == 'duplicate_skipped':
+            reason = result.status
+        short = signal_receipt(c, d, attempt=attempt, skip_reason=reason or None)
     return dict(owner=str(c.user_id), decision_id=int(d.id), config=int(c.id), account=int(c.account_id),
                 run=int(result.run.id) if result.run else None, contract=str(d.contract_id),
                 at=stamp(d.created_at or datetime.now(timezone.utc)), correlation_id=result.correlation_id,
-                action=str(d.action), reason=str(d.reason), status=result.status,
+                action=str(d.action), reason=str(d.reason), status=result.status, short_signal=short,
                 execution_mode='dry_run' if result.run and result.run.dry_run else str(c.execution_mode),
                 risk_codes=[str(r.code) for r in result.risk_events], forecast=forecast,
                 simulation_eligibility=(result.analysis.get('bot_decision') or {}).get('simulation_eligibility'),

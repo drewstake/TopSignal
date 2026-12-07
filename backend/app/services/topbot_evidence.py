@@ -261,6 +261,7 @@ class Capture:
             root = Path(os.environ.get("TOPSIGNAL_TOPBOT_EVIDENCE_DIR") or default_cache_root() / "topbot-worker-evidence-v1")
         self.root = Path(root)
         self.capture_id = uuid4().hex
+        self.owner = str(owner)
         self.owner_hash = sha256(str(owner).encode()).hexdigest()
         self.contract = contract
         self.path = self.root / self.owner_hash / (self.capture_id + ".sqlite3")
@@ -300,6 +301,13 @@ class Capture:
         try:
             row = {**reference, "monotonic_ns": monotonic_ns(), "event": normalized(event),
                    "transitions": transitions, "dropped_before": self.dropped}
+            for transition in transitions:
+                if isinstance(transition, dict) and transition.get("kind") == "episode_qualified":
+                    try:
+                        from .short_signal_research import worker_qualification
+                        row["short_signals"] = worker_qualification(self, at, transition["episode_at"])
+                    except Exception as exc:
+                        logger.warning("short_qualification_unavailable error_type=%s", type(exc).__name__)
             raw = canonical(row)
             if len(raw) > MAX_RECORD_BYTES:
                 raise ValueError("oversize_evidence_event")
@@ -311,7 +319,7 @@ class Capture:
                     reason = 'queue_byte_limit'
                     raise Full
                 reason = 'queue_event_limit'
-                self.queue.put_nowait((self.index, raw, monotonic()))
+                self.queue.put_nowait((self.index, raw, monotonic(), bool(row.get("short_signals"))))
                 self.queued_bytes += len(raw)
         except (Full, ValueError, TypeError, KeyError):
             self.dropped += 1
@@ -430,7 +438,7 @@ class Capture:
         try:
             meta = {"schema": SCHEMA, "capture_id": self.capture_id, "owner_hash": self.owner_hash,
                     "contract_id": self.contract, "started_at": self.started_at,
-                    "implementation": implementation(), "provider_snapshot_complete": False}
+                    "implementation": implementation(), "provider_snapshot_complete": False, "short_signal_index": 1}
             if not db.execute("SELECT 1 FROM sqlite_master WHERE name='batches'").fetchone():
                 # executescript otherwise autocommits each DDL statement. Under
                 # disk contention that delayed first recording through seven FULL
@@ -439,6 +447,7 @@ class Capture:
                     CREATE TABLE status(id INTEGER PRIMARY KEY CHECK(id=1),value TEXT NOT NULL);
                     CREATE TABLE batches(id INTEGER PRIMARY KEY, first_index INTEGER, last_index INTEGER,
                       count INTEGER, previous_hash TEXT, hash TEXT, payload BLOB);
+                    CREATE TABLE short_signal_batches(batch INTEGER PRIMARY KEY REFERENCES batches(id));
                     CREATE TRIGGER no_batch_update BEFORE UPDATE ON batches BEGIN SELECT RAISE(ABORT,'append_only'); END;
                     CREATE TRIGGER no_batch_delete BEFORE DELETE ON batches BEGIN SELECT RAISE(ABORT,'append_only'); END;""")
                 db.execute("INSERT INTO metadata VALUES(?)", (canonical(meta).decode(),))
@@ -575,8 +584,10 @@ class Capture:
                                 "durable_events": self.durable_events+len(batch), "committed_batches": self.committed_batches+1,
                                 "last_durable_at": received_at, "last_durable_received_at": received_at,
                                 "commit_started_at": committed_at, "inflight_events": 0}
-                            db.execute("INSERT INTO batches(first_index,last_index,count,previous_hash,hash,payload) VALUES(?,?,?,?,?,?)",
+                            added = db.execute("INSERT INTO batches(first_index,last_index,count,previous_hash,hash,payload) VALUES(?,?,?,?,?,?)",
                                        (batch[0][0], batch[-1][0], len(batch), previous, digest, compressed))
+                            if any(item[3] for item in batch):
+                                db.execute("INSERT INTO short_signal_batches VALUES(?)", (added.lastrowid,))
                             db.execute("INSERT OR REPLACE INTO status VALUES(1,?)", (canonical(durable_status).decode(),))
                             db.commit()
                         seconds = round(monotonic()-began, 6)

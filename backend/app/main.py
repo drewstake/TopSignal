@@ -351,6 +351,10 @@ async def app_lifespan(_: FastAPI):
     study_recorder.start()
     from .services.blocked_replay_worker import supervise as supervise_blocked_replay
     blocked_replay_task = asyncio.create_task(supervise_blocked_replay(), name="blocked-trade-reader")
+    from .services.short_signal_research import collect as collect_short_prints
+    short_prints_task = asyncio.create_task(collect_short_prints(
+        SessionLocal, _projectx_client_for_user_without_open_transaction, _market_price_registry),
+        name="short-signal-prints")
     from .services.liquidity_heatmap_history import HeatmapDeriverSupervisor
     heatmap_deriver = HeatmapDeriverSupervisor()
     try:
@@ -387,7 +391,8 @@ async def app_lifespan(_: FastAPI):
             cleanup_task.cancel()
             loop_monitor_task.cancel()
             blocked_replay_task.cancel()
-            for task in (cleanup_task, loop_monitor_task, blocked_replay_task):
+            short_prints_task.cancel()
+            for task in (cleanup_task, loop_monitor_task, blocked_replay_task, short_prints_task):
                 try:
                     await task
                 except asyncio.CancelledError:
