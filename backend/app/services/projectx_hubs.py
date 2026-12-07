@@ -12,6 +12,7 @@ from urllib.parse import urlencode, urlparse, parse_qsl, urlunparse
 import websockets
 
 from .projectx_client import ProjectXClient, validate_projectx_url
+from .projectx_market_session import http_status, market_frame, market_token, reject_market_token
 
 if TYPE_CHECKING:
     from .streaming_pnl_tracker import StreamingPnlTracker
@@ -206,6 +207,9 @@ class ProjectXHubRunner:
     def _access_token(self) -> str:
         return self._client_factory().get_access_token()
 
+    def _market_token(self) -> str:
+        return market_token(self._client_factory())
+
     def _invalidate_access_token(self, rejected_token: str) -> None:
         self._client_factory().invalidate_access_token(rejected_token)
 
@@ -285,7 +289,7 @@ class ProjectXHubRunner:
             connected_at: float | None = None
             token: str | None = None
             try:
-                token = await asyncio.to_thread(self._access_token)
+                token = await asyncio.to_thread(self._market_token if stream_kind == "market" else self._access_token)
                 url_with_token = _append_query(hub_url, {"access_token": token})
                 logger.info("[hubs] connecting kind=%s", stream_kind)
 
@@ -366,7 +370,10 @@ class ProjectXHubRunner:
                 # Match the depth stream's bounded auth recovery. A cached
                 # token must not trap a recorder in rejected reconnects all day.
                 # The client's compare-and-clear preserves any newer login.
-                if failures_without_stable_connection == 3 and token is not None:
+                if stream_kind == "market" and token is not None and http_status(exc) in {401, 403}:
+                    await asyncio.to_thread(lambda: reject_market_token(self._client_factory(), token))
+                elif (failures_without_stable_connection == 3 and token is not None and
+                      (stream_kind != "market" or not os.getenv("TOPSIGNAL_DEPTH_RECORDER_STATUS"))):
                     try:
                         await asyncio.to_thread(self._invalidate_access_token, token)
                     except Exception as refresh_error:
@@ -422,6 +429,8 @@ class ProjectXHubRunner:
                 )
 
     def _dispatch_frame(self, stream_kind: str, frame: Mapping[str, Any]) -> None:
+        if stream_kind == "market":
+            market_frame(frame)
         frame_type = frame.get("type")
         if frame_type == 7:
             raise SignalRProtocolError("server_close", "ProjectX closed the SignalR session")

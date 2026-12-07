@@ -93,6 +93,10 @@ def test_study_and_chart_share_one_depth_connection_and_private_print_tape(monke
             chart = await registry.subscribe(user_id="owner", client=object(), contract_id=CONTRACT)
             session = study.session
             assert chart.session is session
+            monkeypatch.setenv("TOPSIGNAL_DEPTH_RECORDER_STATUS", "/private/recorder/status.json")
+            prices = await research.subscribe_chart(registry, None, user_id="owner", client=object(), contract_id=CONTRACT)
+            prints = await research.subscribe_chart(registry, None, user_id="owner", client=object(), contract_id=CONTRACT, trades=True)
+            assert prices.session is prints.session is session
             socket = AsyncMock()
             generation = await session._activate_connection(socket)
             await session._subscribe_provider_if_active(CONTRACT)
@@ -107,12 +111,18 @@ def test_study_and_chart_share_one_depth_connection_and_private_print_tape(monke
                                                     connection_generation=generation)
             assert tape.as_of(AT)["difference_points"] == -9.25 and not other_tape.highs
             assert chart.queue.empty() and study.queue.empty()
+            assert prices.queue.get_nowait()["event"] == "price"
+            assert prints.queue.get_nowait()["event"] == "trade"
+            assert session.last_price_event(CONTRACT)["data"]["price"] == 26845.75
             # A retired connection's rejection cannot damage the current tape.
             rejection = dict(type=3, invocationId=sent[1]["invocationId"], error="rejected")
             await session.process_signalr_frame(rejection, connection_generation=generation-1)
             assert tape.as_of(AT)["classification"] == "lower"
             await session.process_signalr_frame(rejection, connection_generation=generation)
             assert tape.as_of(AT)["classification"] == "unknown"
+            assert session.last_price_event(CONTRACT) is None
+            await prices.close()
+            await prints.close()
             raw_write.assert_not_called()
             assert not ProjectXMarketDepthSession(client=object())._observes_trades(CONTRACT)
         finally:

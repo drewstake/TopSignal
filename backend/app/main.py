@@ -195,9 +195,9 @@ from .services.projectx_client import (
     projectx_error_reason_code,
 )
 from .services.projectx_order_book import ProjectXOrderBookRegistry
-from .services.short_signal_research import ShortResearchDepthSession
+from .services.short_signal_research import ShortResearchDepthSession, subscribe_chart
 from .services.projectx_market_price import ProjectXMarketPriceSession, stream_market_prices
-from .services.projectx_market_trades import MarketTradeQueue, stream_market_trades
+from .services.projectx_market_trades import stream_market_trades
 from .services.projectx_streaming_runtime import (
     ProjectXAccountClassificationProbeTimeout,
     ProjectXAccountClassificationProbeUnavailable,
@@ -2816,7 +2816,8 @@ async def stream_projectx_market_price(
 ):
     user_id = get_authenticated_user_id()
     client = await run_in_threadpool(_stream_client_for_user, user_id)
-    subscription = await _market_price_registry.subscribe(user_id=user_id, client=client, contract_id=contract_id)
+    subscription = await subscribe_chart(_order_book_registry, _market_price_registry,
+                                         user_id=user_id, client=client, contract_id=contract_id)
     interval_seconds = max(throttle_ms, 50) / 1000.0
 
     async def events():
@@ -2845,9 +2846,8 @@ async def stream_projectx_market_trades(
 ):
     user_id = get_authenticated_user_id()
     client = await run_in_threadpool(_stream_client_for_user, user_id)
-    subscription = await _market_price_registry.subscribe(
-        user_id=user_id, client=client, contract_id=contract_id, queue_factory=MarketTradeQueue,
-    )
+    subscription = await subscribe_chart(_order_book_registry, _market_price_registry,
+                                         user_id=user_id, client=client, contract_id=contract_id, trades=True)
 
     async def events():
         trades = stream_market_trades(request, subscription)

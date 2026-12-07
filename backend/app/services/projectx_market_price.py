@@ -17,6 +17,18 @@ from .trading_day import futures_session_is_open
 DEFAULT_PRICE_HEARTBEAT_SECONDS = 5.0
 
 
+def new_price_event(last_prices, contract, entry, price, timestamp):
+    if price is None or price <= 0 or timestamp is None:
+        return None
+    previous = last_prices.get(contract)
+    if previous and (timestamp < previous[0] or (timestamp, price) == previous):
+        return None
+    last_prices[contract] = timestamp, price
+    return {"event": "price", "data": {"contract_id": contract,
+            "symbol": entry.get("symbolId") if isinstance(entry.get("symbolId"), str) else None,
+            "price": _json_number(price), "timestamp": timestamp.isoformat()}}
+
+
 class ProjectXMarketPriceSession(ProjectXMarketDepthSession):
     """Reuse the tenant-scoped hub lifecycle for display-only last-trade prices.
 
@@ -112,16 +124,9 @@ class ProjectXMarketPriceSession(ProjectXMarketDepthSession):
                     # A valid trade for a subscribed contract proves this hub
                     # connection delivers market data; its loss retries promptly.
                     self._healthy_connection_generation = self._connection_generation
-                    previous = self._last_prices.get(contract_id)
-                    if previous and (timestamp < previous[0] or (timestamp, price) == previous):
+                    event = new_price_event(self._last_prices, contract_id, entry, price, timestamp)
+                    if event is None:
                         continue
-                    self._last_prices[contract_id] = (timestamp, price)
-                    event = {"event": "price", "data": {
-                        "contract_id": contract_id,
-                        "symbol": entry.get("symbolId") if isinstance(entry.get("symbolId"), str) else None,
-                        "price": _json_number(price),
-                        "timestamp": timestamp.isoformat(),
-                    }}
                     self._last_price_events[contract_id] = event
                     self._broadcast_to_channel_locked(channel, event)
 

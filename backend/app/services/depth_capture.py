@@ -216,6 +216,7 @@ def replay_events(path: Path):
 async def collect(client: ReadOnlyMarketClient, capture: LocalCapture, *, seconds: int = 60) -> dict:
     """Dedicated market-only socket; never changes existing viewers or bot runs."""
     from .projectx_hubs import _open_hub, _append_query, _signalr_handshake
+    from .projectx_market_session import http_status, market_frame, market_token, reject_market_token, rejected_subscription
     if not 1 <= seconds <= 28800:
         raise ValueError("Capture must be bounded to 1–28800 seconds.")
     deadline = time.monotonic() + seconds
@@ -226,6 +227,7 @@ async def collect(client: ReadOnlyMarketClient, capture: LocalCapture, *, second
     try:
         while time.monotonic() < deadline:
             bar_task = None
+            token = None
             try:
                 rows = await asyncio.to_thread(client.search_contracts, search_text="MNQ", live=capture.data_live)
                 selected = active_mnq(rows)
@@ -235,7 +237,7 @@ async def collect(client: ReadOnlyMarketClient, capture: LocalCapture, *, second
                     capture.append(contract=contract, kind="roll", payload={"next_contract": selected})
                     evidence["rolls"].append({"from": contract, "to": selected})
                 contract = selected
-                token = await asyncio.to_thread(client.get_access_token)
+                token = await asyncio.to_thread(market_token, client)
                 hub = validate_projectx_url(os.getenv("PROJECTX_MARKET_HUB_URL") or "https://rtc.topstepx.com/hubs/market", websocket=True)
                 url = _append_query(hub, {"access_token": token})
                 capture.append(contract=contract, kind="connect", payload={"reason": "new_socket"})
@@ -283,10 +285,11 @@ async def collect(client: ReadOnlyMarketClient, capture: LocalCapture, *, second
                             if not part:
                                 continue
                             frame = json.loads(part)
+                            market_frame(frame)
                             if frame.get("type") == 3:
                                 invocation = frame.get("invocationId")
                                 if invocation in {"0", "1", "2"}:
-                                    status = "rejected" if frame.get("error") else "accepted"
+                                    status = "rejected" if rejected_subscription(frame) else "accepted"
                                     evidence["subscription_acknowledgements"][targets[int(invocation)]] = status
                                     if status == "rejected":
                                         capture.append(contract=contract, kind="gap", payload={"reason": "subscription_rejected"},
@@ -316,7 +319,10 @@ async def collect(client: ReadOnlyMarketClient, capture: LocalCapture, *, second
                 reason = "capture_limit"; break
             except Exception as exc:
                 # Provider exception text can contain credentials; record types/codes only.
-                evidence["error_types"].append({"type": type(exc).__name__, "status_code": getattr(exc, "status_code", None),
+                status = http_status(exc)
+                if token is not None and status in {401, 403}:
+                    await asyncio.to_thread(reject_market_token, client, token)
+                evidence["error_types"].append({"type": type(exc).__name__, "status_code": status,
                                                 "reason_code": getattr(exc, "reason_code", None)})
                 if contract:
                     capture.append(contract=contract, kind="disconnect", payload={"reason": type(exc).__name__})

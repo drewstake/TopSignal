@@ -9,9 +9,12 @@ import os
 import re
 from threading import Lock
 from time import time
+from types import SimpleNamespace
 
-from .projectx_market_trades import MarketTradePublisher
+from .projectx_market_price import new_price_event
+from .projectx_market_trades import MarketTradePublisher, MarketTradeQueue
 from .projectx_order_book import ProjectXMarketDepthSession, _parse_decimal, _parse_timestamp
+from .trading_day import futures_session_is_open
 
 MNQ = re.compile(r"CON\.F\.US\.MNQ\.[A-Z]\d{2}")
 MAX_PRINT_SILENCE = 10  # Seconds. A quiet or stalled trade subscription is uncertain.
@@ -110,11 +113,50 @@ class PrintWindow:
                     coverage_reason=None)
 
 
+class StudyChartSubscriber:
+    """Keep a chart's bounded output separate from the depth subscriber queue."""
+    def __init__(self, maxsize, *, trades):
+        self.trades = trades
+        self.output = MarketTradeQueue(maxsize) if trades else asyncio.Queue(maxsize)
+
+    def full(self):
+        # The book has no pending deltas for this subscriber.
+        return False
+
+    def put_nowait(self, event):
+        if event["event"] == "state":
+            self.deliver(event)
+
+    def deliver(self, event):
+        if self.trades:
+            self.output.offer({"event": "state", "data": {**event["data"], "observed_at_ms": int(time()*1000)}})
+        else:
+            if self.output.full():
+                while not self.output.empty():
+                    self.output.get_nowait()
+            self.output.put_nowait(event)
+
+
+async def subscribe_chart(depth, prices, *, user_id, client, contract_id, trades=False):
+    args = dict(user_id=user_id, client=client, contract_id=contract_id)
+    if (user_id, contract_id.strip()) not in TAPES or not os.getenv("TOPSIGNAL_DEPTH_RECORDER_STATUS"):
+        return await prices.subscribe(**args, **({"queue_factory": MarketTradeQueue} if trades else {}))
+    sub = await depth.subscribe(**args, queue_factory=lambda maxsize: StudyChartSubscriber(maxsize, trades=trades))
+    return SimpleNamespace(session=sub.session, contract_id=sub.contract_id, queue=sub.queue.output,
+                           initial_events=[e for e in sub.initial_events if e["event"] == "state"], close=sub.close)
+
+
 class ShortResearchDepthSession(ProjectXMarketDepthSession):
     """Tap the always-on study's existing read-only depth hub, including when the chart is closed."""
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.prints = MarketTradePublisher()
+        self.last_prices = {}
+        self.last_events = {}
+
+    def last_price_event(self, contract_id):
+        if self._websocket is not None and futures_session_is_open(self._now(), symbol=contract_id):
+            return self.last_events.get(contract_id)
 
     def _observes_trades(self, contract_id):
         return super()._observes_trades(contract_id) or bool(
@@ -122,7 +164,11 @@ class ShortResearchDepthSession(ProjectXMarketDepthSession):
 
     def _broadcast_to_channel_locked(self, channel, event):
         if event["event"] == "state":
-            tape = TAPES.get((self._observation_user_id, channel.book.contract_id))
+            contract = channel.book.contract_id
+            if event["data"].get("state") != "connected":
+                self.last_prices.pop(contract, None)
+                self.last_events.pop(contract, None)
+            tape = TAPES.get((self._observation_user_id, contract))
             if tape is not None:
                 tape.offer(event)
         super()._broadcast_to_channel_locked(channel, event)
@@ -131,20 +177,35 @@ class ShortResearchDepthSession(ProjectXMarketDepthSession):
         if method in ("capture_trade", "capture_gap"):
             contract = kwargs["contract_id"]
             tape = TAPES.get((self._observation_user_id, contract))
+            channel = self._channels.get(contract)
+            viewers = [q for q in channel.subscribers if isinstance(q, StudyChartSubscriber)] if channel else []
+            trade_queues = [q.output for q in viewers if q.trades]
             if tape is not None:
+                trade_queues.append(tape)
+            if tape is not None or viewers:
                 try:
                     if method == "capture_gap":
-                        tape.offer(dict(event="trade_gap", data={}))
+                        for q in trade_queues:
+                            q.offer(dict(event="trade_gap", data={"dropped": 0}))
+                        self.last_prices.pop(contract, None)
+                        self.last_events.pop(contract, None)
                     else:
                         # A current-generation GatewayTrade proves receipt even
                         # when config discovery followed the connection handshake.
-                        if tape.connected is not True:
+                        if tape is not None and tape.connected is not True:
                             tape.offer(dict(event="state", data={"state": "connected"}))
                         trade = kwargs["payload"]
-                        self.prints.publish([tape], contract, trade, _parse_decimal(trade.get("price")),
-                                            _parse_timestamp(trade.get("timestamp")), self._now)
+                        price, stamp = _parse_decimal(trade.get("price")), _parse_timestamp(trade.get("timestamp"))
+                        self.prints.publish(trade_queues, contract, trade, price, stamp, self._now)
+                        event = new_price_event(self.last_prices, contract, trade, price, stamp)
+                        if event is not None:
+                            self.last_events[contract] = event
+                            for q in viewers:
+                                if not q.trades:
+                                    q.deliver(event)
                 except (TypeError, ValueError, KeyError, OverflowError, OSError):
-                    tape.offer(dict(event="trade_gap", data={}))
+                    for queue in trade_queues:
+                        queue.offer(dict(event="trade_gap", data={"dropped": 1}))
         super()._observe(method, **kwargs)
 
 

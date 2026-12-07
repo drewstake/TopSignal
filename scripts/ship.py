@@ -15,6 +15,7 @@ import tempfile
 import time
 import uuid
 import zipfile
+import zlib
 
 from dashboard_release import commit, inspect_artifact, verify_page, write_atomic
 from release import ROOT, NPM, ps_quote, remote
@@ -75,7 +76,7 @@ class Timing:
 DISCOVER = """
 import hashlib,json,sys,re,urllib.request
 from pathlib import Path
-r,s=map(Path,sys.argv[1:])
+r,s,recorder=map(Path,sys.argv[1:])
 s=s/r.name
 m=json.loads((s/'manifest.json').read_bytes())
 c=json.loads((s/'host.json').read_bytes())
@@ -94,6 +95,23 @@ verify_files(f/'dist/dashboard-builds'/active if active else f/'dist',files)
 with urllib.request.build_opener(urllib.request.ProxyHandler({})).open('http://127.0.0.1:4173/bot',timeout=5) as resp:
  assert hashlib.sha256(resp.read()).hexdigest()==files['index.html']
 companions={}
+source='backend/tools/record_market_depth.py'
+old=Path(c['companion_files'][source]).resolve().parents[2]
+current=recorder.resolve().parents[2]
+if current != old or (current/'recorder.json').is_file():
+ assert current.parent == old.parent and current.name.startswith('depth-recorder-')
+ assert recorder.resolve() == current/source
+ settings=json.loads((current/'recorder.json').read_text(encoding='utf-8-sig'))
+ assert Path(settings['backend_root']).resolve() == current/'backend'
+ assert Path(settings['runtime_root']).resolve() == Path(c['runtime_root']).resolve()/'depth-recorder'
+ for name, target in list(c['companion_files'].items()):
+  path=Path(target).resolve()
+  if path.is_relative_to(old):
+   assert path == old/name
+   c['companion_files'][name]=(current/name).as_posix()
+ if settings.get('shared_market_session') is True:
+  for name in ('backend/app/services/projectx_market_session.py','backend/app/services/depth_capture.py'):
+   c['companion_files'][name]=(current/name).as_posix()
 for n,t in c['companion_files'].items():
  b=Path(t).read_bytes()
  companions[n]=hashlib.sha256(b.replace(b'\\r\\n',b'\\n') if n.endswith('.py') else b).hexdigest()
@@ -132,9 +150,14 @@ $py=Join-Path $r 'backend\\.venv\\Scripts\\python.exe'
         subprocess.run(["scp", *self.options, str(path), self.config["host"] + ":" + directory + "/"], check=True)
 
     def state(self):
-        code = base64.b64encode(DISCOVER.encode()).decode()
+        code = base64.b64encode(zlib.compress(DISCOVER.encode())).decode()
         return json.loads(self.ps(self.identity + f"""
-& $py -B -c "import base64;exec(base64.b64decode('{code}'))" $r {ps_quote(self.staging)}
+$raw=Get-ScheduledTask -TaskName 'TopSignal Depth Recorder'
+$runner=Join-Path $raw.Actions[0].WorkingDirectory 'record_market_depth.py'
+$configFile=Join-Path (Split-Path (Split-Path $raw.Actions[0].WorkingDirectory)) 'recorder.json'
+$expected='-B "'+$runner+'" --config "'+$configFile+'"'
+if ($raw.Actions.Count -ne 1 -or $raw.Actions[0].Arguments -ine $expected -or $raw.Principal.UserId -ine $t.Principal.UserId -or $raw.Settings.Priority -ne 4) {{throw 'Unexpected independent recorder task'}}
+& $py -B -c "import base64,zlib;exec(zlib.decompress(base64.b64decode('{code}')))" $r {ps_quote(self.staging)} $runner
 if ($LASTEXITCODE) {{exit $LASTEXITCODE}}
 """))
 

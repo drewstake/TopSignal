@@ -13,6 +13,7 @@ from uuid import uuid4
 from typing import Any, AsyncContextManager, Callable, Mapping
 
 from .projectx_client import ProjectXClient, ProjectXClientError, validate_projectx_url
+from .projectx_market_session import http_status, market_frame, market_token, rejected_subscription, reject_market_token
 from .projectx_hubs import (
     _SIGNALR_RECORD_SEPARATOR,
     _append_query,
@@ -675,7 +676,7 @@ class ProjectXMarketDepthSession:
         if frame_type == 3 and str(frame.get("invocationId") or "").startswith("observations-"):
             if connection_generation is not None and not await self._connection_is_active(connection_generation):
                 return
-            if frame.get("error"):
+            if rejected_subscription(frame):
                 contract_id = str(frame.get("invocationId")).split("|", 1)[-1]
                 self._observe("capture_gap", contract_id=contract_id, reason="trade_subscription_rejected", source_epoch=self._observation_epoch)
             return
@@ -760,7 +761,7 @@ class ProjectXMarketDepthSession:
             connected_at: float | None = None
             interruption: str | None = None
             try:
-                token = await asyncio.to_thread(self._client.get_access_token)
+                token = await asyncio.to_thread(market_token, self._client)
                 any_open, _ = await self._refresh_market_states()
                 if not any_open:
                     continue
@@ -797,6 +798,7 @@ class ProjectXMarketDepthSession:
                                 )
 
                     for frame in pending_frames:
+                        market_frame(frame)
                         await self.process_signalr_frame(
                             frame,
                             connection_generation=active_generation,
@@ -820,6 +822,8 @@ class ProjectXMarketDepthSession:
                 )
             except Exception as exc:
                 interruption = type(exc).__name__
+                if token is not None and http_status(exc) in {401, 403}:
+                    await asyncio.to_thread(reject_market_token, self._client, token)
                 logger.warning(
                     "[market-depth] connection interrupted error_type=%s",
                     type(exc).__name__,
@@ -860,7 +864,7 @@ class ProjectXMarketDepthSession:
                 # A successful handshake doesn't prove that cached credentials
                 # still work for market data. Try fresh authentication once per
                 # failure streak, while retaining backoff during provider outages.
-                if failures_without_depth == 3 and token is not None:
+                if failures_without_depth == 3 and token is not None and not os.getenv("TOPSIGNAL_DEPTH_RECORDER_STATUS"):
                     await asyncio.to_thread(self._client.invalidate_access_token, token)
             # One structured line per upstream drop: distinguishes provider
             # interruptions (and their retry cost) from browser/backend gaps.
@@ -963,6 +967,7 @@ class ProjectXMarketDepthSession:
                 if self._websocket is websocket and self._connection_generation == generation:
                     self._last_upstream_frame_at = loop.time()
                 for frame in _decode_signalr_frames(raw_message):
+                    market_frame(frame)
                     await self.process_signalr_frame(frame, connection_generation=generation)
 
         tasks = [
@@ -1237,7 +1242,7 @@ class ProjectXMarketDepthSession:
                 # A newer subscribe/unsubscribe superseded this completion.
                 return
             self._latest_contract_invocation.pop(contract_id, None)
-            has_error = bool(frame.get("error"))
+            has_error = rejected_subscription(frame)
             if target == self._subscribe_target:
                 if has_error:
                     if self._connection_generation == pending_generation:

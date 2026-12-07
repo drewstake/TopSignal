@@ -207,9 +207,11 @@ def load_context(config):
 
 async def record(config,client,owner,root,*,seconds=0):
     from app.services.depth_capture import active_mnq
+    from app.services.projectx_market_session import http_status, market_frame, market_token, reject_market_token, rejected_subscription
     from app.services.projectx_client import validate_projectx_url,ProjectXClientError
     from app.services.projectx_hubs import _open_hub,_append_query,_signalr_handshake
     runtime=Path(config['runtime_root']);status_path=runtime/'status.json';stop=runtime/'STOP'
+    session_directory = runtime if config.get('shared_market_session') is True else None
     started=time.monotonic();recorder=None;contract=None;connections=0;errors=0;failure_streak=0;last_error=None;acks={};connection_at=None;last_frame_at=None
     storage={};last_status=0.;state='starting';reason=None;capacity=None
     publisher=StatusPublisher()
@@ -263,12 +265,13 @@ async def record(config,client,owner,root,*,seconds=0):
         while not stopped():
             checkpoint()
             if storage['blocked_reason']:raise StorageLimit(storage['blocked_reason'])
+            token = None
             try:
                 rows=await asyncio.to_thread(client.search_contracts,search_text='MNQ',live=False)
                 selected=active_mnq(rows)
                 if contract and selected!=contract:recorder.append(contract,'roll',{'next_contract':selected})
                 contract=selected
-                token=await asyncio.to_thread(client.get_access_token)
+                token=await asyncio.to_thread(market_token, client, session_directory)
                 hub=validate_projectx_url(os.getenv('PROJECTX_MARKET_HUB_URL') or 'https://rtc.topstepx.com/hubs/market',websocket=True)
                 url=_append_query(hub,{'access_token':token})
                 async with _open_hub(url,open_timeout=10,close_timeout=2,max_size=1048576,max_queue=64) as socket:
@@ -308,11 +311,13 @@ async def record(config,client,owner,root,*,seconds=0):
                         received=utc();mono=time.monotonic_ns();last_frame=time.monotonic();last_frame_at=received
                         if state=='recording' and time.monotonic()-connected>=30:failure_streak=0
                         for frame in frames:
+                            market_frame(frame)
                             if frame.get('type')==3:
                                 ident=frame.get('invocationId')
                                 if ident in {'0','1','2'}:
-                                    acks[targets[int(ident)]]='rejected' if frame.get('error') else 'accepted'
-                                    if frame.get('error'):raise PermissionError('Market subscription rejected')
+                                    rejected = rejected_subscription(frame)
+                                    acks[targets[int(ident)]]='rejected' if rejected else 'accepted'
+                                    if rejected:raise PermissionError('Market subscription rejected')
                                     if len(acks)==len(targets):state='recording'
                                 continue
                             if frame.get('type')==7:raise ConnectionError('Provider closed stream')
@@ -333,13 +338,16 @@ async def record(config,client,owner,root,*,seconds=0):
             except StorageLimit:raise
             except Exception as exc:
                 # Exception strings may contain bearer tokens: persist type/code only.
-                errors+=1;failure_streak+=1;last_error=dict(at=utc(),type=type(exc).__name__,status_code=getattr(exc,'status_code',None))
+                status = http_status(exc)
+                errors+=1;failure_streak+=1;last_error=dict(at=utc(),type=type(exc).__name__,status_code=status)
                 if isinstance(exc,OSError) and getattr(exc,'errno',None) in {13,28,30}:raise
                 state='reconnecting';reason='provider_or_transport_error'
                 if contract:recorder.append(contract,'disconnect',{'reason':type(exc).__name__})
                 recorder.seal();checkpoint(True)
-                # Re-authenticate on the next supervised process start for credentials/auth errors.
-                if isinstance(exc,PermissionError) or getattr(exc,'status_code',None) in {401,403}:raise
+                # A revoked session may be replaced by another process before this retry.
+                if status in {401,403} and token is not None:
+                    await asyncio.to_thread(reject_market_token, client, token, session_directory)
+                if isinstance(exc,PermissionError):raise
                 for _ in range(min(60,2**min(failure_streak,6))):
                     if stopped():break
                     checkpoint();await asyncio.sleep(1)

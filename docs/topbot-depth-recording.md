@@ -176,6 +176,26 @@ resume, remove that exact STOP file and start `TopSignal Depth Recorder`.
 These controls do not stop TopBot or alter its paper mode. Do not use the main
 TopSignal runtime's STOP file for recorder maintenance.
 
+### ProjectX market session
+
+Set `shared_market_session` to true in the protected recorder configuration.
+The service and the API use the same credential-scoped market login in
+`runtime/depth-recorder/projectx-market-session-v1.sqlite3`. The bearer is
+encrypted with a key derived from the broker credential and refreshed under a
+cross-process lock. The API resolves this directory from its existing recorder
+status path. Only Market Hub connections use the cache. The study and MNQ chart
+share their read-only market subscription. Account subscriptions, broker REST
+requests and the worker's own depth book retain their original paths.
+
+Install recorder upgrades into a new protected tool directory. Preserve the
+old task XML, configuration, code hashes, interpreter, service identity,
+priority 4 and storage bounds. After the recorder has sealed an owned STOP,
+switch only its task action. Release discovery follows that task and checks
+the installed companion sources against the candidate. During verification,
+sample raw market counts and depth receipt time, the worker's durable index
+and drops, the study's processed time, and its latest valid trade print. A
+provider ping can continue after the market session is replaced.
+
 ## Off-device backup
 
 The existing `TopSignal Off-device Archive Backup` task includes completed depth
