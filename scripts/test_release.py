@@ -209,7 +209,8 @@ class ReleaseTests(unittest.TestCase):
         config.write_text(json.dumps(dict(key="fixture", host="viewer@host", repository="owner/repo",
                                           staging_root="C:/staging")))
         from argparse import Namespace
-        args = Namespace(host_config=config, rollback=None, prepare_only=False, install_publisher=False)
+        args = Namespace(host_config=config, rollback=None, prepare_only=False, install_publisher=False,
+                         recover_market_session=False)
         run = dict(url="ci", createdAt="2026-11-19T12:00:00Z", attempt=1, databaseId=3,
                    jobs=[dict(name="Frontend quality", startedAt="2026-11-19T12:00:00Z",
                               completedAt="2026-11-19T12:01:00Z", conclusion="success")])
@@ -283,6 +284,59 @@ class ReleaseTests(unittest.TestCase):
         path.write_text(json.dumps(status))
         with self.assertRaisesRegex(ValueError, "stale"):
             host.independent_recording({"runtime_root": str(self.root)})
+
+    def test_capacity_recovery_requires_current_mnq_429_and_quiet_storage(self):
+        path = self.root / "depth-recorder/status.json"
+        path.parent.mkdir()
+        stamp = host.datetime.now(host.timezone.utc).isoformat()
+        status = dict(at=stamp, state="reconnecting", pid=123, schema="mnq-depth-recorder-status-v1",
+                      contract_id="CON.F.US.MNQ.Z26", paper_only=True, broker_mutation_calls=0,
+                      errors=3, last_error=dict(at=stamp, status_code=429),
+                      recording=dict(run_id="capture", durable_event_index=80, counts={}), storage={})
+        cfg = {"runtime_root": str(self.root)}
+        path.write_text(json.dumps(status))
+        self.assertTrue(host.interrupted_market_session(cfg)["capacity_rejection"])
+        for change in (dict(last_error=dict(at=stamp, status_code=401)),
+                       dict(last_error=dict(at="2000-01-01T00:00:00+00:00", status_code=429)),
+                       dict(state="recording"), dict(contract_id="CON.F.US.ES.Z26"),
+                       dict(storage={"blocked_reason": "low_space"}), dict(broker_mutation_calls=1)):
+            path.write_text(json.dumps({**status, **change}))
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                host.interrupted_market_session(cfg)
+        path.write_text(json.dumps(status))
+        path.with_name("STOP").touch()
+        with self.assertRaises(ValueError):
+            host.interrupted_market_session(cfg)
+
+    def test_market_recovery_requires_same_capture_and_two_advancing_market_samples(self):
+        cfg = {"runtime_root": str(self.root)}
+        (self.bundle / "owned-stop.txt").write_text("owned")
+        (self.root / "STOP").write_text("owned")
+        before = dict(state="reconnecting", pid=123, capture_id="capture", contract="CON.F.US.MNQ.Z26",
+                      rejected_events=0, errors=4, durable_events=90, capacity_rejection=True,
+                      counts={"depth": 3, "trade": 2, "quote": 1})
+        (self.bundle / "recorder-session-interrupted.json").write_text(json.dumps(before))
+        def live(n):
+            return dict(before, state="recording", fresh_depth=True, subscribed=True, durable_events=90+n,
+                        counts={k: v+n for k, v in before["counts"].items()})
+
+        one, two = live(4), live(8)
+        for change in (dict(capture_id="another"), dict(rejected_events=1), dict(errors=5),
+                       dict(pid=22), dict(contract="CON.F.US.MNQ.H27")):
+            with self.subTest(change=change), patch.object(host, "time") as clock, \
+                    patch.object(host, "market_recovery_reading", side_effect=[one, {**two, **change}]):
+                clock.monotonic.side_effect = [0, 1, 2]
+                with self.assertRaises(ValueError):
+                    host.restore_market_session(self.bundle, cfg)
+                self.assertFalse((self.bundle / "recorder-before.json").exists())
+        for change in (dict(subscribed=False), dict(fresh_depth=False), dict(durable_events=one["durable_events"]),
+                       dict(counts={**two["counts"], "trade": one["counts"]["trade"]})):
+            self.assertFalse(host.market_advanced(one, {**two, **change}))
+        with patch.object(host.time, "sleep"), patch.object(host, "market_recovery_reading",
+                                                          side_effect=[before, one, one, two]):
+            host.restore_market_session(self.bundle, cfg)
+        self.assertEqual(json.loads((self.bundle / "recorder-before.json").read_bytes()), two)
+        self.assertEqual(json.loads((self.bundle / "recorder-session-interrupted.json").read_bytes()), before)
 
     def test_stopped_bots_still_require_independent_recording(self):
         self.bundle.mkdir(exist_ok=True)

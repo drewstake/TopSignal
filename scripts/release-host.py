@@ -287,7 +287,8 @@ def open_research_windows(db, BotOrderAttempt, now: datetime) -> list[dict]:
 
 
 def gate(stage: Path, config: dict, root: Path, record: bool, require_flat: bool,
-         allow_restart_disarm: bool = False, preview: bool = False, approved_commit: str | None = None) -> dict:
+         allow_restart_disarm: bool = False, preview: bool = False, approved_commit: str | None = None,
+         recover_market_session: bool = False) -> dict:
     # Application imports happen only inside the host gate, never at tool import time.
     sys.path.insert(0, str(root / "backend"))
     from dotenv import load_dotenv
@@ -363,7 +364,12 @@ def gate(stage: Path, config: dict, root: Path, record: bool, require_flat: bool
     if record:
         if baseline_path.exists():
             raise ValueError("Broker baseline already exists; cannot overwrite activation evidence")
-        write_json(stage / "recorder-before.json", independent_recording(config))
+        if recover_market_session:
+            if "backend/app/services/projectx_market_session.py" not in config["companion_files"]:
+                raise ValueError("Verified shared-session recorder companion required")
+            write_json(stage / "recorder-session-interrupted.json", interrupted_market_session(config))
+        else:
+            write_json(stage / "recorder-before.json", independent_recording(config))
         write_json(baseline_path, observed)
     write_json(stage / "broker-latest.json", observed)
     return observed
@@ -438,21 +444,89 @@ def check_recording(before: dict, after: dict) -> None:
             raise ValueError("Recording durability regressed")
 
 
-def independent_recording(config: dict) -> dict:
+def recorder_status(config: dict) -> dict:
     path = Path(config["runtime_root"]) / "depth-recorder/status.json"
-    status = json.loads(path.read_text(encoding="utf-8"))
+    return json.loads(path.read_bytes())
+
+
+def recorder_sample(status: dict, states: set[str]) -> dict:
     age = (datetime.now(timezone.utc) - datetime.fromisoformat(status["at"])).total_seconds()
     detail = status.get("recording") or {}
     sample = {"state": status.get("state"), "pid": status.get("pid"),
               "capture_id": detail.get("run_id"), "durable_events": detail.get("durable_event_index"),
               "rejected_events": (detail.get("counts") or {}).get("gap", 0),
               "errors": status.get("errors"), "at": status["at"]}
-    if (not -30 <= age <= 60 or sample["state"] != "recording" or not sample["pid"]
+    if (not -30 <= age <= 60 or sample["state"] not in states or not sample["pid"]
             or not sample["capture_id"] or (status.get("storage") or {}).get("blocked_reason")
             or not isinstance(sample["durable_events"], int)
             or not isinstance(sample["errors"], int)):
         raise ValueError("Independent recording is stale, blocked or unavailable")
     return sample
+
+
+def independent_recording(config: dict) -> dict:
+    return recorder_sample(recorder_status(config), {"recording"})
+
+
+def market_recovery_reading(config: dict) -> dict:
+    status = recorder_status(config)
+    sample = recorder_sample(status, {"reconnecting", "subscribing", "recording"})
+    detail = status["recording"]
+    error = status.get("last_error") or {}
+    targets = {"SubscribeContractQuotes", "SubscribeContractTrades", "SubscribeContractMarketDepth"}
+    if (status.get("schema") != "mnq-depth-recorder-status-v1" or status.get("broker_mutation_calls") != 0
+            or not str(status.get("contract_id")).startswith("CON.F.US.MNQ.") or status.get("paper_only") is not True
+            or (Path(config["runtime_root"]) / "depth-recorder/STOP").exists()):
+        raise ValueError("Unexpected MNQ recorder or active recorder STOP")
+
+    def age(stamp):
+        return (datetime.now(timezone.utc) - datetime.fromisoformat(stamp)).total_seconds() if stamp else float("inf")
+
+    acknowledgements = status.get("subscription_acknowledgements") or {}
+    return {**sample, "contract": status["contract_id"], "last_error": error,
+            "capacity_rejection": (error.get("status_code") == 429 and -5 <= age(error.get("at")) <= 90),
+            "fresh_depth": -5 <= age(detail.get("last_depth_at")) <= 15,
+            "subscribed": all(acknowledgements.get(t) == "accepted" for t in targets),
+            "counts": {k: detail["counts"].get(k, 0) for k in ("depth", "trade", "quote")}}
+
+
+def interrupted_market_session(config: dict) -> dict:
+    reading = market_recovery_reading(config)
+    if reading["state"] != "reconnecting" or not reading["capacity_rejection"]:
+        raise ValueError("ProjectX is not currently rejecting the recorder with HTTP 429")
+    return reading
+
+
+def market_advanced(first: dict, last: dict) -> bool:
+    return (last["state"] == "recording" and last["subscribed"] and last["fresh_depth"]
+            and last["durable_events"] > first["durable_events"]
+            and all(last["counts"][k] > n for k, n in first["counts"].items()))
+
+
+def restore_market_session(stage: Path, config: dict) -> None:
+    interrupted = json.loads((stage / "recorder-session-interrupted.json").read_bytes())
+    stop = Path(config["runtime_root"]) / "STOP"
+    marker = (stage / "owned-stop.txt").read_text(encoding="utf-8")
+    deadline = time.monotonic() + 95
+    first = None
+    while time.monotonic() < deadline:
+        if not marker or stop.read_text(encoding="utf-8") != marker:
+            raise ValueError("Release does not own the API shutdown")
+        reading = market_recovery_reading(config)
+        if (any(interrupted[k] != reading[k] for k in ("pid", "capture_id", "contract", "rejected_events"))
+                or reading["durable_events"] < interrupted["durable_events"] or reading["errors"] < interrupted["errors"]
+                or reading["errors"] > interrupted["errors"] and not reading["capacity_rejection"]):
+            raise ValueError("Recorder changed or reported another failure during Market Hub recovery")
+        if first is not None:
+            check_independent_recording(first, reading)
+            if market_advanced(first, reading):
+                write_json(stage / "recorder-session-restored.json", {"first": first, "last": reading})
+                write_json(stage / "recorder-before.json", reading)
+                return
+        elif market_advanced(interrupted, reading):
+            first = reading
+        time.sleep(1)
+    raise ValueError("Same recorder did not resume durable MNQ quotes, trades and depth")
 
 
 def check_independent_recording(before: dict, after: dict) -> None:
@@ -481,6 +555,12 @@ def monitor_recording(stage: Path) -> None:
             samples.append(recording(accounts))
             check_recording(samples[0], samples[-1])
     studies = study_freshness(latest["configs"])
+    if (stage / "recorder-session-restored.json").exists():
+        settled = market_recovery_reading(config)
+        check_independent_recording(baseline, settled)
+        if settled["contract"] != baseline["contract"] or not market_advanced(baseline, settled):
+            raise ValueError("Recovered MNQ recording stopped advancing after the switch")
+        independent.append(settled)
     write_json(stage / "recording-verification.json", {"study_freshness": studies, "samples": samples, "active_accounts": accounts,
                "independent_samples": independent, "verified": True})
 
@@ -496,13 +576,14 @@ def migration_check(root: Path) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["prepare", "verify", "gate", "window", "health", "recording", "migration-check"])
+    parser.add_argument("command", choices=["prepare", "verify", "gate", "window", "health", "recording", "recover-market", "migration-check"])
     parser.add_argument("--stage", required=True, type=Path)
     parser.add_argument("--previous", action="store_true")
     parser.add_argument("--record", action="store_true")
     parser.add_argument("--allow-exposure", action="store_true")
     parser.add_argument("--allow-restart-disarm", action="store_true")
     parser.add_argument("--research-gap-commit")
+    parser.add_argument("--recover-market-session", action="store_true")
     args = parser.parse_args()
     stage = args.stage.resolve()
     config = json.loads((stage / "host.json").read_text(encoding="utf-8"))
@@ -527,7 +608,9 @@ def main() -> None:
             print(json.dumps({"ready": False, "research": isinstance(error, WaitForResearch), "reason": str(error)}))
     elif args.command == "gate":
         gate(stage, config, root, args.record, not args.allow_exposure, args.allow_restart_disarm,
-             approved_commit=args.research_gap_commit)
+             approved_commit=args.research_gap_commit, recover_market_session=args.recover_market_session)
+    elif args.command == "recover-market":
+        restore_market_session(stage, config)
     elif args.command == "health":
         print(json.dumps(health(config, root)))
     elif args.command == "migration-check":

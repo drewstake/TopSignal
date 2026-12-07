@@ -217,6 +217,11 @@ $ci = Get-Content -LiteralPath (Join-Path $Stage 'ci.json') -Raw | ConvertFrom-J
 $age = ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [double]$ci.verified_at)
 if ($ci.commit -ne $config.git_commit -or $age -lt -30 -or $age -gt 900) { throw 'CI receipt is stale or belongs to another commit' }
 $preflightArgs = @('--previous', '--record')
+$recoverMarket = [bool]$ci.PSObject.Properties['market_session_recovery_commit']
+if ($recoverMarket) {
+    if ($ci.market_session_recovery_commit -cne $config.git_commit) { throw 'Market-session recovery belongs to another commit' }
+    $preflightArgs += '--recover-market-session'
+}
 if ($ci.PSObject.Properties['research_gap_commit']) {
     if ($ci.research_gap_commit -cne $config.git_commit) { throw 'Research approval does not match the candidate' }
     $preflightArgs += @('--research-gap-commit', $config.git_commit)
@@ -263,6 +268,10 @@ try {
         Invoke-TimedReleaseStep 'graceful-stop' { Request-GracefulStop $runtime $marker $taskName }
     } -PostStop {
         Invoke-ReleaseTool $python $tool 'gate' $Stage
+        if ($recoverMarket) {
+            Invoke-ReleaseTool $python $tool 'recover-market' $Stage
+            Invoke-ReleaseTool $python $tool 'gate' $Stage
+        }
         Invoke-ReleaseTool $python $tool 'verify' $Stage
     } -StartCandidate {
         Start-Action $newAction 'Candidate'

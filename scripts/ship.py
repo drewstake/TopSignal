@@ -365,7 +365,11 @@ def main(argv):
     p.add_argument("--host-config", type=Path, default=ROOT / "tmp/release-host.json")
     p.add_argument("--prepare-only", action="store_true")
     p.add_argument("--install-publisher", action="store_true", help="first full switch after explicit approval")
+    p.add_argument("--recover-market-session", action="store_true",
+                   help="coordinate an upgraded recorder's confirmed ProjectX 429 with the full switch")
     args = p.parse_args(argv)
+    if args.recover_market_session and (args.prepare_only or args.rollback or args.approve_research_gaps):
+        p.error("--recover-market-session requires a deployment")
     lock_dir = ROOT / "tmp/releases/ship"
     lock_dir.mkdir(exist_ok=True, parents=True)
     if args.approve_research_gaps:
@@ -441,6 +445,8 @@ def ship(args, cleanup):
         timing.data.update(route=rule, backend=state["backend"], dashboard=state["active"] or state["backend"])
         print(rule["lane"] + " release: " + rule["reason"], flush=True)
     fast = rule["lane"] == "dashboard"
+    if args.recover_market_session and fast:
+        raise ValueError("Market-session recovery requires a full release")
     repo = config["repository"]
     # Re-key full preparation whenever the serving baseline changes.
     if not fast:
@@ -561,7 +567,8 @@ $files=if (Test-Path -LiteralPath $receipt) {{Get-Content -Raw -LiteralPath $rec
                     if research.consume():
                         break
         with timing.step("guarded full activation"):
-            remote(bundle, profile_path, True, prepared=True, research_gap_commit=research.approved_commit)
+            remote(bundle, profile_path, True, prepared=True, research_gap_commit=research.approved_commit,
+                   recover_market_session=args.recover_market_session)
         with timing.step("verify full release through viewing connection"):
             after = host.state()
             if after["backend"] != revision or after["active"] is not None or not after["complete"]:

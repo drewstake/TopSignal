@@ -63,6 +63,19 @@ Study View and 4176 is the SSH forward to peteamdpc. After approval, run
 hands static requests to peteamdpc and retains old assets for existing tabs.
 The viewing handoff restores the prior viewer on failure.
 
+**ProjectX recorder upgrade during a connection conflict.** If the old API
+occupies the Market Hub slots and the verified shared-session recorder is
+receiving HTTP 429, an authorized coordinated upgrade can use
+`npm run release -- ship --commit <sha> --recover-market-session`. The exact
+commit's CI receipt selects this mode for one activation. Preflight saves the
+actual interrupted recorder status and checks broker exposure and research
+windows. After graceful API shutdown, the same recorder PID and capture have
+95 seconds to show two increasing durable samples with fresh MNQ depth,
+quotes and trades. The switch records the restored baseline, checks the
+broker again and starts the candidate. Failure to recover restores the
+previous task. Final verification checks that all three market counts continued
+to advance and retains both the interruption and recovery receipts.
+
 ## Connection
 
 Install local dependencies with `npm ci`, `npm --prefix frontend ci` and the

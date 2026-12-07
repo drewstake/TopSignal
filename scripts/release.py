@@ -197,7 +197,7 @@ def check_ci(commit: str, repository: str) -> dict:
 
 
 def remote(bundle: Path, config_path: Path, activate: bool, *, prepared: bool = False,
-           research_gap_commit: str | None = None) -> None:
+           research_gap_commit: str | None = None, recover_market_session: bool = False) -> None:
     manifest = verify_bundle(bundle)
     config = json.loads(config_path.read_text(encoding="utf-8"))
     required = {"host", "key", "staging_root", "releases_root", "previous_release", "runtime_root", "release_id", "repository", "credential_script", "bot_config_ids", "companion_files"}
@@ -218,6 +218,8 @@ def remote(bundle: Path, config_path: Path, activate: bool, *, prepared: bool = 
 
     def activate_candidate() -> None:
         ci = check_ci(manifest["git_commit"], config["repository"])
+        if recover_market_session:
+            ci["market_session_recovery_commit"] = manifest["git_commit"]
         if research_gap_commit is not None:
             if research_gap_commit != manifest["git_commit"]:
                 raise ValueError("Research approval belongs to a different candidate")
