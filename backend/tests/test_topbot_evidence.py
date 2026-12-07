@@ -28,11 +28,11 @@ def test_default_queue_absorbs_market_open_burst(tmp_path, monkeypatch):
     try:
         assert entered.wait(2)
         at = datetime.now(timezone.utc)
-        for sequence in range(2500):
+        for sequence in range(12000):
             cap.append({"event": "update", "data": {"contract_id": CONTRACT,
                 "sequence": sequence, "timestamp": at.isoformat(), "side": "bid",
                 "price": 20000, "size": 10}}, at, [])
-        assert cap.dropped == 0 and cap.queue.qsize() == 2500
+        assert cap.dropped == 0 and cap.queue.qsize() == 12000
         assert cap.queued_bytes < 8*1024**2
     finally:
         release.set()
@@ -41,7 +41,8 @@ def test_default_queue_absorbs_market_open_burst(tmp_path, monkeypatch):
     # background writer may still be syncing on a contended Windows CI disk.
     cap.thread.join(timeout=10)
     assert not cap.thread.is_alive()
-    assert len(list(recorded_batches(cap.path))) == 2501
+    assert cap.status()["queue_limit_events"] == 4096
+    assert len(list(recorded_batches(cap.path))) == 12001
 
 
 def book(at, sequence, bid_size=15):

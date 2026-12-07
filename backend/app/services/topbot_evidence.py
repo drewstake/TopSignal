@@ -253,8 +253,10 @@ def normalized(event):
 class Capture:
     """One writer per feed. Producers only encode/enqueue; SQLite never holds the book lock."""
     MAX_BATCH_EVENTS = 2048
+    QUEUE_EVENTS = 4096
+    STARTUP_QUEUE_EVENTS = 16384
 
-    def __init__(self, owner, contract, *, root=None, queue_size=4096, budget=DEFAULT_BUDGET,
+    def __init__(self, owner, contract, *, root=None, queue_size=None, budget=DEFAULT_BUDGET,
                  free_floor=FREE_FLOOR):
         if root is None:
             from .databento_cache import default_cache_root
@@ -267,7 +269,10 @@ class Capture:
         self.path = self.root / self.owner_hash / (self.capture_id + ".sqlite3")
         self.started_at = datetime.now(timezone.utc).isoformat()
         self.capture_dates = {}
-        self.queue = Queue(maxsize=queue_size)
+        # At market open thousands of small updates can arrive during the first
+        # inventory scan and FULL sync. The 8 MiB payload limit applies throughout.
+        self.steady_queue_events = self.QUEUE_EVENTS if queue_size is None else queue_size
+        self.queue = Queue(maxsize=self.STARTUP_QUEUE_EVENTS if queue_size is None else queue_size)
         self.queue_lock, self.queued_bytes = Lock(), 0
         self.stop = Event()
         self.index = self.durable_index = self.dropped = 0
@@ -610,6 +615,10 @@ class Capture:
                 self.durable_events += len(batch)
                 self.committed_batches += 1
                 self.pending_events = 0
+                if self.queue.maxsize != self.steady_queue_events:
+                    with self.queue.mutex:
+                        if len(self.queue.queue) <= self.steady_queue_events // 2:
+                            self.queue.maxsize = self.steady_queue_events
                 self.last_progress = monotonic()
                 self._recovered()
             self.state = "closed"

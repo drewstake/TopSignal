@@ -61,8 +61,11 @@ compressed, hash-chained batches with scope, index and count verification. The
 existing cache backup discovers these SQLite files and takes consistent online
 backups. Keep the corresponding installed source release with the evidence.
 
-The producer queue is capped at 4,096 events and 8 MiB; batches are capped at 128
-events and approximately 5 MiB before compression. The writer waits at most
+The producer queue holds up to 8 MiB of encoded payload. While the writer opens
+the store and drains its startup backlog, it can buffer up to 16,384 small
+events. After a durable commit with at most 2,048 events queued, the count limit
+returns to 4,096. The writer collects up to 2,048 events per batch and stops
+adding events once their total reaches 4 MiB before compression. It waits at most
 250 ms to batch normal input. Disk I/O runs on a separate thread outside the
 market-book lock. Overload drops evidence explicitly, records index holes and
 cumulative loss, and does not block trading. A missing/corrupt event prevents
