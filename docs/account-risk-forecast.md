@@ -1,14 +1,12 @@
 # Account Risk Forecast
 
-Open **Dashboard → Account Risk Forecast → Configure forecast**. The panel is
-available in both dashboard layouts, scoped to the selected account. It loads
-data only when opened and is unavailable in Demo mode.
+The account risk forecast is available through the API.
 
 Choose recorded account trades or one of the latest 20 saved results for the selected account. Each forecast uses one source.
 
 Confirm the starting balance and enter the **remaining account loss buffer**:
 current balance minus the current account failure floor. The nominal account
-size is not the remaining buffer. Limits are scenario inputs; the panel does
+size is not the remaining buffer. Limits are scenario inputs; the forecast does
 not infer provider rules from account names or change any bot configuration.
 
 ## Inputs and outputs
@@ -25,11 +23,9 @@ not infer provider rules from account names or change any bot configuration.
 - Three exposure scenarios: 0.5×, 1× and 1.5× historical exposure. These scale
   net outcomes and costs linearly; they are not whole-contract orders.
 
-The panel reports account-floor and daily-stop hit frequencies, drawdown
-percentiles, ending-balance percentiles, and a median/middle-80% balance chart.
+The API returns account-floor and daily-stop hit frequencies, drawdown
+percentiles, ending-balance percentiles, and the median and middle 80% of simulated balances over time.
 Account failure stops the simulated path, including subsequent recovery.
-Changing an input clears the old forecast; changing accounts aborts requests
-and resets all account-specific inputs and results.
 
 ## Method and limits
 
@@ -82,4 +78,4 @@ per scenario; no source trade list or input candle series is returned.
 Validation covers numerical agreement with a sequential account ledger,
 threshold equality, daily resets, absorbing account failure, trailing caps,
 costs and exposure scaling, insufficient history, source ownership,
-fee reconciliation, and UI account-switch and stale-response behavior.
+and fee reconciliation.

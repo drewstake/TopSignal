@@ -63,7 +63,7 @@ In **Accounts**, refresh ProjectX discovery, compare balances and last trade tim
 
 ### Read account performance
 
-On the **Dashboard**, choose a date range to compare net profit and loss (P&L), win rate, drawdown, and long versus short performance. **Copy Trade Mode** combines leader and follower results for analytics only. Open **Account Risk Forecast** to see how often simulated paths reach a loss limit under the rules and starting balance you enter. [Risk forecast settings and method](docs/account-risk-forecast.md)
+On the **Dashboard**, choose a date range to compare net profit and loss (P&L), win rate, drawdown, and long versus short performance. **Copy Trade Mode** combines leader and follower results for analytics only.
 
 ### Review a trading day
 
