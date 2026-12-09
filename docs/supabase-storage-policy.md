@@ -25,6 +25,7 @@ the development default is `backend/storage/databento`.
 
 | Data | Location and policy |
 | --- | --- |
+| Nasdaq options revisions, original files, availability evidence and recorded MNQ marks | Owner-scoped SQLite under `nasdaq-gex-v1/` on the cache drive. Full-cache online backup, 1 GiB per owner, 10 GiB free-space floor and immutable historical inputs. [Workflow and limits](nasdaq-gex.md) |
 | Trade history sync coverage/revisions, frozen trade-review bundles and copied replay results | Local cache `trade-history-sync-v1/` and `trade-review-v1/`; keep hashes, originals and off-device receipts; no cloud arrays |
 | Original Databento definition/OHLCV ZIPs | Local cache `sources/`; preserve checksums and an off-device backup |
 | Bulk historical candles, derived timeframes, replay arrays | Local Parquet/mmap cache; new instruments follow this policy |

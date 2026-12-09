@@ -102,6 +102,7 @@ from .bot_schemas import (
 from .trade_plan_schemas import TradeEvaluationResultOut, TradePlanEvaluationIn
 from .services.trade_excursions import attach_trade_excursions
 from .market_data_routes import router as market_data_router
+from .nasdaq_gex_routes import router as nasdaq_gex_router
 from .market_event_routes import router as market_event_router
 from .scanner.routes import router as scanner_router
 from .market_observation_routes import router as market_observation_router
@@ -354,6 +355,8 @@ async def app_lifespan(_: FastAPI):
     blocked_replay_task = asyncio.create_task(supervise_blocked_replay(), name="blocked-trade-reader")
     from .services.short_signal_research import collect as collect_short_prints
     short_prints_task = asyncio.create_task(collect_short_prints(SessionLocal), name="short-signal-prints")
+    from .services.nasdaq_gex_store import record_marks
+    gex_marks_task = asyncio.create_task(record_marks(), name="gex-recorded-mnq-marks")
     from .services.liquidity_heatmap_history import HeatmapDeriverSupervisor
     heatmap_deriver = HeatmapDeriverSupervisor()
     try:
@@ -391,7 +394,8 @@ async def app_lifespan(_: FastAPI):
             loop_monitor_task.cancel()
             blocked_replay_task.cancel()
             short_prints_task.cancel()
-            for task in (cleanup_task, loop_monitor_task, blocked_replay_task, short_prints_task):
+            gex_marks_task.cancel()
+            for task in (cleanup_task, loop_monitor_task, blocked_replay_task, short_prints_task, gex_marks_task):
                 try:
                     await task
                 except asyncio.CancelledError:
@@ -412,6 +416,7 @@ async def app_lifespan(_: FastAPI):
 
 app = FastAPI(title="TopSignal API", lifespan=app_lifespan)
 app.include_router(market_data_router)
+app.include_router(nasdaq_gex_router)
 app.include_router(market_event_router)
 app.include_router(scanner_router)
 app.include_router(market_observation_router)
@@ -4243,7 +4248,14 @@ def get_trade_progress(account_id: int, trade_id: int, db: Session = Depends(get
                 linked.update(fills=evidence['fills'],fills_truncated=evidence['truncated'])
         # This is a position review, not an allocation of a whole path to a
         # partial fill. Never choose a nearest or ambiguous lifecycle silently.
-        return dict(matches=[dict(id=s["id"], opened=s["opened"], ended=s["ended"],
+        entry = min(lifecycle.entry_legs, key=lambda leg: leg[0]) if lifecycle and lifecycle.entry_legs else None
+        if not entry and row.entry_timestamp is not None and row.entry_price is not None:
+            entry = (row.entry_timestamp, float(row.entry_price))
+        if not entry and row.pnl is None:
+            entry = (row.trade_timestamp, float(row.price))
+        entry_basis = dict(at=datetime.fromtimestamp(timestamp(entry[0]), timezone.utc).isoformat(),
+                           price=entry[1]) if entry else None
+        return dict(entry_basis=entry_basis, matches=[dict(id=s["id"], opened=s["opened"], ended=s["ended"],
                     direction="long" if s["quantity"]>0 else "short", reasons=s["reasons"]) for s in matches],
                     status=progress.status(owner, account_id), scope="position", evidence=evidence,linked_timeline=linked,
                     matching=("broker_linked_fragments" if len(matches)>1 else "broker_linked_position") if linked else "contract_and_time_candidate")

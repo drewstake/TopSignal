@@ -61,6 +61,7 @@ import {
 import { candleEndMs, openSessionElapsedSeconds, isConfirmedClosedCandle, type BotMarketSnapshot } from "./botMarketContext";
 import { BotChartStateOverlay, BotChartStatus } from "./BotChartStatus";
 import { FootprintPanel } from "./FootprintPanel";
+import { NasdaqGexPanel, type GexLine } from "./NasdaqGexPanel";
 import {
   ChartToolButton,
   ClearDrawingsIcon,
@@ -353,6 +354,17 @@ export function BotSignalChart({ monitorOnly = false, monitorDecision, bot: save
   const bot = savedBot ?? market ?? null;
   const containerRef = useRef<HTMLDivElement | null>(null);
   const chartHandlesRef = useRef<ChartHandles | null>(null);
+  const gammaLinesRef = useRef<IPriceLine[]>([]);
+  const drawGammaLevels = useCallback((levels: GexLine[]) => {
+    const series = chartHandlesRef.current?.candleSeries;
+    if (!series) return;
+    for (const line of gammaLinesRef.current) series.removePriceLine(line);
+    gammaLinesRef.current = levels.map(level => series.createPriceLine({
+      price: level.price, title: level.flip ? "Flip C+ P−" : "NQ gross γ",
+      lineWidth: 1, lineStyle: level.flip ? LineStyle.Dashed : LineStyle.Dotted,
+      color: level.flip ? "#e9a64f" : "#8d83d7", axisLabelVisible: true,
+    }));
+  }, []);
   const livePriceLineRef = useRef<IPriceLine | null>(null);
   const liquidityPriceLinesRef = useRef<LiquidityPriceLineMap>({});
   const evaluationPriceLinesRef = useRef<EvaluationPriceLineMap>({});
@@ -2573,6 +2585,7 @@ export function BotSignalChart({ monitorOnly = false, monitorDecision, bot: save
       markers.detach();
       chart.remove();
       chartHandlesRef.current = null;
+      gammaLinesRef.current = [];
       appliedSeriesStateRef.current = null;
       livePriceLineRef.current = null;
       liquidityPriceLinesRef.current = {};
@@ -3585,6 +3598,7 @@ export function BotSignalChart({ monitorOnly = false, monitorDecision, bot: save
             onClick={() => toggleChartLayer("sellLiquidity")}
           />
         </div>}
+        {footprintAvailable && <NasdaqGexPanel key={warmContractKey} contract={footprintContract} onLines={drawGammaLevels}/>}
         {footprintAvailable && <FootprintPanel key={chartViewportKey} contract={footprintContract}
           intervalMs={intervalSecondsFor(chartTimeframe.unit, chartTimeframe.unitNumber) * 1000}
           label={chartTimeframe.label} active={footprintActive} streamsEnabled={streamsEnabled} marketOpen={chartSessionOpen} />}

@@ -66,6 +66,25 @@ const mount = () => render(<BotSignalChart bot={bot} authenticatedCacheScope="se
   lastEvaluation={null} refreshToken={0} />);
 const settle = async () => { await act(async () => { await vi.advanceTimersByTimeAsync(5_000); }); };
 
+it("draws and removes Nasdaq concentrations and the nearest flip on the disarmed MNQ chart", async () => {
+  const original = vi.mocked(api.requestJson).getMockImplementation()!;
+  vi.mocked(api.requestJson).mockImplementation((path, options) => path.endsWith("/nasdaq-gex/levels")
+    ? Promise.resolve({source:"Sample export",mode:"daily",trade_date:"2026-09-03",stage:"preliminary",
+        major:[{price:20100}], flips:[19950,19700],reference:20000})
+    : original(path, options));
+  render(<BotSignalChart monitorOnly bot={bot} authenticatedCacheScope="gex-test" activity={null} lastEvaluation={null} refreshToken={0}/>);
+  await settle();
+  expect(priceLines.create).toHaveBeenCalledWith(expect.objectContaining({title:"NQ gross γ",price:20100}));
+  expect(priceLines.create).toHaveBeenCalledWith(expect.objectContaining({title:"Flip C+ P−",price:19950}));
+  fireEvent.change(screen.getByLabelText("Expiries"),{target:{value:"today"}});
+  await settle();
+  expect(api.requestJson).toHaveBeenCalledWith(expect.stringContaining("/nasdaq-gex/levels"),
+    expect.objectContaining({query:expect.objectContaining({scope:"today",contract:bot.contract_id})}));
+  priceLines.remove.mockClear();
+  fireEvent.click(screen.getByRole("checkbox",{name:"NQ gamma levels"}));
+  expect(priceLines.remove).toHaveBeenCalledTimes(2);
+});
+
 it("opens Footprint on the disarmed monitor, keeps selected rows readable and isolates chart context changes", async () => {
   vi.setSystemTime(new Date("2026-09-04T14:01:00Z"));
   const stop = vi.fn();

@@ -17,6 +17,23 @@ const timeline = (samples: ProgressSample[]): ProgressTimeline => ({ source: "li
     reasons: ["market_disconnected"], best: sample(15,{ kind:"best", points:9 }), worst: sample(35,{ kind:"worst", points:-2 }) }, samples, fills: [], fills_truncated: false });
 
 describe("trade progress", () => {
+  it("loads GEX and market context at the first broker fill with strictly observed revisions by default", async () => {
+    HTMLDialogElement.prototype.showModal=function(){this.open=true;};
+    const at="2026-12-08T14:50:40.130961+00:00", contract="CON.F.US.MNQ.Z26";
+    vi.mocked(requestJson).mockImplementation(async path=>{
+      if (path.endsWith("/progress")) return {entry_basis:{at,price:26813},matches:[],status:{enrolled:true}};
+      if (path.endsWith("/entry-tape")) return {coverage:"partial",bid:26812,ask:26813,bid_size:10,ask_size:7,volume:24,delta:-2,unknown_volume:0};
+      return {mode:"unavailable",source:null,major:[],flips:[],reason:"No NQ option chain with verified availability at this time."};
+    });
+    render(<TradeProgressReview trade={{id:1,account_id:1,contract_id:contract,entry_time:"2026-12-08T14:51:40Z"} as AccountTrade} onClose={()=>{}}/>);
+    expect(await screen.findByText(/No NQ option chain/)).toBeTruthy();
+    expect(screen.getByText(/print volume 24/)).toBeTruthy();
+    expect(requestJson).toHaveBeenCalledWith(expect.stringContaining("/nasdaq-gex/levels"),
+      expect.objectContaining({query:expect.objectContaining({as_of:at,contract,reconstruct:false})}));
+    fireEvent.click(screen.getByLabelText("Include verified reconstructions"));
+    await waitFor(()=>expect(requestJson).toHaveBeenCalledWith(expect.stringContaining("/nasdaq-gex/levels"),
+      expect.objectContaining({query:expect.objectContaining({as_of:at,reconstruct:true})})));
+  });
   it("aborts old status and enrollment requests and rejects their results after an account switch", async () => {
     const requests: { path: string; signal?: AbortSignal; resolve: (value: unknown) => void }[] = [];
     vi.mocked(requestJson).mockImplementation((path, options) => new Promise(resolve => {

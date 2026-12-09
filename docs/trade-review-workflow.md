@@ -96,6 +96,8 @@ leader order on another owned account. A fill without attribution stays unknown.
 
 **Review path** shows broker fills, any matching plans, order updates and
 available bid/ask observations. Historical order snapshots retain their source.
+For MNQ, the [Nasdaq GEX overlay](nasdaq-gex.md) opens at the first identified
+entry fill with its recorded options revision, pre-entry depth, volume and delta.
 A quote must precede the event on the provider clock and be at most two seconds
 old. Unavailable quotes, original brackets and historical intentions stay unknown.
 A broker-confirmed simple round trip can link an anonymous opening fragment to

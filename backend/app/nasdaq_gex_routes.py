@@ -1,0 +1,85 @@
+import csv
+from datetime import datetime
+import sqlite3
+from threading import BoundedSemaphore
+from time import time
+from typing import Literal
+
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile
+
+from .market_data_routes import market_data_user_id
+from .services.nasdaq_gex_import import CHART, MAX_BYTES, parse_chain
+from .services.nasdaq_gex_store import preview, save, snapshot, store_path
+from .services.probabilistic_shadow import scope_hash
+
+router = APIRouter(prefix="/api/market-data/nasdaq-gex", tags=["market-data"])
+_imports = BoundedSemaphore(1)
+_reads = BoundedSemaphore(2)
+
+
+def _cutoff(as_of):
+    now = time()
+    if as_of is None:
+        return now
+    if as_of.utcoffset() is None or as_of.timestamp() > now:
+        raise HTTPException(422, "Choose a past time with an explicit UTC offset.")
+    return as_of.timestamp()
+
+
+@router.get("/levels")
+def get_levels(response: Response, contract: str = Query(max_length=40), as_of: datetime | None = None,
+               scope: Literal["all","today"]="all", mode: Literal["auto","daily","intraday","live"]="auto",
+               reconstruct: bool=False, strike: float | None=Query(None, gt=0, le=1e7),
+               user: str=Depends(market_data_user_id)):
+    at = _cutoff(as_of)
+    if not _reads.acquire(blocking=False):
+        raise HTTPException(429, "GEX reader is busy. Retry shortly.")
+    try:
+        response.headers["Cache-Control"] = "no-store"
+        return snapshot(store_path(scope_hash(str(user))), contract, at, scope, mode, reconstruct, strike)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except (OSError,sqlite3.Error) as exc:
+        raise HTTPException(503, "GEX storage is unavailable.") from exc
+    finally:
+        _reads.release()
+
+
+@router.get("/entry-tape")
+def get_entry_tape(contract: str, as_of: datetime, user: str=Depends(market_data_user_id)):
+    from .services.nasdaq_gex_tape import entry_tape
+    at = _cutoff(as_of)
+    if not CHART.fullmatch(contract):
+        raise HTTPException(422, "Select a dated MNQ delivery.")
+    if not _reads.acquire(blocking=False):
+        raise HTTPException(429, "Recorded market context is busy.")
+    try:
+        return entry_tape(scope_hash(str(user)), contract, at)
+    except (RuntimeError,ValueError,OSError,sqlite3.Error) as exc:
+        raise HTTPException(503, "Recorded market context is unavailable.") from exc
+    finally:
+        _reads.release()
+
+
+@router.post("/imports/{action}")
+def import_file(action: Literal["preview","confirm"], file: UploadFile=File(), source: str=Form("", max_length=120),
+                trade_date: str=Form("", max_length=10), stage: str=Form("unclassified", max_length=20),
+                published_at: str=Form("", max_length=40), expected_id: str=Form("", max_length=64),
+                user: str=Depends(market_data_user_id)):
+    if not _imports.acquire(blocking=False):
+        raise HTTPException(429, "Another GEX import is in progress.")
+    try:
+        raw = file.file.read(MAX_BYTES+1)
+        chain = parse_chain(raw, source=source, trade_date=trade_date, stage=stage, published_at=published_at, now=time())
+        path = store_path(scope_hash(str(user)))
+        if action == "preview":
+            return preview(path, chain)
+        if expected_id != chain["id"]:
+            raise HTTPException(409, "Preview this exact file and metadata before importing.")
+        return save(path, chain, raw)
+    except (ValueError,csv.Error) as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except (OSError,sqlite3.Error) as exc:
+        raise HTTPException(503, "GEX storage is unavailable or at capacity.") from exc
+    finally:
+        _imports.release()

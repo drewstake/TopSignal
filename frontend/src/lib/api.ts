@@ -513,7 +513,7 @@ export async function requestJson<T>(path: string, options: RequestJsonOptions =
   }
 }
 
-async function requestMultipart<T>(path: string, options: RequestMultipartOptions): Promise<T> {
+export async function requestMultipart<T>(path: string, options: RequestMultipartOptions): Promise<T> {
   const { method = "POST", query, formData, signal } = options;
   if (isDemoModeEnabled()) {
     throw new ApiError("Demo mode is read-only. Turn it off to upload or save changes.", 409, null, null);
