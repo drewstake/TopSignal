@@ -76,10 +76,9 @@ it("shows read-only CT stats and honors an existing payout day for its account",
   expect(await a.findByText("40.00%")).toBeTruthy();
   expect(a.getByText("+$1,000")).toBeTruthy();
   expect(a.getByText("+1 pending")).toBeTruthy();
-  expect(screen.getByRole("columnheader", { name: "Max session net" })).toBeTruthy();
-  expect(a.getByText("$600.00")).toBeTruthy();
-  expect(a.getByText("$599.99 for <40%")).toBeTruthy();
-  expect(a.getByText("$500.00 left this session")).toBeTruthy();
+  expect(screen.getByRole("columnheader", { name: "Session net range" })).toBeTruthy();
+  expect(screen.queryByRole("columnheader", { name: /Max session net|Additional net needed/ })).toBeNull();
+  expect(a.getByRole("cell", { name: "$100.01 to $599.99" })).toBeTruthy();
   expect(b.getByText("100.00%")).toBeTruthy();
   expect(b.getByText("Needs more trading days")).toBeTruthy();
   expect(calendar.mock.calls).toEqual([[10, { all_time: true }], [11, { all_time: true }]]);
@@ -93,12 +92,20 @@ it("shows read-only CT stats and honors an existing payout day for its account",
   });
   expect(a.getByText("+$300")).toBeTruthy();
   expect(a.getByText("66.67%")).toBeTruthy();
-  expect(a.getByText("$200.00")).toBeTruthy();
   expect(a.getByText("Needs more trading days")).toBeTruthy();
   expect(b.getByText("100.00%")).toBeTruthy();
   view.unmount();
   render(panel);
   expect(await screen.findByText("66.67%")).toBeTruthy();
+});
+
+it("shows one strict net range and distinguishes a result just below 40% from an exact 40%", async () => {
+  vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-12-09T20:00Z") });
+  const days = [day("2026-12-04", 820.06), day("2026-12-07", 500), day("2026-12-08", 405.12), day("2026-12-09", 324.98)];
+  vi.spyOn(accountsApi, "getPnlCalendar").mockResolvedValue(days);
+  render(<AccountProgressPanel {...props} account={first} accounts={[first]} singleTrade={null} />);
+  expect(await screen.findByRole("cell", { name: "$324.98 to $1,150.11" })).toBeTruthy();
+  expect(screen.getByRole("cell", { name: "<40%" })).toBeTruthy();
 });
 
 it("shows an unavailable calendar per account and discards a response after switching accounts", async () => {
