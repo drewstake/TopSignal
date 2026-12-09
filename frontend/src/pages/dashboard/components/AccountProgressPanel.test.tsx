@@ -76,7 +76,12 @@ it("shows read-only CT stats and honors an existing payout day for its account",
   expect(await a.findByText("40.00%")).toBeTruthy();
   expect(a.getByText("+$1,000")).toBeTruthy();
   expect(a.getByText("+1 pending")).toBeTruthy();
+  expect(screen.getByRole("columnheader", { name: "Max session net" })).toBeTruthy();
+  expect(a.getByText("$600.00")).toBeTruthy();
+  expect(a.getByText("$599.99 for <40%")).toBeTruthy();
+  expect(a.getByText("$500.00 left this session")).toBeTruthy();
   expect(b.getByText("100.00%")).toBeTruthy();
+  expect(b.getByText("Needs more trading days")).toBeTruthy();
   expect(calendar.mock.calls).toEqual([[10, { all_time: true }], [11, { all_time: true }]]);
 
   expect(view.container.querySelector("details, input[type=date]")).toBeNull();
@@ -89,6 +94,7 @@ it("shows read-only CT stats and honors an existing payout day for its account",
   expect(a.getByText("+$300")).toBeTruthy();
   expect(a.getByText("66.67%")).toBeTruthy();
   expect(a.getByText("$200.00")).toBeTruthy();
+  expect(a.getByText("Needs more trading days")).toBeTruthy();
   expect(b.getByText("100.00%")).toBeTruthy();
   view.unmount();
   render(panel);

@@ -8,6 +8,21 @@ import type { AccountInfo, AccountPnlCalendarDay } from "../../../lib/types";
 import { formatCurrency, formatPercent, formatPnl } from "../../../utils/formatters";
 import { getXfaConsistency, XFA_CONSISTENCY_PERCENT, XFA_REQUIRED_DAYS } from "../xfaConsistency";
 
+function SessionLimit({ sessionLimit: limit, openDay }: Pick<ReturnType<typeof getXfaConsistency>, "sessionLimit" | "openDay">) {
+  if (!limit) return <span className="text-app-muted-text">Needs more trading days</span>;
+  return <>
+    {formatCurrency(limit.maxNet)}
+    {limit.maxNetBelow === null
+      ? <span className="block text-xs text-app-muted-text">Exactly {XFA_CONSISTENCY_PERCENT}% only</span>
+      : limit.maxNetBelow < limit.maxNet && <span className="block text-xs text-app-muted-text">
+        {formatCurrency(limit.maxNetBelow)} for &lt;{XFA_CONSISTENCY_PERCENT}%
+      </span>}
+    {openDay && <span className="block text-xs text-app-muted-text">
+      {formatCurrency(Math.abs(limit.room))} {limit.room < 0 ? "over max" : "left this session"}
+    </span>}
+  </>;
+}
+
 type RowProps = {
   account: AccountInfo;
   storageKey: string;
@@ -59,8 +74,9 @@ function ConsistencyRow({ account, storageKey, tradingDay, sessionClosed, reload
       <td className="p-2">{stats.best === null ? "—" : formatPnl(stats.best)}</td>
       <td className="p-2">{shareLabel}</td>
       <td className="p-2">{stats.remaining === null ? "—" : formatCurrency(stats.remaining)}</td>
+      <td className="p-2"><SessionLimit sessionLimit={stats.sessionLimit} openDay={stats.openDay} /></td>
       <td className="p-2">{stats.lockedDays}{stats.openDay && <span className="block text-xs text-app-muted-text">+1 pending</span>}</td>
-    </> : <td colSpan={5} className="p-2 text-app-muted-text" role="status">
+    </> : <td colSpan={6} className="p-2 text-app-muted-text" role="status">
       {calendar === "error" ? "Trade history unavailable." : "Loading trade history…"}
     </td>}
   </tr>;
@@ -77,10 +93,10 @@ export function XfaConsistencyPanel({ accounts, reloadVersion }: { accounts: Acc
   return <Card aria-label="XFA consistency">
     <CardHeader>
       <CardTitle>XFA consistency</CardTitle>
-      <CardDescription>Trade at least {XFA_REQUIRED_DAYS} days and keep the best day at or below {XFA_CONSISTENCY_PERCENT}% of net profit. The amount still needed uses your current best day. The open session locks at 4 p.m. CT.</CardDescription>
+      <CardDescription>Trade at least {XFA_REQUIRED_DAYS} days and keep the best day at or below {XFA_CONSISTENCY_PERCENT}% of net profit. Additional net needed uses your current best day. Max session net is the ceiling for the whole trading day. After the 4 p.m. CT lock, it applies to the next session.</CardDescription>
     </CardHeader>
     <div className="overflow-x-auto"><table className="w-full text-left text-sm tabular-nums">
-      <thead className="text-app-muted-text"><tr>{["Account", "Net profit", "Best day", "Best day share", "Additional net needed", "Locked days"].map(label =>
+      <thead className="text-app-muted-text"><tr>{["Account", "Net profit", "Best day", "Best day share", "Additional net needed", "Max session net", "Locked days"].map(label =>
         <th scope="col" className="p-2" key={label}>{label}</th>)}</tr></thead>
       <tbody>{accounts.map(account => {
         const storageKey = xfaPayoutDayKey(account.id);
