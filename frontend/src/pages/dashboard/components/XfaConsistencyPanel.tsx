@@ -1,22 +1,12 @@
 import { useEffect, useState } from "react";
 import { Card, CardDescription, CardHeader, CardTitle } from "../../../components/ui/Card";
-import { Input } from "../../../components/ui/Input";
 import { accountsApi } from "../../../lib/api";
-import { getScopedStorageKey } from "../../../lib/storageScope";
+import { useXfaPayoutDay, xfaPayoutDayKey } from "../../../lib/xfaPayoutDay";
 import { getTradingDayRange, tradingDayKey } from "../../../lib/tradingDay";
 import { ACCOUNT_TRADES_SYNCED_EVENT, type AccountTradesSyncedDetail } from "../../../lib/tradeSyncEvents";
 import type { AccountInfo, AccountPnlCalendarDay } from "../../../lib/types";
 import { formatCurrency, formatPercent, formatPnl } from "../../../utils/formatters";
 import { getXfaConsistency, XFA_CONSISTENCY_PERCENT, XFA_REQUIRED_DAYS } from "../xfaConsistency";
-
-function readPayoutDay(key: string, today: string) {
-  try {
-    const value = localStorage.getItem(key) ?? "";
-    return /^\d{4}-\d\d-\d\d$/.test(value) && value <= today ? value : "";
-  } catch {
-    return "";
-  }
-}
 
 type RowProps = {
   account: AccountInfo;
@@ -27,8 +17,7 @@ type RowProps = {
 };
 
 function ConsistencyRow({ account, storageKey, tradingDay, sessionClosed, reloadVersion }: RowProps) {
-  const [payoutDay, setPayoutDay] = useState(() => readPayoutDay(storageKey, tradingDay));
-  const [saveError, setSaveError] = useState(false);
+  const payoutDay = useXfaPayoutDay(storageKey, tradingDay);
   const [calendar, setCalendar] = useState<AccountPnlCalendarDay[] | "error" | null>(null);
   useEffect(() => {
     let generation = 0;
@@ -53,28 +42,6 @@ function ConsistencyRow({ account, storageKey, tradingDay, sessionClosed, reload
     };
   }, [account.id, account.last_trade_at, tradingDay, reloadVersion]);
 
-  useEffect(() => {
-    function onStorage(event: StorageEvent) {
-      if (event.key === storageKey || event.key === null) {
-        setPayoutDay(readPayoutDay(storageKey, tradingDay));
-        setSaveError(false);
-      }
-    }
-    window.addEventListener("storage", onStorage);
-    return () => window.removeEventListener("storage", onStorage);
-  }, [storageKey, tradingDay]);
-
-  function changePayoutDay(value: string) {
-    setPayoutDay(value);
-    try {
-      if (value) localStorage.setItem(storageKey, value);
-      else localStorage.removeItem(storageKey);
-      setSaveError(false);
-    } catch {
-      setSaveError(true);
-    }
-  }
-
   const stats = Array.isArray(calendar) ? getXfaConsistency(calendar, payoutDay, tradingDay, sessionClosed) : null;
   let shareLabel = "—";
   if (stats && stats.share !== null) {
@@ -86,14 +53,6 @@ function ConsistencyRow({ account, storageKey, tradingDay, sessionClosed, reload
   return <tr className="border-t border-app-border align-top">
     <th scope="row" className="p-2 text-left font-medium">
       {account.name}
-      <details className="mt-1 text-xs font-normal text-app-muted-text">
-        <summary className="cursor-pointer">{payoutDay ? `After ${payoutDay}` : "All recorded days"}</summary>
-        <label className="mt-2 block">Last payout request day
-          <Input type="date" aria-label={`Last payout request day for ${account.name}`} max={tradingDay}
-            value={payoutDay} onChange={event => { if (event.target.validity.valid) changePayoutDay(event.target.value); }} />
-        </label>
-        {saveError && <span role="status">Date applies to this view only. Browser storage is unavailable.</span>}
-      </details>
     </th>
     {stats ? <>
       <td className="p-2">{formatPnl(stats.net)}</td>
@@ -119,13 +78,12 @@ export function XfaConsistencyPanel({ accounts, reloadVersion }: { accounts: Acc
     <CardHeader>
       <CardTitle>XFA consistency</CardTitle>
       <CardDescription>Trade at least {XFA_REQUIRED_DAYS} days and keep the best day at or below {XFA_CONSISTENCY_PERCENT}% of net profit. The amount still needed uses your current best day. The open session locks at 4 p.m. CT.</CardDescription>
-      <CardDescription>After a payout request, open the period under the account name and set the request day. The next trading day starts a new cycle.</CardDescription>
     </CardHeader>
     <div className="overflow-x-auto"><table className="w-full text-left text-sm tabular-nums">
-      <thead className="text-app-muted-text"><tr>{["Account / period", "Net profit", "Best day", "Best day share", "Additional net needed", "Locked days"].map(label =>
+      <thead className="text-app-muted-text"><tr>{["Account", "Net profit", "Best day", "Best day share", "Additional net needed", "Locked days"].map(label =>
         <th scope="col" className="p-2" key={label}>{label}</th>)}</tr></thead>
       <tbody>{accounts.map(account => {
-        const storageKey = getScopedStorageKey(`topsignal.xfa.lastPayoutDay.${account.id}`);
+        const storageKey = xfaPayoutDayKey(account.id);
         return <ConsistencyRow key={storageKey} account={account} storageKey={storageKey}
           tradingDay={day} sessionClosed={sessionClosed} reloadVersion={reloadVersion} />;
       })}</tbody>

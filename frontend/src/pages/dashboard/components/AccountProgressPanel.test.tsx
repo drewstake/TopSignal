@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
 
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { accountsApi } from "../../../lib/api";
+import { getScopedStorageKey } from "../../../lib/storageScope";
 import type { AccountInfo, AccountPnlCalendarDay, AccountTrade } from "../../../lib/types";
 import { AccountProgressPanel } from "./AccountProgressPanel";
 
@@ -63,7 +64,7 @@ it("renders nothing for counts alone and requires an Express provider name with 
   expect(calendar).not.toHaveBeenCalled();
 });
 
-it("tracks CT accounts independently of the selected dashboard range and saves a separate payout day per account", async () => {
+it("shows read-only CT stats and honors an existing payout day for its account", async () => {
   vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-12-09T20:00Z") });
   const days = [day("2026-12-04", 400), day("2026-12-07", 300), day("2026-12-08", 200), day("2026-12-09", 100)];
   const calendar = vi.spyOn(accountsApi, "getPnlCalendar").mockImplementation(async id => id === first.id ? days : [days[3]]);
@@ -78,8 +79,13 @@ it("tracks CT accounts independently of the selected dashboard range and saves a
   expect(b.getByText("100.00%")).toBeTruthy();
   expect(calendar.mock.calls).toEqual([[10, { all_time: true }], [11, { all_time: true }]]);
 
-  fireEvent.click(a.getByText("All recorded days"));
-  fireEvent.change(a.getByLabelText(/Last payout request day/), { target: { value: "2026-12-07" } });
+  expect(view.container.querySelector("details, input[type=date]")).toBeNull();
+  expect(screen.queryByText("All recorded days")).toBeNull();
+  const key = getScopedStorageKey(`topsignal.xfa.lastPayoutDay.${first.id}`);
+  act(() => {
+    localStorage.setItem(key, "2026-12-07");
+    window.dispatchEvent(new StorageEvent("storage", { key }));
+  });
   expect(a.getByText("+$300")).toBeTruthy();
   expect(a.getByText("66.67%")).toBeTruthy();
   expect(a.getByText("$200.00")).toBeTruthy();
@@ -87,7 +93,6 @@ it("tracks CT accounts independently of the selected dashboard range and saves a
   view.unmount();
   render(panel);
   expect(await screen.findByText("66.67%")).toBeTruthy();
-  expect(screen.getByText("After 2026-12-07")).toBeTruthy();
 });
 
 it("shows an unavailable calendar per account and discards a response after switching accounts", async () => {

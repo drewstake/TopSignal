@@ -6,6 +6,7 @@ import { useDemoInteractionPolicy } from "../../components/demo/useDemoInteracti
 import { Badge } from "../../components/ui/Badge";
 import { Button } from "../../components/ui/Button";
 import { Card, CardContent } from "../../components/ui/Card";
+import { Input } from "../../components/ui/Input";
 import { Skeleton } from "../../components/ui/Skeleton";
 import { Toggle } from "../../components/ui/Toggle";
 import {
@@ -29,6 +30,9 @@ import {
 } from "../../lib/accountProviderState";
 import { getDemoAccountId, getDemoAccountName } from "../../lib/demoMode";
 import type { AccountInfo } from "../../lib/types";
+import { isExpressConsistencyAccount } from "../../lib/accountRiskRules";
+import { tradingDayKey } from "../../lib/tradingDay";
+import { saveXfaPayoutDay, useXfaPayoutDay, xfaPayoutDayKey } from "../../lib/xfaPayoutDay";
 import {
   AccountSelectionButton,
   AccountTableScrollArea,
@@ -78,6 +82,27 @@ function accountStateBadgeVariant(state: AccountInfo["account_state"]) {
     return "warning" as const;
   }
   return "negative" as const;
+}
+
+function XfaPayoutDayField({ account }: { account: AccountInfo }) {
+  const today = tradingDayKey(new Date());
+  const key = xfaPayoutDayKey(account.id);
+  const day = useXfaPayoutDay(key, today);
+  const [saveError, setSaveError] = useState(false);
+  return <label className="inline-block text-left text-xs text-app-muted">
+    Last payout request day
+    <Input type="date" aria-label={`Last payout request day for ${account.name}`} max={today} value={day}
+      onChange={event => {
+        if (!event.target.validity.valid) return;
+        try {
+          saveXfaPayoutDay(key, event.target.value);
+          setSaveError(false);
+        } catch {
+          setSaveError(true);
+        }
+      }} />
+    {saveError && <span role="alert">Could not save the payout date in this browser.</span>}
+  </label>;
 }
 
 export function AccountRecords() {
@@ -567,6 +592,8 @@ export function AccountRecords() {
                                     ? "Restore"
                                     : "Archive"}
                               </Button>
+                            ) : !demoModeEnabled && isExpressConsistencyAccount(account) ? (
+                              <XfaPayoutDayField account={account} />
                             ) : (
                               <span className="text-xs text-app-muted">—</span>
                             )}

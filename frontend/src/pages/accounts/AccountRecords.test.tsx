@@ -10,6 +10,7 @@ import {
   type AccountListChangedDetail,
 } from "../../lib/accountSelection";
 import { accountsApi } from "../../lib/api";
+import { getScopedStorageKey } from "../../lib/storageScope";
 import type { AccountInfo } from "../../lib/types";
 import { AccountRecords } from "./AccountRecords";
 
@@ -70,6 +71,22 @@ afterEach(() => {
 });
 
 describe("AccountRecords local-first management", () => {
+  it("edits and clears an existing XFA payout date only for CT accounts", async () => {
+    const ct = account({ id: 101, name: "EXPRESS-V2-CT-101", source: "projectx" });
+    const standard = account({ id: 102, name: "EXPRESS-V2-ST-102", source: "projectx" });
+    vi.spyOn(accountsApi, "getAccounts").mockResolvedValue([ct, standard]);
+    const key = getScopedStorageKey("topsignal.xfa.lastPayoutDay.101");
+    localStorage.setItem(key, "2026-01-05");
+    renderAccountRecords();
+    const input = await screen.findByLabelText(`Last payout request day for ${ct.name}`) as HTMLInputElement;
+    expect(input.value).toBe("2026-01-05");
+    expect(screen.queryByLabelText(`Last payout request day for ${standard.name}`)).toBeNull();
+    fireEvent.change(input, { target: { value: "2026-01-06" } });
+    expect(localStorage.getItem(key)).toBe("2026-01-06");
+    fireEvent.change(input, { target: { value: "" } });
+    expect(localStorage.getItem(key)).toBeNull();
+  });
+
   it("loads one archived-inclusive local snapshot without extra requests when dates are already present", async () => {
     const live = account({ id: 88001, name: "Live Funded", source: "csv_import", main: true });
     const express = account({ id: 7101, name: "Express Cached", source: "projectx" });
