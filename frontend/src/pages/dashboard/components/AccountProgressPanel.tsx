@@ -1,22 +1,19 @@
 import { useEffect, useState } from "react";
 import { Card } from "../../../components/ui/Card";
 import { accountsApi } from "../../../lib/api";
-import { getAccountRiskRuleForAccount } from "../../../lib/accountRiskRules";
+import { getAccountRiskRuleForAccount, isExpressConsistencyAccount } from "../../../lib/accountRiskRules";
 import { getTradeNetPnl } from "../../../lib/tradePnl";
 import type { AccountInfo, AccountTrade } from "../../../lib/types";
 import { formatCurrency, formatPercent, formatPnl } from "../../../utils/formatters";
-import { hasPerformanceSample, PERFORMANCE_SAMPLE_MINIMUM } from "../../../utils/sustainability";
 import { areCopyTradeMatches, isCopyTradeSelectableFollower } from "../copyTrade";
+import { XfaConsistencyPanel } from "./XfaConsistencyPanel";
 
 interface Props {
   account: AccountInfo;
   accounts: readonly AccountInfo[];
   copyIds: readonly number[];
-  tradeCount: number;
-  activeDays: number;
   singleTrade: AccountTrade | null;
-  loading: boolean;
-  error: string | null;
+  reloadVersion: number;
 }
 
 // Same-size closes on the same contract and side within two seconds are evidence
@@ -66,7 +63,7 @@ function MatchedTrade({ trade, peerIds }: { trade: AccountTrade; peerIds: string
   </div>;
 }
 
-export function TradingSamplePanel({ account, accounts, copyIds, tradeCount, activeDays, singleTrade, loading, error }: Props) {
+export function AccountProgressPanel({ account, accounts, copyIds, singleTrade, reloadVersion }: Props) {
   const rule = getAccountRiskRuleForAccount(account);
   const freedom = rule?.planSize === "250k";
   const roster = accounts.filter(other => other.id === account.id || (copyIds.length > 0
@@ -74,17 +71,17 @@ export function TradingSamplePanel({ account, accounts, copyIds, tradeCount, act
     : freedom && !other.is_archived && isCopyTradeSelectableFollower(other) && getAccountRiskRuleForAccount(other)?.planSize === "250k"));
   const peers = roster.filter(other => other.id !== account.id).map(other => other.id).sort((a, b) => a - b).join(",");
   const freedomAccounts = freedom ? roster.filter(other => getAccountRiskRuleForAccount(other)?.planSize === "250k") : [];
-  return <Card className="space-y-3 p-4" aria-label="Trading sample and combine progress">
-    <h2 className="text-lg font-semibold text-app-text">Trading sample</h2>
-    {error ? <p className="text-sm text-app-muted-text">Trading sample unavailable.</p> : loading ? <p className="text-sm text-app-muted-text">Loading trading sample…</p> : <>
-      {tradeCount === 1 && singleTrade?.account_id === account.id && Number.isFinite(Date.parse(singleTrade.timestamp))
-        && getTradeNetPnl(singleTrade) !== null && peers.length > 0 &&
-        <MatchedTrade key={`${account.id}:${singleTrade.id}:${singleTrade.timestamp}:${peers}`} trade={singleTrade} peerIds={peers} />}
-      <p className="text-sm text-app-muted-text">{tradeCount} closed {tradeCount === 1 ? "trade" : "trades"} on the selected account · {activeDays} trading {activeDays === 1 ? "day" : "days"} in range.
-        {!hasPerformanceSample(tradeCount, activeDays) && ` Performance grades begin at ${PERFORMANCE_SAMPLE_MINIMUM} on this account.`}</p>
-    </>}
-    {freedom && <section className="space-y-2 border-t border-app-border pt-3">
-      <h3 className="font-semibold text-app-text">$250K Freedom · current combine progress</h3>
+  return <>
+    {singleTrade?.account_id === account.id && Number.isFinite(Date.parse(singleTrade.timestamp))
+      && getTradeNetPnl(singleTrade) !== null && peers.length > 0 &&
+      <Card aria-label="Matched fills">
+        <MatchedTrade key={`${account.id}:${singleTrade.id}:${singleTrade.timestamp}:${peers}`} trade={singleTrade} peerIds={peers} />
+      </Card>}
+    {isExpressConsistencyAccount(account) && <XfaConsistencyPanel accounts={[account, ...accounts.filter(other =>
+      other.id !== account.id && !other.is_archived && isCopyTradeSelectableFollower(other) && isExpressConsistencyAccount(other)
+    )]} reloadVersion={reloadVersion} />}
+    {freedom && <Card className="space-y-2" aria-label="Freedom combine progress">
+      <h2 className="text-lg font-semibold text-app-text">$250K Freedom · current combine progress</h2>
       <p className="text-sm text-app-muted-text">{formatCurrency(rule.maxLossLimit)} end-of-day trailing loss limit · {formatCurrency(rule.dailyLossLimit!)} daily loss limit · {rule.consistencyTargetPercent}% consistency target</p>
       <div className="overflow-x-auto"><table className="w-full text-left text-sm">
         <thead className="text-app-muted-text"><tr>{["Account", "Net since start", "Base target", "Progress", "Remaining"].map(label => <th className="p-2" key={label}>{label}</th>)}</tr></thead>
@@ -99,6 +96,6 @@ export function TradingSamplePanel({ account, accounts, copyIds, tradeCount, act
           </tr>;
         })}</tbody>
       </table></div>
-    </section>}
-  </Card>;
+    </Card>}
+  </>;
 }

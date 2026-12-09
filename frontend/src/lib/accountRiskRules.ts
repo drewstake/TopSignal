@@ -57,6 +57,11 @@ export function getAccountRiskRuleFromName(name: string): AccountRiskRule | null
   return planSize === null ? null : TOPSTEP_COMBINE_RISK_RULES[planSize];
 }
 
+export function isExpressConsistencyAccount(account: { name: string; provider_name?: string | null; trade_data_source: string }): boolean {
+  const [family, ...tags] = (account.provider_name?.trim() || account.name.trim()).toUpperCase().split(/[-_\s]+/);
+  return account.trade_data_source === "projectx" && (family === "EXPRESS" || family === "XFA") && tags.includes("CT");
+}
+
 export function getAccountRiskRuleForAccount(account: {
   id: number;
   name: string;

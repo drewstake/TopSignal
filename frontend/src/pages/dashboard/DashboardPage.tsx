@@ -60,7 +60,7 @@ import {
 import { computeSustainability, hasPerformanceSample, PERFORMANCE_SAMPLE_MINIMUM, type SustainabilityLabel } from "../../utils/sustainability";
 import { useAccountRefresh } from "../../lib/useAccountRefresh";
 import type { AppShellOutletContext } from "../../app/AppShell";
-import { TradingSamplePanel } from "./components/TradingSamplePanel";
+import { AccountProgressPanel } from "./components/AccountProgressPanel";
 import { CompactDashboardSkeleton, CompactDashboardView } from "./components/CompactDashboardView";
 import { CopyTradePanel } from "./components/CopyTradePanel";
 import { CopyTradeConfirmation } from "./components/CopyTradeConfirmation";
@@ -3678,12 +3678,13 @@ export function DashboardPage() {
         </Card>
       ) : null}
 
-      {selectedAccount && <TradingSamplePanel account={selectedAccount} accounts={orderedAccounts}
-        copyIds={copyTradeRosterAccountIds} tradeCount={sampleCount} activeDays={sampleDays}
-        singleTrade={sampleTrades?.length === 1 && !(compactMode.enabled ? compactTradesLoading || compactTradesError : metricsTradesLoading || metricsTradesError)
+      {selectedAccount && <AccountProgressPanel account={selectedAccount} accounts={orderedAccounts}
+        copyIds={copyTradeRosterAccountIds} reloadVersion={compactReloadNonce}
+        singleTrade={sampleCount === 1 && sampleTrades?.length === 1 && !(compactMode.enabled
+          ? compactSummaryLoading || compactSummaryError || compactTradesLoading || compactTradesError
+          : summaryLoading || summaryError || metricsTradesLoading || metricsTradesError)
           ? sampleTrades[0] : null}
-        loading={compactMode.enabled ? compactSummaryLoading : summaryLoading}
-        error={compactMode.enabled ? compactSummaryError : summaryError} />}
+      />}
 
       {compactMode.enabled ? (
         <CompactDashboardView

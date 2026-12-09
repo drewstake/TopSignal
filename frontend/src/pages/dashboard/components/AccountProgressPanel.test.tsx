@@ -1,0 +1,102 @@
+// @vitest-environment jsdom
+
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
+import { accountsApi } from "../../../lib/api";
+import type { AccountInfo, AccountPnlCalendarDay, AccountTrade } from "../../../lib/types";
+import { AccountProgressPanel } from "./AccountProgressPanel";
+
+const accounts = [1, 2, 3, 4, 5].map(id => ({
+  id, name: `Combine ${id}`, provider_name: `250KTC-LABS002-V2-DLL-test-${id}`,
+  account_state: "ACTIVE", trade_data_source: "projectx", balance: 251197.56,
+} as AccountInfo));
+const close: AccountTrade = {
+  id: 1, account_id: 1, side: "SELL", symbol: "MNQ", contract_id: "MNQ.Z26", size: 2,
+  price: 25785, timestamp: "2026-11-25T17:55:42.326Z", pnl: 1200, fees: 2.44,
+  order_id: "1", source_trade_id: null,
+};
+const props = { account: accounts[0], accounts, copyIds: [], singleTrade: close, reloadVersion: 0 };
+
+afterEach(() => { cleanup(); localStorage.clear(); vi.useRealTimers(); vi.restoreAllMocks(); });
+
+it("shows one decision across five verified closes and progress per Freedom combine", async () => {
+  vi.spyOn(accountsApi, "getTrades").mockImplementation(async id => [{ ...close, account_id: id }]);
+  render(<AccountProgressPanel {...props} />);
+  expect(await screen.findByText("1 trade across 5 accounts")).toBeTruthy();
+  expect(screen.getByText(/\+\$5,987.80 net on matched accounts/)).toBeTruthy();
+  expect(screen.getAllByText("7.98%")).toHaveLength(5);
+  expect(screen.getAllByText("$13,802.44")).toHaveLength(5);
+  expect(screen.getByText(/\$10,000.00 end-of-day trailing loss limit/)).toBeTruthy();
+  expect(screen.queryByText("Trading sample")).toBeNull();
+});
+
+it("excludes unmatched, ambiguous, unselected and unreadable fills", async () => {
+  const fetch = vi.spyOn(accountsApi, "getTrades").mockImplementation(async id => {
+    if (id === 3) throw Error("unavailable");
+    if (id === 4) return [close, close].map(trade => ({ ...trade, account_id: id }));
+    return [{ ...close, account_id: id, size: 5 }];
+  });
+  render(<AccountProgressPanel {...props} copyIds={[1, 2, 3, 4]} />);
+  expect(await screen.findByText("1 matched account")).toBeTruthy();
+  expect(screen.getByText(/Some account matches could not be verified/)).toBeTruthy();
+  expect(fetch).toHaveBeenCalledTimes(3);
+});
+
+const express = (id: number, provider_name: string): AccountInfo => ({
+  ...accounts[0], id, name: `Desk ${id}`, provider_name,
+});
+const first = express(10, "EXPRESS-V2-CT-DLL-192577-38052525");
+const second = express(11, "XFA-V2-CT-11");
+const standard = express(12, "EXPRESS-V2-ST-12");
+function day(date: string, net_pnl: number): AccountPnlCalendarDay {
+  return { date, trade_count: 1, net_pnl, gross_pnl: net_pnl + 1, fees: 1 };
+}
+
+it("renders nothing for counts alone and requires an Express provider name with a distinct CT tag", () => {
+  const calendar = vi.spyOn(accountsApi, "getPnlCalendar");
+  for (const account of [standard, express(13, "EXPRESS-ACTIVE-CT2"), express(14, "50KTC-CT-14"),
+    { ...standard, name: first.provider_name }, { ...first, trade_data_source: "csv_import" as const }]) {
+    const view = render(<AccountProgressPanel {...props} account={account} singleTrade={null} />);
+    expect(view.container.childElementCount).toBe(0);
+    view.unmount();
+  }
+  expect(calendar).not.toHaveBeenCalled();
+});
+
+it("tracks CT accounts independently of the selected dashboard range and saves a separate payout day per account", async () => {
+  vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-12-09T20:00Z") });
+  const days = [day("2026-12-04", 400), day("2026-12-07", 300), day("2026-12-08", 200), day("2026-12-09", 100)];
+  const calendar = vi.spyOn(accountsApi, "getPnlCalendar").mockImplementation(async id => id === first.id ? days : [days[3]]);
+  const roster = [standard, second, first, { ...second, id: 19, is_archived: true }, accounts[0]];
+  const panel = <AccountProgressPanel {...props} account={first} accounts={roster} singleTrade={null} />;
+  const view = render(panel);
+  const a = within(screen.getByRole("rowheader", { name: /Desk 10/ }).closest("tr")!);
+  const b = within(screen.getByRole("rowheader", { name: /Desk 11/ }).closest("tr")!);
+  expect(await a.findByText("40.00%")).toBeTruthy();
+  expect(a.getByText("+$1,000")).toBeTruthy();
+  expect(a.getByText("+1 pending")).toBeTruthy();
+  expect(b.getByText("100.00%")).toBeTruthy();
+  expect(calendar.mock.calls).toEqual([[10, { all_time: true }], [11, { all_time: true }]]);
+
+  fireEvent.click(a.getByText("All recorded days"));
+  fireEvent.change(a.getByLabelText(/Last payout request day/), { target: { value: "2026-12-07" } });
+  expect(a.getByText("+$300")).toBeTruthy();
+  expect(a.getByText("66.67%")).toBeTruthy();
+  expect(a.getByText("$200.00")).toBeTruthy();
+  expect(b.getByText("100.00%")).toBeTruthy();
+  view.unmount();
+  render(panel);
+  expect(await screen.findByText("66.67%")).toBeTruthy();
+  expect(screen.getByText("After 2026-12-07")).toBeTruthy();
+});
+
+it("shows an unavailable calendar per account and discards a response after switching accounts", async () => {
+  let finish!: (days: AccountPnlCalendarDay[]) => void;
+  vi.spyOn(accountsApi, "getPnlCalendar").mockImplementation(id => id === first.id
+    ? new Promise(resolve => { finish = resolve; }) : Promise.reject(new Error("unavailable")));
+  const view = render(<AccountProgressPanel {...props} account={first} accounts={[first]} singleTrade={null} />);
+  view.rerender(<AccountProgressPanel {...props} account={second} accounts={[second]} singleTrade={null} />);
+  expect(await screen.findByText("Trade history unavailable.")).toBeTruthy();
+  await act(async () => finish([day("2026-12-07", 999)]));
+  expect(screen.queryByText("+$999")).toBeNull();
+});
