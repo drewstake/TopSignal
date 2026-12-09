@@ -77,9 +77,7 @@ export function AccountProgressPanel({ account, accounts, copyIds, singleTrade, 
       <Card aria-label="Matched fills">
         <MatchedTrade key={`${account.id}:${singleTrade.id}:${singleTrade.timestamp}:${peers}`} trade={singleTrade} peerIds={peers} />
       </Card>}
-    {isExpressConsistencyAccount(account) && <XfaConsistencyPanel accounts={[account, ...accounts.filter(other =>
-      other.id !== account.id && !other.is_archived && isCopyTradeSelectableFollower(other) && isExpressConsistencyAccount(other)
-    )]} reloadVersion={reloadVersion} />}
+    {isExpressConsistencyAccount(account) && <XfaConsistencyPanel account={account} reloadVersion={reloadVersion} />}
     {freedom && <Card className="space-y-2" aria-label="Freedom combine progress">
       <h2 className="text-lg font-semibold text-app-text">$250K Freedom · current combine progress</h2>
       <p className="text-sm text-app-muted-text">{formatCurrency(rule.maxLossLimit)} end-of-day trailing loss limit · {formatCurrency(rule.dailyLossLimit!)} daily loss limit · {rule.consistencyTargetPercent}% consistency target</p>

@@ -72,7 +72,7 @@ function ConsistencyRow({ account, storageKey, tradingDay, sessionClosed, reload
   </tr>;
 }
 
-export function XfaConsistencyPanel({ accounts, reloadVersion }: { accounts: AccountInfo[]; reloadVersion: number }) {
+export function XfaConsistencyPanel({ account, reloadVersion }: { account: AccountInfo; reloadVersion: number }) {
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 60_000);
@@ -80,6 +80,7 @@ export function XfaConsistencyPanel({ accounts, reloadVersion }: { accounts: Acc
   }, []);
   const day = tradingDayKey(new Date(now));
   const sessionClosed = now > Date.parse(getTradingDayRange(day)!.end);
+  const storageKey = xfaPayoutDayKey(account.id);
   return <Card aria-label="XFA consistency">
     <CardHeader>
       <CardTitle>XFA consistency</CardTitle>
@@ -88,11 +89,10 @@ export function XfaConsistencyPanel({ accounts, reloadVersion }: { accounts: Acc
     <div className="overflow-x-auto"><table className="w-full text-left text-sm tabular-nums">
       <thead className="text-app-muted-text"><tr>{["Account", "Net profit", "Best day", "Best day share", "Session net range", "Locked days"].map(label =>
         <th scope="col" className="p-2" key={label}>{label}</th>)}</tr></thead>
-      <tbody>{accounts.map(account => {
-        const storageKey = xfaPayoutDayKey(account.id);
-        return <ConsistencyRow key={storageKey} account={account} storageKey={storageKey}
-          tradingDay={day} sessionClosed={sessionClosed} reloadVersion={reloadVersion} />;
-      })}</tbody>
+      <tbody>
+        <ConsistencyRow key={storageKey} account={account} storageKey={storageKey}
+          tradingDay={day} sessionClosed={sessionClosed} reloadVersion={reloadVersion} />
+      </tbody>
     </table></div>
   </Card>;
 }

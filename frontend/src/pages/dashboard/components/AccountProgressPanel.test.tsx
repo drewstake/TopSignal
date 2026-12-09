@@ -64,7 +64,7 @@ it("renders nothing for counts alone and requires an Express provider name with 
   expect(calendar).not.toHaveBeenCalled();
 });
 
-it("shows read-only CT stats and honors an existing payout day for its account", async () => {
+it("loads only the selected CT account's consistency stats and uses its own payout day when switching", async () => {
   vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-12-09T20:00Z") });
   const days = [day("2026-12-04", 400), day("2026-12-07", 300), day("2026-12-08", 200), day("2026-12-09", 100)];
   const calendar = vi.spyOn(accountsApi, "getPnlCalendar").mockImplementation(async id => id === first.id ? days : [days[3]]);
@@ -72,16 +72,14 @@ it("shows read-only CT stats and honors an existing payout day for its account",
   const panel = <AccountProgressPanel {...props} account={first} accounts={roster} singleTrade={null} />;
   const view = render(panel);
   const a = within(screen.getByRole("rowheader", { name: /Desk 10/ }).closest("tr")!);
-  const b = within(screen.getByRole("rowheader", { name: /Desk 11/ }).closest("tr")!);
+  expect(screen.getAllByRole("rowheader")).toHaveLength(1);
   expect(await a.findByText("40.00%")).toBeTruthy();
   expect(a.getByText("+$1,000")).toBeTruthy();
   expect(a.getByText("+1 pending")).toBeTruthy();
   expect(screen.getByRole("columnheader", { name: "Session net range" })).toBeTruthy();
   expect(screen.queryByRole("columnheader", { name: /Max session net|Additional net needed/ })).toBeNull();
   expect(a.getByRole("cell", { name: "$100.01 to $599.99" })).toBeTruthy();
-  expect(b.getByText("100.00%")).toBeTruthy();
-  expect(b.getByText("Needs more trading days")).toBeTruthy();
-  expect(calendar.mock.calls).toEqual([[10, { all_time: true }], [11, { all_time: true }]]);
+  expect(calendar.mock.calls).toEqual([[first.id, { all_time: true }]]);
 
   expect(view.container.querySelector("details, input[type=date]")).toBeNull();
   expect(screen.queryByText("All recorded days")).toBeNull();
@@ -93,9 +91,14 @@ it("shows read-only CT stats and honors an existing payout day for its account",
   expect(a.getByText("+$300")).toBeTruthy();
   expect(a.getByText("66.67%")).toBeTruthy();
   expect(a.getByText("Needs more trading days")).toBeTruthy();
-  expect(b.getByText("100.00%")).toBeTruthy();
-  view.unmount();
-  render(panel);
+  view.rerender(<AccountProgressPanel {...props} account={second} accounts={roster} singleTrade={null} />);
+  const b = within(screen.getByRole("rowheader", { name: "Desk 11" }).closest("tr")!);
+  expect(screen.getAllByRole("rowheader")).toHaveLength(1);
+  expect(screen.queryByText("66.67%")).toBeNull();
+  expect(await b.findByText("100.00%")).toBeTruthy();
+  expect(b.getByText("Needs more trading days")).toBeTruthy();
+  expect(calendar.mock.calls).toEqual([[first.id, { all_time: true }], [second.id, { all_time: true }]]);
+  view.rerender(panel);
   expect(await screen.findByText("66.67%")).toBeTruthy();
 });
 
