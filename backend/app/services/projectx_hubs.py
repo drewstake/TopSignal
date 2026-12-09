@@ -204,8 +204,10 @@ class ProjectXHubRunner:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
 
-    def _access_token(self) -> str:
-        return self._client_factory().get_access_token()
+    def _user_session(self) -> tuple[str, Callable[[], None]]:
+        client = self._client_factory()
+        token = client.get_access_token()
+        return token, lambda: client.invalidate_access_token(token)
 
     def _market_token(self) -> str:
         return market_token(self._client_factory())
@@ -242,7 +244,7 @@ class ProjectXHubRunner:
                 observed.set_result(dict(payload))
 
         async def probe() -> Mapping[str, Any]:
-            token = await asyncio.to_thread(self._access_token)
+            token, invalidate = await asyncio.to_thread(self._user_session)
             url_with_token = _append_query(
                 self._user_hub_url,
                 {"access_token": token},
@@ -255,6 +257,7 @@ class ProjectXHubRunner:
                 max_size=2 * 1024 * 1024,
             ) as websocket:
                 initial_frames = await _signalr_handshake(websocket)
+                self._check_user_logout(initial_frames, invalidate, dispatch_prior_frames=False)
                 for frame in initial_frames:
                     self._dispatch_frame("user", frame)
                 if observed.done():
@@ -268,7 +271,9 @@ class ProjectXHubRunner:
                 )
                 while not observed.done():
                     raw_message = await websocket.recv()
-                    for frame in _decode_signalr_frames(raw_message):
+                    frames = _decode_signalr_frames(raw_message)
+                    self._check_user_logout(frames, invalidate, dispatch_prior_frames=False)
+                    for frame in frames:
                         self._dispatch_frame("user", frame)
                         if observed.done():
                             break
@@ -288,8 +293,12 @@ class ProjectXHubRunner:
         while True:
             connected_at: float | None = None
             token: str | None = None
+            invalidate_user_token = None
             try:
-                token = await asyncio.to_thread(self._market_token if stream_kind == "market" else self._access_token)
+                if stream_kind == "user":
+                    token, invalidate_user_token = await asyncio.to_thread(self._user_session)
+                else:
+                    token = await asyncio.to_thread(self._market_token)
                 url_with_token = _append_query(hub_url, {"access_token": token})
                 logger.info("[hubs] connecting kind=%s", stream_kind)
 
@@ -301,6 +310,8 @@ class ProjectXHubRunner:
                     max_size=2 * 1024 * 1024,
                 ) as websocket:
                     initial_frames = await _signalr_handshake(websocket)
+                    if invalidate_user_token is not None:
+                        self._check_user_logout(initial_frames, invalidate_user_token, dispatch_prior_frames=True)
                     connected_at = time.monotonic()
                     subscription_messages = _load_subscription_messages(subscribe_env)
                     if stream_kind == "user":
@@ -323,7 +334,7 @@ class ProjectXHubRunner:
                         self._dispatch_frame(stream_kind, frame)
 
                     receiver = asyncio.create_task(
-                        self._receive_messages(stream_kind, websocket)
+                        self._receive_messages(stream_kind, websocket, invalidate_user_token)
                     )
                     refresh = (
                         asyncio.create_task(self._refresh_user_account_loop(websocket))
@@ -395,9 +406,14 @@ class ProjectXHubRunner:
             # control pings alone don't keep an idle hub session alive.
             await websocket.send('{"type":6}' + _SIGNALR_RECORD_SEPARATOR)
 
-    async def _receive_messages(self, stream_kind: str, websocket: Any) -> None:
+    async def _receive_messages(
+        self, stream_kind: str, websocket: Any, invalidate_user_token: Callable[[], None] | None,
+    ) -> None:
         async for raw_message in websocket:
-            for frame in _decode_signalr_frames(raw_message):
+            frames = _decode_signalr_frames(raw_message)
+            if invalidate_user_token is not None:
+                self._check_user_logout(frames, invalidate_user_token, dispatch_prior_frames=True)
+            for frame in frames:
                 self._dispatch_frame(stream_kind, frame)
         raise SignalRProtocolError("stream_closed", f"ProjectX {stream_kind} hub closed the connection")
 
@@ -427,6 +443,19 @@ class ProjectXHubRunner:
                 await websocket.send(
                     json.dumps(message) + _SIGNALR_RECORD_SEPARATOR
                 )
+
+    def _check_user_logout(
+        self, frames: list[Mapping[str, Any]], invalidate: Callable[[], None], *, dispatch_prior_frames: bool,
+    ) -> None:
+        for index, frame in enumerate(frames):
+            if frame.get("type") == 1 and str(frame.get("target") or "").casefold() == "gatewaylogout":
+                invalidate()
+                # Preserve preceding stream events. A probe must reject a snapshot
+                # bundled with logout before its callback can persist the observation.
+                if dispatch_prior_frames:
+                    for prior in frames[:index]:
+                        self._dispatch_frame("user", prior)
+                raise SignalRProtocolError("user_session_revoked", "ProjectX revoked the user session")
 
     def _dispatch_frame(self, stream_kind: str, frame: Mapping[str, Any]) -> None:
         if stream_kind == "market":

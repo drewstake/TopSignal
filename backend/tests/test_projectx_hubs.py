@@ -1,11 +1,16 @@
 import asyncio
+from contextlib import asynccontextmanager
+import json
 import logging
 import os
+from unittest.mock import Mock
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
 os.environ.setdefault("DATABASE_URL", "sqlite+pysqlite:///:memory:")
 
+import app.services.projectx_client as projectx_client_module
 import app.services.projectx_hubs as projectx_hubs_module
 from app.services.projectx_hubs import ProjectXHubRunner, _append_query, _signalr_handshake
 from app.services.streaming_pnl_tracker import StreamingPnlTracker
@@ -393,6 +398,137 @@ def test_user_hub_disconnect_invalidates_classification(monkeypatch):
         asyncio.run(runner._consume_hub("user", "wss://example.test/hubs/user"))
 
     assert invalidations == [True]
+
+
+_LOGOUT = '{"type":1,"target":"GatewayLogout","arguments":[]}\x1e'
+_ACCOUNT = '{"type":1,"target":"GatewayUserAccount","arguments":[{"id":101,"simulated":true}]}\x1e'
+
+
+class _UserSocket:
+    def __init__(self, *packets):
+        self.packets = list(packets)
+        self.sent = []
+
+    async def send(self, message):
+        self.sent.append(json.loads(message.rstrip("\x1e")))
+
+    async def recv(self):
+        if self.packets:
+            return self.packets.pop(0)
+        await asyncio.Future()  # The provider leaves the connection open after logout.
+
+    async def __aiter__(self):
+        while True:
+            yield await self.recv()
+
+
+@pytest.fixture
+def offline_hub_client(monkeypatch):
+    # Exercise the real credential-scoped token cache with two offline login responses.
+    monkeypatch.setattr(projectx_client_module, "_TOKEN_CACHE_BY_KEY", {})
+    client = projectx_client_module.ProjectXClient(
+        base_url="https://example.test", username="fixture", api_key="fixture",
+    )
+    monkeypatch.setattr(client, "_request_once", Mock(side_effect=[{"token": "A"}, {"token": "B"}]))
+    return client
+
+
+@pytest.mark.parametrize("during_handshake", [False, True])
+@pytest.mark.parametrize("already_refreshed", [False, True])
+def test_user_logout_reconnects_and_resubscribes(
+    monkeypatch, offline_hub_client, during_handshake, already_refreshed,
+):
+    client = offline_hub_client
+    invalidate = client.invalidate_access_token
+    rejected = Mock(wraps=invalidate)
+    monkeypatch.setattr(client, "invalidate_access_token", rejected)
+    monkeypatch.delenv("PROJECTX_USER_HUB_SUBSCRIBE_MESSAGE", raising=False)
+    trade = '{"type":1,"target":"GatewayUserTrade","arguments":[{"id":42}]}\x1e'
+    packet = trade + _LOGOUT + trade.replace("42", "43")
+    first = _UserSocket("{}\x1e" + packet) if during_handshake else _UserSocket("{}\x1e", packet)
+    # Market-stream replacement has no effect on the recovered UserHub.
+    second = _UserSocket("{}\x1e", '{"type":1,"target":"GatewayMarketDataReplaced","arguments":[]}\x1e' + _ACCOUNT)
+    opens = []
+    closed = []
+    disconnected = Mock()
+    archived = []
+    account_received = asyncio.Event()
+
+    @asynccontextmanager
+    async def connect(url, **_kwargs):
+        token = parse_qs(urlsplit(url).query)["access_token"][0]
+        opens.append((token, rejected.call_count))
+        if len(opens) == 1 and already_refreshed:
+            # Another consumer refreshes the shared cache while socket A is open.
+            invalidate("A")
+            assert client.get_access_token() == "B"
+        try:
+            yield first if len(opens) == 1 else second
+        finally:
+            closed.append(token)
+
+    monkeypatch.setattr(projectx_hubs_module, "_open_hub", connect)
+    runner = ProjectXHubRunner(
+        tracker=StreamingPnlTracker(), client_factory=lambda: client,
+        user_id="fixture", account_id=101, market_hub_url="", user_hub_url="wss://example.test/user",
+        on_user_account=lambda _payload: account_received.set(), on_user_disconnect=disconnected,
+        on_archive_event=lambda kind, payload: archived.append((kind, payload)),
+        reconnect_base_seconds=0.5,
+    )
+
+    async def exercise():
+        task = asyncio.create_task(runner.run_forever())
+        try:
+            await asyncio.wait_for(account_received.wait(), timeout=3)
+            assert opens == [("A", 0), ("B", 1)]
+            assert closed == ["A"]
+            rejected.assert_called_once_with("A")
+            disconnected.assert_called_once_with()
+            assert [payload for kind, payload in archived if kind == "GatewayUserTrade"] == [{"id": 42}]
+            subscriptions = projectx_hubs_module._default_user_subscription_messages(101)
+            assert first.sent[1:] == ([] if during_handshake else subscriptions)
+            assert second.sent[1:] == subscriptions
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        assert closed == ["A", "B"]
+        assert asyncio.all_tasks() == {asyncio.current_task()}
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("during_handshake", [False, True])
+def test_user_probe_logout_invalidates_and_exits_once(monkeypatch, offline_hub_client, during_handshake):
+    # The account snapshot must not end the probe before a logout in the same packet.
+    packet = _ACCOUNT + _LOGOUT
+    socket = _UserSocket("{}\x1e" + packet) if during_handshake else _UserSocket("{}\x1e", packet)
+    opened = []
+    closed = []
+
+    @asynccontextmanager
+    async def connect(url, **_kwargs):
+        opened.append(parse_qs(urlsplit(url).query)["access_token"][0])
+        try:
+            yield socket
+        finally:
+            closed.append(True)
+
+    monkeypatch.setattr(projectx_hubs_module, "_open_hub", connect)
+    observed, disconnected = Mock(), Mock()
+    runner = ProjectXHubRunner(
+        tracker=StreamingPnlTracker(), client_factory=lambda: offline_hub_client,
+        user_id="fixture", account_id=101, market_hub_url="", user_hub_url="wss://example.test/user",
+        on_user_account=observed, on_user_disconnect=disconnected,
+    )
+    with pytest.raises(projectx_hubs_module.SignalRProtocolError) as caught:
+        asyncio.run(runner.probe_user_account_once(timeout_seconds=1))
+    assert caught.value.reason_code == "user_session_revoked"
+    assert opened == ["A"] and closed == [True]
+    assert socket.sent[1:] == ([] if during_handshake else [{"type": 1, "target": "SubscribeAccounts", "arguments": []}])
+    assert offline_hub_client._request_once.call_count == 1
+    assert offline_hub_client.get_access_token() == "B"
+    observed.assert_not_called()
+    disconnected.assert_not_called()
 
 
 def test_dispatch_circuit_isolates_repeated_tracker_failures():
