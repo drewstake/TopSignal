@@ -17,7 +17,7 @@ def entry_tape(owner_hash, contract, cutoff):
                             start_ms=start, end_ms=end, tier=0), now_ms=end, deadline=monotonic()+5)
     covered = any(left <= start and right >= end for left, right in raw["coverage"])
     gaps = [g for g in raw["gaps"] if g[1] > start and g[0] < end]
-    complete = covered and not gaps and not raw["gaps_truncated"] and not raw["trades_truncated"]
+    complete = covered and not gaps and not raw.get("gaps_truncated", False) and not raw["trades_truncated"]
     result = dict(start=start/1000, end=end/1000, coverage="complete recorded window" if complete else "partial",
                   bid=None, ask=None, bid_size=None, ask_size=None, volume=None, delta=None,
                   unknown_volume=None, book_at=None, gaps=len(gaps))

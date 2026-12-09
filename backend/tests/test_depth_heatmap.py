@@ -107,6 +107,24 @@ def test_frames_match_live_sampler_semantics_and_never_fill_silence(tmp_path):
     assert 'owner_hash' not in json.dumps(result)
 
 
+def test_gex_entry_tape_reads_sealed_depth_and_stops_before_the_fill(tmp_path, monkeypatch):
+    from app.services import nasdaq_gex_tape
+
+    monkeypatch.setattr(nasdaq_gex_tape, "cache_root", lambda: tmp_path)
+    updates = [(second, *depth("bid", 100, 6)) for second in range(1, 34)]
+    prints = [(5.4, "trade", dict(type=0, price=100.25, volume=7)),
+              (15.4, "trade", dict(type=1, price=100, volume=2)),
+              (31.9, "trade", dict(type=0, price=100.25, volume=99))]
+    write(tmp_path, sorted(BOOK + updates + prints, key=lambda event: event[0]))
+    assert derive(tmp_path)["processed"] == 1
+
+    tape = nasdaq_gex_tape.entry_tape(OWNER, CONTRACT, at(31.8).timestamp())
+    assert tape["coverage"] == "complete recorded window"
+    assert tape["end"] == at(31.5).timestamp()
+    assert (tape["bid"], tape["ask"], tape["bid_size"], tape["ask_size"]) == (100, 100.25, 13, 12)
+    assert (tape["volume"], tape["delta"], tape["unknown_volume"]) == (9, 5, 0)
+
+
 def test_disconnect_crossed_and_reset_are_explicit_gaps(tmp_path):
     write(tmp_path, BOOK + [(1.1, 'disconnect', {}), (3.0, 'connect', {}), (3.2, *depth('bid', 100.0, 5)),
                             (3.2, *depth('ask', 100.0, 5)), (5.2, *depth('ask', 100.25, 3)), (5.3, *depth('bid', 100.0, 0)),
