@@ -21,19 +21,20 @@ def test_default_queue_absorbs_market_open_burst(tmp_path, monkeypatch):
     def delayed_capacity(self, growth=0):
         if not entered.is_set():
             entered.set()
-            assert release.wait(5)
+            assert release.wait(15)
         return original(self, growth)
     monkeypatch.setattr(Capture, "_capacity", delayed_capacity)
     cap = Capture("owner", CONTRACT, root=tmp_path, free_floor=0)
     try:
         assert entered.wait(2)
         at = datetime.now(timezone.utc)
-        for sequence in range(12000):
+        # The Dec 10 cold start received 38,945 events before the first drain.
+        for sequence in range(40000):
             cap.append({"event": "update", "data": {"contract_id": CONTRACT,
                 "sequence": sequence, "timestamp": at.isoformat(), "side": "bid",
                 "price": 20000, "size": 10}}, at, [])
-        assert cap.dropped == 0 and cap.queue.qsize() == 12000
-        assert cap.queued_bytes < 8*1024**2
+        assert cap.dropped == 0 and cap.queue.qsize() == 40000
+        assert 8*1024**2 < cap.queued_bytes < cap.status()["queue_limit_bytes"] == 32*1024**2
     finally:
         release.set()
         cap.close()
@@ -42,7 +43,8 @@ def test_default_queue_absorbs_market_open_burst(tmp_path, monkeypatch):
     cap.thread.join(timeout=10)
     assert not cap.thread.is_alive()
     assert cap.status()["queue_limit_events"] == 4096
-    assert len(list(recorded_batches(cap.path))) == 12001
+    assert cap.status()["queue_limit_bytes"] == 8*1024**2
+    assert sum(1 for _ in recorded_batches(cap.path)) == 40001
 
 
 def book(at, sequence, bid_size=15):

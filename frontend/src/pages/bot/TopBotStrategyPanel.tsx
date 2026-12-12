@@ -1,6 +1,7 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { botsApi } from "../../lib/api";
-import type { BotActivity, BotConfig } from "../../lib/types";
+import type { BotConfig } from "../../lib/types";
+import { boundedBotRequest } from "./botPageRequests";
 import { usePageVisibility } from "./usePageVisibility";
 import { TopBotAuditTrail } from "./TopBotAuditTrail";
 import { savedVersionLabel } from "./imbalanceReport";
@@ -44,33 +45,54 @@ const duration = (value: number | null | undefined) => value == null ? "—" : `
 const number = (value: number | undefined) => value == null ? "—" : value.toFixed(2);
 
 type RunProps = {
-  accountId: number | null; bot: BotConfig | null; activity: BotActivity | null;
-  demoMode: boolean; onChanged: () => void;
+  accountId: number | null; stopId: number | null; startBlock: string | null;
+  demoMode: boolean; onChanged: (confirmedStopId?: number | null) => void;
 };
 
-export function BotRunControl({ accountId, bot, activity, demoMode, onChanged }: RunProps) {
+export function BotRunControl({ accountId, stopId, startBlock, demoMode, onChanged }: RunProps) {
   const [actionError, setActionError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const running = Boolean(bot?.enabled && activity?.runs.some(r => r.status === "running"));
+  const [pending, setPending] = useState<"start" | "stop" | null>(null);
+  const action = useRef(0);
+  // The worker can commit a run before its initial evaluation returns. Once
+  // polling sees it, Stop must remain usable even if Start is still pending.
+  const busy = pending === "stop" || (pending === "start" && stopId == null);
+  const disabled = busy || accountId == null || demoMode || (stopId == null && startBlock !== null);
   async function act() {
-    if (accountId == null || busy || demoMode) return;
-    setBusy(true); setActionError(null);
+    if (accountId == null || disabled) return;
+    const current = ++action.current;
+    setPending(stopId == null ? "start" : "stop"); setActionError(null);
     try {
-      if (running && bot) await botsApi.stop(bot.id);
-      else await botsApi.startTopBot(accountId, false);
-      onChanged();
+      if (stopId != null) {
+        const run = await botsApi.stop(stopId);
+        if (!run || run.account_id !== accountId || run.bot_config_id !== stopId
+          || !["stopped", "blocked", "error"].includes(run.status)) {
+          throw new Error("The server did not confirm the stop. Checking bot status.");
+        }
+        onChanged(null);
+      } else {
+        const { config, run } = await botsApi.startTopBot(accountId, false);
+        if (current !== action.current) return;
+        if (!config?.enabled || config.account_id !== accountId || run?.account_id !== accountId
+          || run.bot_config_id !== config.id || run.status !== "running" || run.dry_run !== false) {
+          throw new Error("The server did not confirm a running practice bot. Checking bot status.");
+        }
+        onChanged(config.id);
+      }
     } catch (error) {
+      if (current !== action.current) return;
       setActionError(error instanceof Error ? error.message : "Practice action failed");
-    } finally { setBusy(false); }
+      // A lost response does not tell us whether the server committed the action.
+      onChanged();
+    } finally { if (current === action.current) setPending(null); }
   }
   const controlNote = demoMode ? "Demo mode is read only." : accountId == null ? "A connected ProjectX account is required."
-    : running ? "Stopping entries keeps protection and position management active." : null;
+    : stopId != null ? "Stopping entries keeps protection and position management active." : startBlock;
   return <div className="bot-run-control">
-    <button className="topbot-run-button" disabled={busy || accountId == null || demoMode}
+    <button className="topbot-run-button" disabled={disabled}
       title={controlNote ?? undefined}
       aria-description={controlNote ?? undefined}
-      onClick={() => void act()}>{busy ? "Updating…" : running ? "Stop new entries" : "Start practice bot"}</button>
-    {controlNote && (demoMode || accountId == null) && <small>{controlNote}</small>}
+      onClick={() => void act()}>{busy ? "Updating…" : stopId != null ? "Stop new entries" : "Start practice bot"}</button>
+    {controlNote && disabled && !busy && <small>{controlNote}</small>}
     {actionError && <p role="alert" className="text-sm text-app-negative">{actionError}</p>}
   </div>;
 }
@@ -78,7 +100,9 @@ export function BotRunControl({ accountId, bot, activity, demoMode, onChanged }:
 export function TopBotStrategyPanel({ accountId, bot, demoMode, versionLabels }: {
   accountId: number | null; bot: BotConfig | null; demoMode: boolean; versionLabels?: Record<string, string>;
 }) {
-  const [stats, setStats] = useState<TopBotStatistics | null>(null);
+  const [report, setReport] = useState<{ version: string; data: TopBotStatistics } | null>(null);
+  const version = `${accountId}:${bot?.id}:${bot?.updated_at}`;
+  const stats = report?.version === version ? report.data : null;
   const [error, setError] = useState<string | null>(null);
   const visible = usePageVisibility();
   const future = stats?.exit_settings?.future_entries ?? null;
@@ -88,22 +112,25 @@ export function TopBotStrategyPanel({ accountId, bot, demoMode, versionLabels }:
   const dailyLimit = bot?.strategy_params?.daily_pnl_limit ?? 500;
   useEffect(() => {
     if (accountId == null || demoMode || !visible) return;
-    const controller = new AbortController();
+    let controller: AbortController;
+    let disposed = false;
     let timer: ReturnType<typeof setTimeout>;
     async function poll() {
+      controller = new AbortController();
       try {
-        const result = await botsApi.getTopBotStatistics(accountId!, { signal: controller.signal });
+        const result = await boundedBotRequest(botsApi.getTopBotStatistics(accountId!, { signal: controller.signal }),
+          controller, "Statistics request timed out", 15_000);
         if (result.account_id != null && result.account_id !== accountId) throw new Error("Account mismatch");
-        if (!controller.signal.aborted) { setStats(result); setError(null); }
+        if (!disposed) { setReport({ version, data: result }); setError(null); }
       } catch {
-        if (!controller.signal.aborted) setError("Statistics unavailable. Showing the last received results.");
+        if (!disposed) setError("Statistics unavailable.");
       } finally {
-        if (!controller.signal.aborted) timer = setTimeout(poll, 15_000);
+        if (!disposed) timer = setTimeout(poll, 15_000);
       }
     }
     void poll();
-    return () => { controller.abort(); clearTimeout(timer); };
-  }, [accountId, demoMode, visible]);
+    return () => { disposed = true; controller?.abort(); clearTimeout(timer); };
+  }, [accountId, demoMode, visible, version]);
   return <section className="topbot-panel topbot-strategy" aria-label="DOM strategy and trade statistics">
     <div className="topbot-strategy-heading"><div><h2>Trade management <span className="topbot-muted">/ Practice API</span></h2>
       <p className="topbot-muted">Up to 100 available levels per side · {Number(bot?.strategy_params?.imbalance_threshold ?? .1) * 100}% imbalance for {Number(bot?.strategy_params?.persistence_seconds ?? 30)}s
@@ -120,8 +147,8 @@ export function TopBotStrategyPanel({ accountId, bot, demoMode, versionLabels }:
     {stats?.depth && <p className="topbot-muted">Entry check: {stats.depth.ready
       ? `${stats.depth.bid_total} bid / ${stats.depth.ask_total} ask · ${((stats.depth.imbalance ?? 0) * 100).toFixed(1)}% imbalance · ${(stats.depth.persistence_seconds ?? 0).toFixed(0)}s sustained`
       : stats.depth.reason}</p>}
-    <p className="topbot-footnote">Stopping entries keeps protection and position management active. {fixed ? "The fixed stop and target stay at the broker if the worker disconnects." : "The broker stop stays in place if the worker disconnects; trailing resumes with the worker."}</p>
-    {error && <p aria-live="polite" className="topbot-muted">{error}</p>}
+    <p className="topbot-footnote">Stopping entries keeps protection and position management active. {future && (fixed ? "The fixed stop and target stay at the broker if the worker disconnects." : "The broker stop stays in place if the worker disconnects. Trailing resumes with the worker.")}</p>
+    {error && <p aria-live="polite" className="text-app-warning">{error}{stats && " Showing the last received results."}</p>}
     <dl className="topbot-levels topbot-stat-summary">
       <div><dt>Closed / wins / losses</dt><dd>{stats ? `${stats.closed_trades} / ${stats.wins} / ${stats.losses}` : "—"}</dd></div>
       <div><dt>Net after fees</dt><dd>{stats ? `$${stats.net_pnl_usd.toFixed(2)}` : "—"}</dd></div>
@@ -142,7 +169,7 @@ export function TopBotStrategyPanel({ accountId, bot, demoMode, versionLabels }:
         {row.display_status?.reason && !row.entry_at && <small> · {row.display_status.reason}</small>}
         {row.confirmed_stop != null && !row.exit_at && <small> · Stop {row.confirmed_stop}</small>}</td>
       <td><TopBotExecutionEvidence execution={row.execution} coverage={row.coverage} /></td>
-    </tr>)}</tbody></table></div> : <p className="topbot-muted">No strategy fills recorded yet. Holding times and P&amp;L populate from broker executions.</p>}
+    </tr>)}</tbody></table></div> : stats && <p className="topbot-muted">No strategy fills recorded yet. Holding times and P&amp;L populate from broker executions.</p>}
     <p className="topbot-footnote">{stats?.scope ?? "Most recent 500 strategy entries on this account"}. Excursions and milestone times use observed executable quotes and may miss moves during data gaps. A dash means not observed, not zero. Holding-time statistics do not delay stops.</p>
     <TopBotAuditTrail key={`audit:${accountId}`} accountId={accountId} demoMode={demoMode} />
   </section>;

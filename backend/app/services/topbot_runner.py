@@ -437,9 +437,9 @@ def statistics_item(row):
 
 
 def statistics(db, *, user_id, account_id):
-    from ..models import BotOrderAttempt, BotConfig
-    config = db.query(BotConfig).filter_by(user_id=user_id, account_id=account_id,
-               strategy_type="topbot_adaptive").order_by(BotConfig.id.desc()).first()
+    from ..models import BotOrderAttempt
+    from .topbot import monitored_topbot
+    config = monitored_topbot(db, user_id=user_id, account_id=account_id)
     depth = feed.snapshot(user_id, config.contract_id) if config else None
     rows = db.query(BotOrderAttempt).filter(BotOrderAttempt.user_id == user_id,
             BotOrderAttempt.account_id == account_id,

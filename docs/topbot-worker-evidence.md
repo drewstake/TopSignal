@@ -61,10 +61,11 @@ compressed, hash-chained batches with scope, index and count verification. The
 existing cache backup discovers these SQLite files and takes consistent online
 backups. Keep the corresponding installed source release with the evidence.
 
-The producer queue holds up to 8 MiB of encoded payload. While the writer opens
-the store and drains its startup backlog, it can buffer up to 16,384 small
-events. After a durable commit with at most 2,048 events queued, the count limit
-returns to 4,096. The writer collects up to 2,048 events per batch and stops
+During startup the producer queue holds up to 65,536 events or 32 MiB of
+encoded payload, whichever comes first. The December 10 cold start received
+38,945 events before the first drain. After a durable commit with at most
+2,048 events and 8 MiB queued, the limits return to 4,096 events and 8 MiB.
+The writer collects up to 2,048 events per batch and stops
 adding events once their total reaches 4 MiB before compression. It waits at most
 250 ms to batch normal input. Disk I/O runs on a separate thread outside the
 market-book lock. Overload drops evidence explicitly, records index holes and
@@ -82,7 +83,10 @@ rechecks about every 30 seconds, including while storage is blocked. Install a
 replacement atomically. The peteamdpc file contains
 `{"max_bytes":137438953472,"review_after_days":null}`. A positive review interval
 of 1–30 days stops writes when the oldest capture reaches that age. An explicit
-JSON `null` disables that age cutoff. With the file absent the defaults are
+JSON `null` disables that age cutoff. In this mode inventory counts file sizes
+and estimates start times from file dates without opening historical metadata.
+Reinstating an age limit forces a date check before the next write once the
+policy reloads. With the file absent the defaults are
 20 GiB and 30 days. An invalid file stops writes with `invalid_storage_policy`.
 Existing recordings are retained at every limit.
 

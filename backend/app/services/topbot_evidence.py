@@ -85,6 +85,7 @@ class Inventory:
         self.failed = {}
         self.resolver = None
         self.index_loaded = False
+        self.checked_dates = False
 
     def _load_index(self):
         self.index_loaded = True
@@ -116,9 +117,9 @@ class Inventory:
         # Until its metadata is read, an older capture is dated by the file itself.
         return min(getattr(info, "st_birthtime", info.st_ctime), info.st_mtime), False
 
-    def _scan(self):
+    def _scan(self, check_dates):
         started = monotonic()
-        if not self.index_loaded:
+        if check_dates and not self.index_loaded:
             self._load_index()
         used, oldest, estimated = 0, None, 0
         for path in self.root.rglob("*"):
@@ -131,7 +132,12 @@ class Inventory:
             used += info.st_size
             if path.suffix != ".sqlite3":
                 continue
-            at, exact = self._start(path, info)
+            if check_dates:
+                at, exact = self._start(path, info)
+            else:
+                # No age cutoff: keep counting every byte, but avoid a cold
+                # random read per historical sidecar before the first commit.
+                at, exact = min(getattr(info, "st_birthtime", info.st_ctime), info.st_mtime), False
             estimated += not exact
             oldest = at if oldest is None else min(oldest, at)
         # A capture that has not created its file yet still counts toward review age.
@@ -140,6 +146,7 @@ class Inventory:
                 at = datetime.fromisoformat(value).timestamp()
                 oldest = at if oldest is None else min(oldest, at)
         self.used, self.oldest, self.estimated, self.growth = used, oldest, estimated, 0
+        self.checked_dates = check_dates
         self.scanned_at = monotonic()
         self.scan_seconds = round(self.scanned_at-started, 3)
 
@@ -175,12 +182,13 @@ class Inventory:
             except OSError:
                 pass
 
-    def usage(self, *, wait=0.):
+    def usage(self, *, wait=0., check_dates=True):
         with self.lock:
-            if self.scanned_at is None or monotonic()-self.scanned_at >= SCAN_SECONDS:
-                self._scan()
+            if (self.scanned_at is None or monotonic()-self.scanned_at >= SCAN_SECONDS
+                    or (check_dates and not self.checked_dates)):
+                self._scan(check_dates)
             resolver = self.resolver
-            if self.pending and (resolver is None or not resolver.is_alive()):
+            if check_dates and self.pending and (resolver is None or not resolver.is_alive()):
                 resolver = self.resolver = Thread(target=self._resolve, args=(sorted(self.pending),), daemon=True,
                                                   name="topbot-evidence-inventory")
                 resolver.start()
@@ -189,7 +197,7 @@ class Inventory:
             resolver.join(wait)
         with self.lock:
             if self.scanned_at is None:
-                self._scan()
+                self._scan(check_dates)
             return {"used": self.used+self.growth, "oldest": self.oldest, "estimated_starts": self.estimated,
                     "unreadable_starts": len(self.failed), "scan_seconds": self.scan_seconds}
 
@@ -243,7 +251,7 @@ def normalized(event):
         if side in data:
             # DepthState must still reject >2,000 levels under its existing
             # experiment rules. Preserve that rejected input for faithful replay,
-            # subject to the unchanged one-MiB record and eight-MiB queue limits.
+            # subject to the one-MiB record and bounded queue limits.
             if len(data[side]) > 32768:
                 raise ValueError("oversize_evidence_book")
             result[side] = [{k: row[k] for k in ("price", "size") if k in row} for row in data[side]]
@@ -254,7 +262,9 @@ class Capture:
     """One writer per feed. Producers only encode/enqueue; SQLite never holds the book lock."""
     MAX_BATCH_EVENTS = 2048
     QUEUE_EVENTS = 4096
-    STARTUP_QUEUE_EVENTS = 16384
+    QUEUE_BYTES = 8 * 1024**2
+    STARTUP_QUEUE_EVENTS = 65536
+    STARTUP_QUEUE_BYTES = 32 * 1024**2
 
     def __init__(self, owner, contract, *, root=None, queue_size=None, budget=DEFAULT_BUDGET,
                  free_floor=FREE_FLOOR):
@@ -269,10 +279,11 @@ class Capture:
         self.path = self.root / self.owner_hash / (self.capture_id + ".sqlite3")
         self.started_at = datetime.now(timezone.utc).isoformat()
         self.capture_dates = {}
-        # At market open thousands of small updates can arrive during the first
-        # inventory scan and FULL sync. The 8 MiB payload limit applies throughout.
+        # A cold inventory and FULL sync on the archive drive can span tens
+        # of thousands of events. Shrink both limits once the writer catches up.
         self.steady_queue_events = self.QUEUE_EVENTS if queue_size is None else queue_size
         self.queue = Queue(maxsize=self.STARTUP_QUEUE_EVENTS if queue_size is None else queue_size)
+        self.queue_limit_bytes = self.STARTUP_QUEUE_BYTES if queue_size is None else self.QUEUE_BYTES
         self.queue_lock, self.queued_bytes = Lock(), 0
         self.stop = Event()
         self.index = self.durable_index = self.dropped = 0
@@ -320,7 +331,7 @@ class Capture:
                 reason = 'recorder_unavailable'
                 raise Full  # "retrying" keeps buffering up to the queue bound.
             with self.queue_lock:
-                if self.queued_bytes + len(raw) > 8*1024**2:
+                if self.queued_bytes + len(raw) > self.queue_limit_bytes:
                     reason = 'queue_byte_limit'
                     raise Full
                 reason = 'queue_event_limit'
@@ -348,6 +359,7 @@ class Capture:
         return {"state": "stalled" if stalled else self.state, "durable_index": self.durable_index,
                 "dropped_events": self.dropped, "drop_reasons": dict(self.drop_reasons), "queued_events": self.queue.qsize(),
                 "queued_bytes": self.queued_bytes, "queue_limit_events": self.queue.maxsize,
+                "queue_limit_bytes": self.queue_limit_bytes,
                 "oldest_queued_seconds": oldest,
                 "inflight_events": self.pending_events, "durable_events": self.durable_events,
                 "committed_batches": self.committed_batches, "last_durable_at": self.last_durable_at,
@@ -397,7 +409,7 @@ class Capture:
 
     def _capacity(self, growth=0):
         self._refresh_storage_policy()
-        usage = inventory(self.root).usage(wait=0. if growth else 1.)
+        usage = inventory(self.root).usage(wait=0. if growth else 1., check_dates=self.review_seconds is not None)
         free = shutil.disk_usage(self.root).free
         reserve = 16 * 1024**2 + growth*4  # SQLite pages plus WAL, conservatively.
         oldest = usage["oldest"]
@@ -616,9 +628,10 @@ class Capture:
                 self.committed_batches += 1
                 self.pending_events = 0
                 if self.queue.maxsize != self.steady_queue_events:
-                    with self.queue.mutex:
-                        if len(self.queue.queue) <= self.steady_queue_events // 2:
+                    with self.queue_lock, self.queue.mutex:
+                        if len(self.queue.queue) <= self.steady_queue_events // 2 and self.queued_bytes <= self.QUEUE_BYTES:
                             self.queue.maxsize = self.steady_queue_events
+                            self.queue_limit_bytes = self.QUEUE_BYTES
                 self.last_progress = monotonic()
                 self._recovered()
             self.state = "closed"

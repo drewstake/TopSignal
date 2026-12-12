@@ -76,15 +76,14 @@ def _worker_evidence(owner, now, problems):
 
 def _depth_recorder(owner, root, now, problems):
     path = root / 'depth-recordings-v1' / 'recording-health.json'
-    try:
-        with path.open('rb') as stream:
-            value = json.loads(stream.read(65537))
-    except (OSError, ValueError):
-        return {'state': 'not_reported'}
+    value = _receipt(path)
     if value.pop('owner_hash', None) != scope_hash(str(owner)):
+        problems.append(dict(code='depth_recorder_status_unavailable',
+                             action='Check the independent recorder and its health report. Capture cannot be verified.'))
         return {'state': 'not_reported'}
-    age = _age(value.get('at'), now)
-    value.update(age_seconds=age, stale=age is None or age > RECORDER_STALE_SECONDS)
+    # A fresh heartbeat may have arrived during the other health checks.
+    age = _age(value.get('at'), now or datetime.now(timezone.utc))
+    value.update(age_seconds=age, stale=age is None or not 0 <= age <= RECORDER_STALE_SECONDS)
     if value['stale'] or value.get('state') != 'recording':
         problems.append(dict(code='depth_recorder_not_recording', state=value.get('state'), reason=value.get('reason'),
                              age_seconds=age, action='The independent recorder is stopped, reconnecting or not reporting; history and charts have a gap until it resumes.'))
@@ -111,7 +110,7 @@ class StudyWatch:
         self.raw_cursors = {}
 
     def check(self, key, contract, raw, processed, now):
-        detail = raw.get('recording') or {}
+        detail = raw.get('recording') if isinstance(raw.get('recording'), dict) else {}
         same = bool(contract) and raw.get('contract_id') == contract
         last_raw = detail.get('last_depth_at') if same else None
         through = processed.get('through') if processed.get('contract') == contract else None
@@ -124,10 +123,13 @@ class StudyWatch:
         with self.lock:
             # The recorder identifies depth receipts directly. Its general event clock also
             # identifies a market receipt when all intervening indices are depth/quote/trade.
-            counts = detail.get('counts') or {}
-            market_count = sum(counts.get(kind, 0) for kind in ('depth', 'trade', 'quote'))
-            total = detail.get('received_events', 0)
-            run = detail.get('run_id')
+            counts = detail.get('counts')
+            total = detail.get('received_events')
+            valid_counts = (isinstance(counts, dict) and type(total) is int and total >= 0
+                            and all(type(counts.get(k, 0)) is int and counts.get(k, 0) >= 0
+                                    for k in ('depth', 'trade', 'quote')))
+            market_count = sum(counts.get(kind, 0) for kind in ('depth', 'trade', 'quote')) if valid_counts else 0
+            run = detail.get('run_id') if valid_counts else None
             prior = self.raw_cursors.get(key)
             if same and run and prior and prior[0] == run:
                 if total > prior[1] and total-prior[1] == market_count-prior[2]:
@@ -193,6 +195,7 @@ def _study_status(owner, root, now, depth, problems):
 
 
 def report(owner, *, now=None):
+    as_of_override = now
     now = now or datetime.now(timezone.utc)
     root = cache_root()
     problems = []
@@ -215,6 +218,7 @@ def report(owner, *, now=None):
                                  queued=decisions['queued'], action='The archive disk is contended; copies are waiting.'))
     except Exception as exc:
         result['decision_archive'] = {'status_error': type(exc).__name__}
+        problems.append(dict(code='decision_archive_status_unavailable', action='Check the decision archive writer.'))
     try:
         from .market_archive_events import health as event_health
         events = result['broker_events'] = event_health(owner)
@@ -233,16 +237,18 @@ def report(owner, *, now=None):
                                  action='Sampled quotes are optional evidence; losses are counted, not reconstructed.'))
     except Exception as exc:
         result['broker_events'] = {'status_error': type(exc).__name__}
+        problems.append(dict(code='broker_event_status_unavailable', action='Check the broker event archive writer.'))
     from .short_signal_research import print_health
     result['short_signal_prints'] = print_health(owner, now)
-    result['depth_recorder'] = _depth_recorder(owner, root, now, problems)
-    result['independent_studies'] = _study_status(owner, root, now, result['depth_recorder'], problems)
+    result['depth_recorder'] = _depth_recorder(owner, root, as_of_override, problems)
+    result['independent_studies'] = _study_status(owner, root, as_of_override or datetime.now(timezone.utc),
+                                                  result['depth_recorder'], problems)
     from .market_archive import backup_status
     backup = result['backup'] = backup_status()
     if backup.get('stale'):
         problems.append(dict(code='off_device_backup_stale', status=backup.get('status'),
                              last_verified_at=backup.get('last_verified_at'), last_failure=backup.get('last_failure'),
-                             action='No verified off-device copy within 36 hours; local recordings are exposed to a device failure.'))
+                             action='No verified off-device cache backup within 36 hours. Check the archive backup job.'))
     try:
         ancestor = root
         while not ancestor.exists():

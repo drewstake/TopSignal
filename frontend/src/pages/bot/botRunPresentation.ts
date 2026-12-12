@@ -33,6 +33,7 @@ export function botConfigurationSummary(bot: BotConfig): string {
 
 export function latestBotRun(activity: BotActivity | null): BotRun | null {
   return activity?.runs.reduce<BotRun | null>((latest, run) => {
+    if (run.bot_config_id !== activity.config.id || run.account_id !== activity.config.account_id) return latest;
     if (!latest) return run;
     const difference = Date.parse(run.started_at) - Date.parse(latest.started_at);
     return difference > 0 || (difference === 0 && run.id > latest.id) ? run : latest;
@@ -52,7 +53,6 @@ export function botRunStatus(bot: BotConfig | null, activity: BotActivity | null
   if (run?.status === "blocked" || run?.status === "error") {
     return { label: run.status === "blocked" ? "Run blocked" : "Run error", variant: "negative" as const };
   }
-  if (run?.status === "stopped") return { label: "Stopped", variant: "neutral" as const };
   if (bot.enabled || run?.status === "running") {
     return { label: "Run state needs review", variant: "warning" as const };
   }

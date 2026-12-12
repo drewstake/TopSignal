@@ -10,7 +10,8 @@ type Report = {
     last_write_at?: string | null; last_totals_write_at?: string | null; rejected_events?: number;
   };
   independent_studies?: { account: number; contract_id: string; state: string; last_raw_at: string | null; last_processed_at: string | null }[];
-  problems: { code: string; action: string; count?: number; contract_id?: string }[];
+  problems: { code: string; action: string; count?: number; contract_id?: string;
+    last?: { received_at?: string; reason?: string } | null; last_verified_at?: string | null }[];
 };
 
 function captureState(depth?: Report["depth_recorder"], unknown = false) {
@@ -59,7 +60,7 @@ export function CaptureHealth() {
     <dl className="glance-metrics recorder-metrics">
       <div><dt>Independent capture</dt><dd className={tone}>{!report && !failed ? "Checking…" : label}</dd></div>
       <div><dt>Last saved recording</dt><dd>{latest ? timeLabel(latest) : "Unavailable"}</dd></div>
-      <div><dt>{report && (outdated || depth?.stale) ? "Last reported gaps" : "Reported capture gaps"}</dt><dd className={gaps ? "text-app-warning" : undefined}>
+      <div><dt>{report && (outdated || depth?.stale) ? "Last reported depth gaps" : "Independent depth gaps"}</dt><dd className={gaps ? "text-app-warning" : undefined}>
         {gaps == null ? "Unknown" : gaps ? `${gaps.toLocaleString()} rejected events` : "None reported"}
       </dd></div>
     </dl>
@@ -75,7 +76,10 @@ export function CaptureHealth() {
     {problems.length > 0 && <div className="capture-problems"><h3 className="text-app-warning">
       {problems.length} recording {problems.length === 1 ? "warning" : "warnings"}
     </h3><ul className="mt-2 space-y-2">{problems.map((p, i) => <li key={`${p.code}:${p.contract_id}:${i}`}>
-      <strong>{p.code.replaceAll("_", " ")}</strong>{p.contract_id && ` · ${p.contract_id}`}{p.count != null && ` · ${p.count}`}<br/>{p.action}
+      <strong>{p.code.replaceAll("_", " ")}</strong>{p.contract_id && ` · ${p.contract_id}`}{p.count != null && ` · ${p.count.toLocaleString("en-US")}`}
+      {p.last?.received_at && <div>Last drop {timeLabel(p.last.received_at)}{p.last.reason && ` · ${p.last.reason.replaceAll("_", " ")}`}</div>}
+      {p.last_verified_at && <div>Last verified {timeLabel(p.last_verified_at)}</div>}
+      <div>{p.action}</div>
     </li>)}</ul></div>}
   </section>;
 }

@@ -150,6 +150,35 @@ def test_worker_storage_policy_preserves_guards(tmp_path, policy, reason):
 
 # --- worker evidence: startup -------------------------------------------------
 
+def test_no_age_cutoff_skips_cold_sidecars_but_counts_bytes_and_rechecks_on_policy_change(tmp_path, monkeypatch):
+    old = legacy_capture(tmp_path, days_old=31)
+    start = (datetime.now(UTC)-timedelta(days=31)).isoformat()
+    old.with_suffix(".metadata.json").write_text(json.dumps({"started_at": start}))
+    policy = tmp_path / evidence.STORAGE_POLICY
+    policy.write_text(json.dumps({"max_bytes": 128 * 1024**3, "review_after_days": None}))
+    original = evidence.Inventory._start
+    reads = []
+
+    def track(self, path, info):
+        reads.append(path)
+        return original(self, path, info)
+
+    monkeypatch.setattr(evidence.Inventory, "_start", track)
+    cap = recording(tmp_path)
+    try:
+        assert not reads
+        assert cap.storage["evidence_bytes"] >= old.stat().st_size
+        assert cap.storage["estimated_capture_starts"] == 1
+        policy.write_text(json.dumps({"max_bytes": 128 * 1024**3, "review_after_days": 30}))
+        cap.next_policy_check = None
+        cap.append(update(1), datetime.now(UTC), [])
+        assert wait_for(lambda: cap.state == "storage_blocked")
+        assert cap.blocked_reason == "retention_review_due" and old in reads
+        assert cap.storage["oldest_capture_started_at"] == start
+    finally:
+        cap.close()
+
+
 def test_slow_older_captures_do_not_hold_a_new_capture_in_starting(tmp_path, monkeypatch):
     legacy_capture(tmp_path)
     entered, release = Event(), Event()
@@ -640,6 +669,41 @@ def test_recording_health_is_clean_when_every_recorder_is_current(tmp_path, monk
     assert result["problems"] == [] and result["recording_healthy"] is True
     assert result["worker_evidence"][0]["last_durable_at"] and result["disk"]["free_bytes"] > 0
     assert any("not that any recording is complete" in line for line in result["limitations"])
+
+
+@pytest.mark.parametrize("receipt", [None, "null", "[]", "{", '{"owner_hash":"other","state":"recording"}'])
+def test_missing_invalid_or_unowned_depth_receipt_is_not_healthy(tmp_path, monkeypatch, receipt):
+    from app.services.recording_health import report
+    health_environment(tmp_path, monkeypatch)
+    now = datetime.now(UTC)
+    publish_backup(tmp_path, now-timedelta(hours=1))
+    if receipt is not None:
+        path = tmp_path / "depth-recordings-v1" / "recording-health.json"
+        path.parent.mkdir(parents=True)
+        path.write_text(receipt)
+    result = report("owner", now=now)
+    assert result["depth_recorder"] == {"state": "not_reported"}
+    assert result["recording_healthy"] is False
+    assert "depth_recorder_status_unavailable" in {p["code"] for p in result["problems"]}
+
+
+def test_future_recorder_and_failed_archive_checks_cannot_report_healthy(tmp_path, monkeypatch):
+    from app.services import market_archive_events, recording_health
+    health_environment(tmp_path, monkeypatch)
+    now = datetime.now(UTC)
+    publish_backup(tmp_path, now-timedelta(hours=1))
+    publish_recorder_health(tmp_path, now+timedelta(hours=1))
+
+    def failed(*args):
+        raise OSError("private details")
+
+    monkeypatch.setattr(decisions, "health", failed)
+    monkeypatch.setattr(market_archive_events, "health", failed)
+    result = recording_health.report("owner", now=now)
+    assert result["depth_recorder"]["stale"] and not result["recording_healthy"]
+    assert {"depth_recorder_not_recording", "decision_archive_status_unavailable",
+            "broker_event_status_unavailable"} <= {p["code"] for p in result["problems"]}
+    assert "private details" not in str(result)
 
 
 def test_recording_diagnostics_keep_their_fields_in_the_log():

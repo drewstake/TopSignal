@@ -56,6 +56,14 @@ def resolve_topbot_contract(client: ProjectXClient) -> str:
     raise ValueError("No active MNQ contract could be selected unambiguously from ProjectX. Try again when market data is available.")
 
 
+def monitored_topbot(db: Session, *, user_id: str, account_id: int) -> BotConfig | None:
+    """Show the active configuration or the one prepare_topbot will reuse on Start."""
+    return (db.query(BotConfig)
+            .filter_by(user_id=user_id, account_id=account_id, strategy_type="topbot_adaptive")
+            .order_by(BotConfig.enabled.desc(), BotConfig.id)
+            .first())
+
+
 def prepare_topbot(
     db: Session, *, user_id: str, account_id: int, dry_run: bool, contract_id: str
 ) -> BotConfig:

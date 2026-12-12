@@ -4,6 +4,7 @@ import { createMemoryRouter, RouterProvider } from "react-router-dom";
 import { afterEach, expect, it, vi } from "vitest";
 import { router as appRouter } from "../../app/routes";
 import { requestJson, streamProjectXMarketDepth } from "../../lib/api";
+import { CaptureHealth } from "./CaptureHealth";
 
 vi.mock("../../lib/appShellApi", () => {
   const accounts = async () => [1, 2].map(id => ({
@@ -22,6 +23,20 @@ vi.mock("../bot/TopBotComparison", () => ({ TopBotComparison: () => <section>Exi
 vi.mock("../bot/TopBotResearchStatus", () => ({ TopBotResearchStatus: () => <section>Recording and research status</section> }));
 vi.mock("../../app/AccountAccess", () => ({ AccountAccess: ({ children }: { children: React.ReactNode }) => children }));
 afterEach(() => { cleanup(); vi.resetAllMocks(); window.localStorage.clear(); });
+
+it("separates independent depth health from dated worker losses and cache backup warnings", async () => {
+  vi.mocked(requestJson).mockResolvedValue({ as_of: "2026-12-12T14:00:00Z",
+    depth_recorder: { state: "recording", rejected_events: 0 }, problems: [
+      { code: "worker_evidence_events_dropped", count: 22561, last: { reason: "queue_event_limit",
+        received_at: "2026-12-10T16:00:40Z" }, action: "Inspect the capture." },
+      { code: "off_device_backup_stale", last_verified_at: "2026-11-04T20:52:13Z", action: "Check the backup." },
+    ] });
+  render(<CaptureHealth />);
+  expect(await screen.findByText("Recording")).toBeTruthy();
+  expect(screen.getByText("Independent depth gaps").nextElementSibling?.textContent).toBe("None reported");
+  expect(screen.getByText(/Last drop Dec 10.*queue event limit/)).toBeTruthy();
+  expect(screen.getByText(/Last verified Nov 4/)).toBeTruthy();
+});
 
 it("shows MNQ coverage for the selected account and recalculates decision windows", async () => {
   Element.prototype.scrollIntoView = vi.fn();

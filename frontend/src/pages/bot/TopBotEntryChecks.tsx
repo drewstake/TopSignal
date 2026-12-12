@@ -1,5 +1,6 @@
 import type { BotActivity } from "../../lib/types";
 import type { MonitorSnapshot } from "./useTopBotMonitor";
+import { latestBotRun } from "./botRunPresentation";
 import { priceLabel, timeLabel } from "./topBotPresentation";
 
 type Status = "passed" | "blocked" | "unknown" | "stale";
@@ -33,8 +34,7 @@ function stopDetail(guard: NonNullable<BotActivity["profit_guard"]>, account: En
 
 function evidence(activity: BotActivity | null | undefined, contractId: string) {
   const config = activity?.config;
-  const run = activity?.runs.filter(r => r.bot_config_id === config?.id && r.account_id === config.account_id)
-    .sort((a, b) => b.id - a.id)[0];
+  const run = latestBotRun(activity ?? null);
   const decision = activity?.decisions.filter(d => d.account_id === config?.account_id && d.bot_config_id === config.id
     && d.contract_id === contractId && d.bot_run_id === run?.id)
     .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at) || b.id - a.id)[0];
@@ -52,7 +52,10 @@ export function TopBotEntryChecks({ monitor, contractId, fresh, ready, qualified
   const monitoring = Boolean(activity && monitor && !monitor.error && recent(monitor.updatedAt, now));
   const pause = object(run?.raw_state?.instrument_pause);
   const sameEpisode = Boolean(episodeAt && snapshot.episode_at === episodeAt);
-  const current = monitoring && fresh && sameEpisode && recent(snapshot.checked_at, now);
+  const current = monitoring && monitor?.status.color === "green" && activity?.config.enabled
+    && run?.status === "running" && fresh && sameEpisode && recent(snapshot.checked_at, now);
+  const currentAttempt = monitoring && fresh && !!episodeAt && object(plan.depth_entry).episode_at === episodeAt;
+  const routing = activity?.config.execution_mode === "live" && run?.dry_run === false;
   const guard = activity?.profit_guard;
   const guardChecked = Boolean(monitoring && guard?.available && !guard.error && recent(guard.observed_at, now));
   const account = monitor?.stopAccount;
@@ -74,13 +77,13 @@ export function TopBotEntryChecks({ monitor, contractId, fresh, ready, qualified
       detail: monitoring ? run?.status === "running" && activity?.config.enabled ? "Run is enabled." : "Start or resume the bot to allow entries." : "Waiting for current bot status." },
     { id: "worker", label: "Worker health", status: !monitoring ? "unknown" : monitor?.status.color === "green" ? "passed" : "unknown",
       detail: monitor?.status.label || "Waiting for worker status." },
-    { id: "mode", label: "Broker execution mode", status: !monitoring ? "unknown" : activity?.config.execution_mode === "live" ? "passed" : "blocked",
-      detail: !monitoring ? "Waiting for current execution mode." : activity?.config.execution_mode === "live"
-        ? "Broker-routing mode selected; final entry checks still apply." : "Dry run: orders are not sent to the broker." },
+    { id: "mode", label: "Broker execution mode", status: !monitoring || !run ? "unknown" : routing ? "passed" : "blocked",
+      detail: !monitoring || !run ? "Waiting for current execution mode." : routing
+        ? "Broker-routing mode selected. Final entry checks still apply." : "Broker routing is not enabled for this run." },
     { id: "episode", label: "New signal episode", status: !monitoring || !fresh || !episodeAt ? "unknown"
       : run?.raw_state?.dom_episode_evaluated === episodeAt ? "blocked"
         : run?.raw_state && "dom_episode_evaluated" in run.raw_state ? "passed" : "unknown",
-      detail: run?.raw_state?.dom_episode_evaluated === episodeAt
+      detail: episodeAt && run?.raw_state?.dom_episode_evaluated === episodeAt
         ? "This episode was already evaluated. Waiting for a new qualifying episode."
         : "The worker evaluates each qualifying episode once. Checked against the last worker update." },
   ];
@@ -109,7 +112,7 @@ export function TopBotEntryChecks({ monitor, contractId, fresh, ready, qualified
     const block = object(value);
     if (typeof block.message === "string" && !checks.some(row => row.detail.includes(block.message as string))) {
       checks.push({ id: `rejection-${index}`, label: "Recorded rejection",
-        status: monitoring && fresh && object(plan.depth_entry).episode_at === episodeAt && recent(decision?.created_at, now) ? "blocked" : "stale",
+        status: currentAttempt && recent(decision?.created_at, now) ? "blocked" : "stale",
         detail: block.message });
     }
   });
@@ -117,7 +120,7 @@ export function TopBotEntryChecks({ monitor, contractId, fresh, ready, qualified
     && row.account_id === activity.config.account_id && row.bot_config_id === activity.config.id && row.bot_run_id === run?.id && row.contract_id === contractId);
   if (attempt) checks.push({ id: "attempt", label: "Order outcome", status:
     ["blocked", "rejected", "error"].includes(attempt.status)
-      ? monitoring && fresh && object(plan.depth_entry).episode_at === episodeAt && recent(attempt.updated_at, now) ? "blocked" : "stale" : "unknown",
+      ? currentAttempt && recent(attempt.updated_at, now) ? "blocked" : "stale" : "unknown",
     detail: `${attempt.status.replaceAll("_", " ")}${attempt.rejection_reason ? `: ${attempt.rejection_reason}` : ""} · ${timeLabel(attempt.updated_at)}` });
   return <section className="topbot-entry-checks" aria-label="Entry checks">
     <div className="topbot-section-heading"><h4>Entry checks</h4><span>Live depth · recorded broker checks</span></div>

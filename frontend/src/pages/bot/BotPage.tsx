@@ -61,8 +61,7 @@ export function BotPage() {
 function TopBotDashboard({ accountId, pending, unavailable, demoMode }: {
   accountId: number | null; pending: boolean; unavailable: boolean; demoMode: boolean;
 }) {
-  const [refreshToken, setRefreshToken] = useState(0);
-  const monitor = useTopBotMonitor(accountId, pending, unavailable, demoMode, refreshToken);
+  const monitor = useTopBotMonitor(accountId, pending, unavailable, demoMode);
   const reportAccount = demoMode || pending || unavailable ? null : accountId;
   const edge = useImbalanceReport(reportAccount);
   const [resolvedMarket, setResolvedMarket] = useState<BotChartMarket | null>(null);
@@ -106,7 +105,6 @@ function TopBotDashboard({ accountId, pending, unavailable, demoMode }: {
   if (strategyUnconfigured) waiting = "Waiting for entry, exit and risk rules.";
   else if (monitor.error) waiting = monitor.updatedAt ? "Showing the last confirmed account state." : "Waiting for an account status update.";
   else if (monitor.status.color === "green") waiting = "Waiting for the first recorded evaluation.";
-  const onChanged = () => setRefreshToken(value => value + 1);
   return <div className="topbot-dashboard" aria-label="Bot workspace">
     <header className="glance-panel">
       <dl className="glance-metrics">
@@ -128,7 +126,8 @@ function TopBotDashboard({ accountId, pending, unavailable, demoMode }: {
             <strong>{decision.action === "HOLD" ? "Hold" : decision.action}</strong> · {decision.reason}
           </> : waiting}</p>
         </div>
-        <BotRunControl accountId={reportAccount} bot={monitor.bot} activity={monitor.activity} demoMode={demoMode} onChanged={onChanged} />
+        <BotRunControl accountId={reportAccount} stopId={monitor.stopId} startBlock={monitor.startBlock}
+          demoMode={demoMode} onChanged={monitor.refreshStatus} />
       </div>
       {guard && (guard.trigger || guard.error || !guard.available) && <p role="alert" className="glance-warning">Daily trading guard · {guard.message || guard.error || guard.trigger?.replaceAll("_", " ") || "Unavailable"}</p>}
       {submissionWarning && <p className="glance-warning" role="alert">
@@ -164,7 +163,7 @@ function TopBotDashboard({ accountId, pending, unavailable, demoMode }: {
       <section aria-labelledby="bot-strategy-settings">
         <h2 id="bot-strategy-settings">Strategy settings</h2>
         {reportAccount != null && monitor.bot?.account_id === reportAccount && monitor.bot.strategy_params?.revision === "dom_contrarian_v1" &&
-          <OrderflowSettings key={monitor.bot.id} bot={monitor.bot} onChanged={onChanged} />}
+          <OrderflowSettings key={monitor.bot.id} bot={monitor.bot} onChanged={monitor.refreshStatus} />}
         <TopBotStrategyPanel accountId={accountId} bot={monitor.bot} versionLabels={edge.data?.version_labels} demoMode={demoMode || pending || unavailable} />
       </section>
       <section aria-labelledby="bot-evaluation-history">

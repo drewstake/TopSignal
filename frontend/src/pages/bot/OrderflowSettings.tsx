@@ -67,6 +67,9 @@ export function OrderflowSettings({ bot, onChanged }: { bot: BotConfig; onChange
         </label>
       </div>
       <p className="topbot-muted">TopBot checks the entry imbalance when it signals and again before sending the order. Size and bracket apply to new entries. Daily limits apply to this practice account’s current trading session.</p>
+      {current.strategy_params.exit_mode !== "fixed" && <p className="text-app-warning">
+        Saving any change selects a fixed stop and take-profit for future entries across sessions. Open trades keep their saved exits.
+      </p>}
       <button className="topbot-run-button" type="submit" disabled={!draft || busy}>{busy ? "Saving…" : "Save settings"}</button>
       {draft && <button className="topbot-run-button" type="button" disabled={busy} onClick={() => { setDraft(null); setMessage(""); }}>Discard edits</button>}
       {message && <span className="topbot-muted" role="status"> {message}</span>}

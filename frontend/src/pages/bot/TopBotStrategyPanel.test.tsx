@@ -1,9 +1,9 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { botsApi } from "../../lib/api";
 import { BotRunControl, TopBotStrategyPanel, type TopBotStatistics } from "./TopBotStrategyPanel";
-import type { BotActivity, BotConfig } from "../../lib/types";
+import type { BotConfig, BotEvaluation, BotRun } from "../../lib/types";
 vi.mock("./usePageVisibility", () => ({ usePageVisibility: () => true }));
 const fixedFuture = { exit_mode: "fixed" as const, take_profit_points: 25, initial_stop_points: 25, trail_activation_points: null,
   trail_points: null, persistent: false, fixed_bracket_session: "2026-11-04", bot_enabled: true, source: "Bot configuration" };
@@ -99,26 +99,62 @@ it("ignores a statistics response for a different account", async () => {
   render(<TopBotStrategyPanel accountId={123} bot={null} demoMode={false} />);
   expect(await screen.findByText(/Statistics unavailable/)).toBeTruthy();
   expect(screen.queryByText("$777.00")).toBeNull();
+  expect(screen.queryByText(/No strategy fills/)).toBeNull();
+});
+it("cancels stuck statistics and rechecks the saved bracket after a settings change", async () => {
+  vi.useFakeTimers();
+  try {
+    const fetch = vi.mocked(botsApi.getTopBotStatistics).mockReturnValueOnce(new Promise(() => {}));
+    const bot = { id: 10, updated_at: "2026-12-10T15:00:00Z" } as BotConfig;
+    const view = render(<TopBotStrategyPanel bot={bot} accountId={123} demoMode={false} />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+    expect(fetch.mock.calls[0][1]?.signal?.aborted).toBe(true);
+    expect(screen.getByText(/Statistics unavailable/)).toBeTruthy();
+    await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+    expect(screen.getByText("$23.56")).toBeTruthy();
+    fetch.mockResolvedValue({ ...stats, exit_settings: { ...stats.exit_settings!, future_entries: trailingFuture } });
+    await act(async () => view.rerender(<TopBotStrategyPanel bot={{ ...bot, updated_at: "2026-12-10T15:01:00Z" }}
+      accountId={123} demoMode={false} />));
+    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(screen.getByText(/New entries: Initial stop/)).toBeTruthy();
+  } finally { vi.useRealTimers(); }
 });
 it("starts broker practice routing for the selected account, not dry run", async () => {
-  const start = vi.spyOn(botsApi, "startTopBot").mockResolvedValue({} as never);
+  const start = vi.spyOn(botsApi, "startTopBot").mockResolvedValue({ config: { id: 44, enabled: true, account_id: 123 },
+    run: { bot_config_id: 44, account_id: 123, status: "running", dry_run: false } } as BotEvaluation);
   const changed = vi.fn();
-  render(<BotRunControl accountId={123} bot={null} activity={null} demoMode={false} onChanged={changed} />);
+  render(<BotRunControl accountId={123} stopId={null} startBlock={null} demoMode={false} onChanged={changed} />);
   fireEvent.click(screen.getByRole("button", { name: "Start practice bot" }));
   await waitFor(() => expect(start).toHaveBeenCalledWith(123, false));
-  await waitFor(() => expect(changed).toHaveBeenCalledOnce());
+  await waitFor(() => expect(changed).toHaveBeenCalledWith(44));
 });
 it("stops entries using the exact bot and explains protection remains", async () => {
-  const stop = vi.spyOn(botsApi, "stop").mockResolvedValue({} as never);
-  render(<BotRunControl accountId={123} bot={{ id: 44, enabled: true } as BotConfig}
-    activity={{ runs: [{ status: "running" }] } as BotActivity} demoMode={false} onChanged={() => {}} />);
+  const stop = vi.spyOn(botsApi, "stop").mockResolvedValue({ bot_config_id: 44, account_id: 123, status: "blocked" } as BotRun);
+  const changed = vi.fn();
+  render(<BotRunControl accountId={123} stopId={44} startBlock="Offline" demoMode={false} onChanged={changed} />);
   fireEvent.click(screen.getByRole("button", { name: "Stop new entries" }));
   await waitFor(() => expect(stop).toHaveBeenCalledWith(44));
   expect(screen.getByTitle(/Stopping entries keeps protection/)).toBeTruthy();
+  expect(changed).toHaveBeenCalledWith(null);
+});
+it("lets Stop supersede an in-flight Start after polling confirms the run", async () => {
+  let resolve!: (value: BotEvaluation) => void;
+  vi.spyOn(botsApi, "startTopBot").mockReturnValue(new Promise(done => { resolve = done; }));
+  const run = { bot_config_id: 44, account_id: 123, status: "running", dry_run: false } as BotRun;
+  vi.spyOn(botsApi, "stop").mockResolvedValue({ ...run, status: "stopped" });
+  const changed = vi.fn();
+  const props = { accountId: 123, startBlock: null, demoMode: false, onChanged: changed };
+  const view = render(<BotRunControl {...props} stopId={null} />);
+  fireEvent.click(screen.getByRole("button", { name: "Start practice bot" }));
+  view.rerender(<BotRunControl {...props} stopId={44} />);
+  fireEvent.click(screen.getByRole("button", { name: "Stop new entries" }));
+  await waitFor(() => expect(changed).toHaveBeenCalledWith(null));
+  await act(async () => resolve({ config: { id: 44, enabled: true, account_id: 123 }, run } as BotEvaluation));
+  expect(changed).toHaveBeenCalledTimes(1);
 });
 it("never routes orders or fetches practice stats in demo mode", () => {
   const start = vi.spyOn(botsApi, "startTopBot");
-  render(<BotRunControl accountId={123} bot={null} activity={null} demoMode onChanged={() => {}} />);
+  render(<BotRunControl accountId={123} stopId={null} startBlock={null} demoMode onChanged={() => {}} />);
   fireEvent.click(screen.getByRole("button", { name: "Start practice bot" }));
   expect(start).not.toHaveBeenCalled();
   expect(botsApi.getTopBotStatistics).not.toHaveBeenCalled();

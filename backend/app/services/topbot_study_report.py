@@ -69,13 +69,12 @@ def _rows(db, owner, account, limit=5000):
 
 def exit_settings(db, owner, account, items, now=None):
     """Settings for future entries (resolved like the entry path) versus each open trade's saved protection."""
-    from ..models import BotConfig
+    from .topbot import monitored_topbot
     from .topbot_strategy import exit_mode, selected
     from .topbot_runner import runner_plan
     from .topbot_session import RUNNER_CLOSE, runner_open_time
     now = now or datetime.now(timezone.utc)
-    config = db.query(BotConfig).filter_by(user_id=owner, account_id=account,
-               strategy_type="topbot_adaptive").order_by(BotConfig.id.desc()).first()
+    config = monitored_topbot(db, user_id=owner, account_id=account)
     future = None
     if config is not None and selected(config.strategy_params):
         params = config.strategy_params or {}
@@ -429,12 +428,11 @@ def research_status(db, owner, account):
     from .topbot_study_worker import account_activity
     from .topbot_replay_index import mirror_status
     from .market_archive import backup_status
-    from ..models import BotConfig
+    from .topbot import monitored_topbot
     now = datetime.now(timezone.utc)
     rows = _rows(db, owner, account, limit=1000)
     items = [statistics_item(row) for row in rows[:1000]]
-    config = db.query(BotConfig).filter_by(user_id=owner, account_id=account,
-               strategy_type="topbot_adaptive").order_by(BotConfig.id.desc()).first()
+    config = monitored_topbot(db, user_id=owner, account_id=account)
     contract = config.contract_id if config else None
     db.rollback()
     activity = account_activity(owner, account)

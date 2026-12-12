@@ -92,6 +92,21 @@ it("shows consumed episodes, stopped runs, and dry runs as blockers", () => {
   for (const label of ["New signal episode", "Bot running", "Broker execution mode"]) {
     expect(row(label).getByText("Blocking")).toBeTruthy();
   }
+  expect(row("Entry cooldown").getByText("Stale")).toBeTruthy();
+});
+
+it("uses the newest start time and never labels a missing episode as consumed", () => {
+  const state = monitor();
+  const run = state.activity!.runs[0];
+  run.started_at = at;
+  run.dry_run = true;
+  state.activity!.runs.push({ ...run, id: 7, status: "stopped", started_at: episode });
+  render(<TopBotEntryChecks {...props} episodeAt={null} monitor={state} />);
+  expect(row("Bot running").getByText("Passing")).toBeTruthy();
+  expect(row("Broker execution mode").getByText("Blocking")).toBeTruthy();
+  expect(row("New signal episode").getByText("Not checked")).toBeTruthy();
+  expect(screen.queryByText(/already evaluated/)).toBeNull();
+  expect(row("Entry cooldown").getByText("Stale")).toBeTruthy();
 });
 
 it("does not display future-dated checks as current passes", () => {

@@ -98,6 +98,26 @@ def test_preset_is_mnq_only_and_reused_with_code_defaults(db):
     assert db.query(BotConfig).count() == 1
 
 
+def test_multiple_saved_configs_show_the_active_or_next_start_settings(db):
+    from app.services.topbot import monitored_topbot
+    from app.services.topbot_study_report import exit_settings
+
+    contract = "CON.F.US.MNQ.Z26"
+    first = prepare_topbot(db, user_id=USER, account_id=101, dry_run=True, contract_id=contract)
+    other = BotConfig(user_id=USER, account_id=101, name="Second", contract_id=contract,
+                      strategy_type="topbot_adaptive", enabled=True,
+                      strategy_params={**first.strategy_params, "exit_mode": "fixed", "take_profit_points": 35})
+    db.add(other)
+    db.commit()
+    assert monitored_topbot(db, user_id=USER, account_id=101) is other
+    assert exit_settings(db, USER, 101, [])["future_entries"]["take_profit_points"] == 35
+    other.enabled = False
+    db.commit()
+    assert monitored_topbot(db, user_id=USER, account_id=101) is first
+    assert exit_settings(db, USER, 101, [])["future_entries"]["exit_mode"] == "trailing"
+    assert prepare_topbot(db, user_id=USER, account_id=101, dry_run=True, contract_id=contract) is first
+
+
 def test_restart_preference_survives_new_run_preparation(db):
     config = prepare_topbot(db, user_id=USER, account_id=101, dry_run=True, contract_id="CON.F.US.MNQ.U26")
     config.strategy_params = {**config.strategy_params, "practice_auto_resume": True}
