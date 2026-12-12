@@ -38,6 +38,17 @@ it("separates independent depth health from dated worker losses and cache backup
   expect(screen.getByText(/Last verified Nov 4/)).toBeTruthy();
 });
 
+it("labels the old contract's last quote separately from study progress after a rollover", async () => {
+  vi.mocked(requestJson).mockResolvedValue({ as_of: "2026-12-12T14:00:00Z",
+    depth_recorder: { state: "recording" }, independent_studies: [
+      { account: 1, contract_id: "CON.F.US.MNQ.Z26", state: "scheduled_closure", last_processed_at: null,
+        last_raw_at: "2026-12-11T22:00:00Z", last_raw_source: "sealed_before_roll" },
+    ], problems: [{ code: "independent_study_contract_mismatch", action: "The raw recorder is on CON.F.US.MNQ.H27." }] });
+  render(<CaptureHealth />);
+  expect(await screen.findByText(/Z26.*Last raw event before rollover Dec 11.*Last processed unavailable/)).toBeTruthy();
+  expect(screen.getByText(/raw recorder is on CON.F.US.MNQ.H27/)).toBeTruthy();
+});
+
 it("shows MNQ coverage for the selected account and recalculates decision windows", async () => {
   Element.prototype.scrollIntoView = vi.fn();
   vi.mocked(requestJson).mockImplementation(async (path, options) => {

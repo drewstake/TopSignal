@@ -626,6 +626,95 @@ def publish_backup(tmp_path, verified_at):
     path.write_text(json.dumps(dict(status="verified", last_verified_at=verified_at.isoformat())))
 
 
+def test_closed_study_rejects_invalid_scope_and_future_watermarks(tmp_path, monkeypatch):
+    from app.services.probabilistic_shadow import scope_hash
+    from app.services.recording_health import report
+    health_environment(tmp_path, monkeypatch)
+    now = datetime(2026, 12, 12, 15, tzinfo=UTC)
+    publish_backup(tmp_path, now)
+    publish_recorder_health(tmp_path, now)
+    raw_path = tmp_path / "raw.json"
+    monkeypatch.setenv("TOPSIGNAL_DEPTH_RECORDER_STATUS", str(raw_path))
+    folder = tmp_path / "imbalance-study-v1" / scope_hash("owner") / "123"
+    folder.mkdir(parents=True)
+    path = folder / "scope.json"
+    path.write_text(json.dumps(dict(account=123, contract=[])))
+    assert "independent_study_scope_unavailable" in {p["code"] for p in report("owner", now=now)["problems"]}
+    path.write_text(json.dumps(dict(account=123, contract=CONTRACT)))
+    future = now + timedelta(days=1)
+    (folder / "independent.json").write_text(json.dumps(dict(
+        contract=CONTRACT, at=now.isoformat(), state="listening", through=future.timestamp())))
+    assert "independent_study_raw_unavailable" in {p["code"] for p in report("owner", now=now)["problems"]}
+    raw_path.write_text(json.dumps(dict(contract_id=CONTRACT, recording=dict(last_depth_at=future.isoformat()))))
+    sample, = report("owner", now=now)["independent_studies"]
+    assert sample["last_processed_at"] is None and sample["last_raw_at"] is None
+
+
+@pytest.mark.parametrize("fault", [None, "different_owner", "missing_roll", "wrong_target", "gap",
+                                   "bad_checksum", "stale_close", "stale_recorder", "different_process",
+                                   "session_open", "damaged_status", "waiting"])
+def test_study_rollover_requires_verified_same_contract_evidence(tmp_path, monkeypatch, fault):
+    from app.services.probabilistic_shadow import scope_hash
+    from app.services.recording_health import report
+    from tools.depth_recording import SegmentRecorder
+    health_environment(tmp_path, monkeypatch)
+    owner = scope_hash("owner")
+    now = datetime(2026, 12, 12, 15, tzinfo=UTC)
+    if fault == "session_open":
+        now += timedelta(days=2)
+    started = "2026-12-10T15:59:00+00:00"
+    close = "2026-12-11T22:00:00+00:00" if fault != "stale_close" else "2026-12-10T22:00:00+00:00"
+    current = "CON.F.US.MNQ.H27"
+    root = tmp_path / "depth-recordings-v1"
+    recorder = SegmentRecorder(root, scope_hash("other") if fault == "different_owner" else owner)
+    recorder.append(CONTRACT, "quote", {"bid": 20000}, received_at=close)
+    recorder.seal()
+    recorder.append(CONTRACT, "disconnect", {}, received_at="2026-12-11T22:01:49+00:00")
+    recorder.seal()
+    if fault != "missing_roll":
+        recorder.append(CONTRACT, "roll", {"next_contract": CONTRACT if fault == "wrong_target" else current},
+                        received_at="2026-12-11T22:01:50+00:00")
+    recorder.append(current, "depth", {}, received_at="2026-12-11T22:01:51+00:00")
+    recorder.close()
+    run = root / started[:10] / recorder.run_id
+    run.parent.mkdir(exist_ok=True)
+    if recorder.path != run:
+        recorder.path.rename(run)
+    if fault == "gap":
+        (run / "00000001.segment.json").unlink()
+    if fault == "bad_checksum":
+        (run / "00000000.ndjson.gz").write_bytes(b"damaged")
+    publish_backup(tmp_path, now)
+    (root / "recording-health.json").write_text(json.dumps(dict(
+        at=now.isoformat(), owner_hash=owner, state="recording", pid=42, started_at=started)))
+    raw_path = tmp_path / "status.json"
+    monkeypatch.setenv("TOPSIGNAL_DEPTH_RECORDER_STATUS", str(raw_path))
+    raw_path.write_text(json.dumps(dict(
+        contract_id=current, state="recording", at=started if fault == "stale_recorder" else now.isoformat(),
+        started_at=started, recording=recorder.status(), data_live=False, pid=43 if fault == "different_process" else 42)))
+    folder = tmp_path / "imbalance-study-v1" / owner / "123"
+    folder.mkdir(parents=True)
+    (folder / "scope.json").write_text(json.dumps(dict(account=123, config=40, contract=CONTRACT)))
+    heartbeat = dict(at=now.isoformat(), contract=CONTRACT, state="waiting" if fault == "waiting" else "listening")
+    (folder / "independent.json").write_bytes(b"\0"*126 if fault == "damaged_status" else json.dumps(heartbeat).encode())
+    result = report("owner", now=now)
+    sample, = result["independent_studies"]
+    codes = {p["code"] for p in result["problems"]}
+    assert not result["recording_healthy"] and "independent_study_contract_mismatch" in codes
+    assert sample["state"] == ("raw_feed_stale" if fault == "session_open" else "scheduled_closure")
+    assert sample["last_processed_at"] is None
+    assert sample["helper_fresh"] == (fault not in {"damaged_status", "waiting"})
+    assert ("independent_study_status_unavailable" in codes) == (not sample["helper_fresh"])
+    if fault in {None, "damaged_status", "waiting"}:
+        assert sample["last_raw_at"] == close and sample["last_raw_source"] == "sealed_before_roll"
+    else:
+        assert sample["last_raw_at"] is None
+    if fault is None:
+        # A cached result cannot mask replacement of the underlying sealed file.
+        (run / "00000000.ndjson.gz").write_bytes(b"damaged")
+        assert report("owner", now=now)["independent_studies"][0]["last_raw_at"] is None
+
+
 def test_trading_can_be_healthy_while_recording_is_reported_unhealthy(tmp_path, monkeypatch):
     from app.services.recording_health import report
     feed, state = health_environment(tmp_path, monkeypatch)

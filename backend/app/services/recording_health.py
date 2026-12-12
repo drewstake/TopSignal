@@ -6,9 +6,12 @@ Every figure is an observation of this process and the local files it names;
 it does not certify that any recording is complete.
 """
 from datetime import datetime, timezone
+from functools import lru_cache
 import json
 import os
+import re
 import shutil
+import zlib
 from pathlib import Path
 from threading import Lock
 
@@ -99,7 +102,7 @@ def _receipt(path):
         with path.open('rb') as stream:
             data = json.loads(stream.read(65537))
             return data if isinstance(data, dict) else {}
-    except (ValueError, OSError):
+    except (ValueError, OSError, RecursionError):
         return {}
 
 
@@ -115,7 +118,9 @@ class StudyWatch:
         last_raw = detail.get('last_depth_at') if same else None
         through = processed.get('through') if processed.get('contract') == contract else None
         try:
-            stamp = datetime.fromtimestamp(through, timezone.utc) if through is not None else None
+            stamp = datetime.fromtimestamp(through, timezone.utc) if type(through) in (float, int) else None
+            if stamp and stamp > now:
+                stamp = None
         except (TypeError, ValueError, OverflowError, OSError):
             stamp = None
         receipt_age = _age(raw.get('at'), now)
@@ -131,13 +136,17 @@ class StudyWatch:
             market_count = sum(counts.get(kind, 0) for kind in ('depth', 'trade', 'quote')) if valid_counts else 0
             run = detail.get('run_id') if valid_counts else None
             prior = self.raw_cursors.get(key)
+            if not isinstance(last_raw, str):
+                last_raw = None
             if same and run and prior and prior[0] == run:
                 if total > prior[1] and total-prior[1] == market_count-prior[2]:
                     last_raw = detail.get('last_event_at') or last_raw
                 elif total >= prior[1] and prior[3]:
                     last_raw = max(filter(None, (last_raw, prior[3])))
-            self.raw_cursors[key] = (run, total, market_count, last_raw)
             age = _age(last_raw, now)
+            if age is None or age < 0:
+                last_raw = None
+            self.raw_cursors[key] = (run, total, market_count, last_raw)
             if not contract:
                 state = 'scope_unknown'
             elif not futures_session_is_open(now, symbol=contract):
@@ -149,8 +158,6 @@ class StudyWatch:
             else:
                 tick = now.timestamp() - age
                 previous = self.samples.get(key)
-                if stamp and stamp > now:
-                    stamp = None
                 previous_mark = previous[2] if previous else None
                 mark = stamp.timestamp() if stamp else None
                 restarted = previous is None or not 0 <= tick-previous[1] <= RECORDER_STALE_SECONDS
@@ -166,11 +173,72 @@ class StudyWatch:
                 self.samples.pop(key, None)
         heartbeat_age = _age(processed.get('at'), now)
         return dict(contract_id=contract, state=state, last_raw_at=last_raw,
-                    helper_fresh=processed.get('contract') == contract and heartbeat_age is not None and 0 <= heartbeat_age <= 90,
+                    helper_fresh=(processed.get('contract') == contract and processed.get('state') == 'listening'
+                                  and heartbeat_age is not None and 0 <= heartbeat_age <= 90),
                     last_processed_at=stamp.isoformat() if stamp else None)
 
 
 _study_watch = StudyWatch()
+
+
+@lru_cache(maxsize=96)
+def _roll_segment(marker, root, manifest_items, file_identity, contract, current, rolled):
+    """Cache only the compact result for an immutable segment and its verified file identity."""
+    from tools.read_depth_history import verified_rows
+    rows = verified_rows(marker, dict(manifest_items), root, raw_events=True)
+    for row in reversed(rows):
+        if row['kind'] == 'roll':
+            if rolled or row['payload']['next_contract'] != current:
+                raise ValueError('Unexpected contract roll')
+            rolled = True
+        if row['contract_id'] != (contract if rolled else current) or row['source'] != 'projectx':
+            raise ValueError('Wrong market scope')
+        if rolled and row['kind'] in ('depth', 'quote', 'trade'):
+            return rolled, row['received_at']
+    return rolled, None
+
+
+def _sealed_before_roll(root, owner_hash, contract, raw, depth, now):
+    """Find the last market receipt for the study in the current recorder's sealed tail."""
+    from tools.read_depth_history import child_signature, read_manifest, session_bounds, timestamp
+    try:
+        detail = raw['recording']
+        run = detail['run_id']
+        count = detail['sealed_segments']
+        started = timestamp(raw['started_at'])
+        if (depth['stale'] or depth['state'] != 'recording' or raw['state'] != 'recording'
+                or depth['pid'] != raw['pid'] or depth['started_at'] != raw['started_at']
+                or raw['data_live'] is not False or detail['counts']['roll'] != 1
+                or not 0 <= (now - timestamp(raw['at'])).total_seconds() <= RECORDER_STALE_SECONDS
+                or not re.fullmatch('[0-9a-f]{32}', run) or not 0 < count <= 100_000_000):
+            return None
+        folder = root / started.date().isoformat() / run
+        limit = 16 * 1024**2
+        last_index = detail['durable_event_index']
+        rolled = False
+        for index in range(count-1, max(-1, count-65), -1):
+            marker = folder / f'{index:08d}.segment.json'
+            m = read_manifest(marker, root)
+            limit -= m['uncompressed_bytes']
+            if (limit < 0 or m['schema'] != 'mnq-depth-segment-v1' or m['file'] != f'{index:08d}.ndjson.gz'
+                    or m['owner_hash'] != owner_hash or m['capture_id'] != run or m['source'] != 'projectx'
+                    or m['data_live'] is not False or m['synthetic'] is not False
+                    or m['last_index'] != last_index or m['events'] < 1):
+                return None
+            identity = tuple(child_signature(folder / m['file'], folder))
+            rolled, value = _roll_segment(marker, root, tuple(m.items()), identity, contract, raw['contract_id'], rolled)
+            if value:
+                # Only the latest regular close qualifies. Never bridge a missed open session.
+                received = timestamp(value)
+                _, close = session_bounds(now)
+                if (started <= received <= timestamp(raw['at'])
+                        and abs((close - received).total_seconds()) <= RECORDER_STALE_SECONDS):
+                    return value
+                return None
+            last_index = m['first_index'] - 1
+    except (OSError, ValueError, TypeError, KeyError, OverflowError, EOFError, RecursionError, zlib.error):
+        return None
+    return None
 
 
 def _study_status(owner, root, now, depth, problems):
@@ -183,10 +251,28 @@ def _study_status(owner, root, now, depth, problems):
     result = []
     for path in folder.glob('*/scope.json'):
         scope = _receipt(path)
-        if str(scope.get('account')) != path.parent.name:
+        if (str(scope.get('account')) != path.parent.name or not isinstance(scope.get('contract'), str)
+                or not scope['contract']):
+            problems.append(dict(code='independent_study_scope_unavailable',
+                                 action='Check the account and contract registration for the independent study.'))
             continue
         sample = _study_watch.check((owner, scope['account']), scope.get('contract'), raw,
                                     _receipt(path.with_name('independent.json')), now)
+        contract = sample['contract_id']
+        current = raw.get('contract_id')
+        if contract and current and contract != current:
+            problems.append(dict(code='independent_study_contract_mismatch', contract_id=contract,
+                                 action=f'The raw recorder is on {current}. Review the study and bot contract before the next session.'))
+            if sample['state'] == 'scheduled_closure':
+                last = _sealed_before_roll(root / 'depth-recordings-v1', folder.name, contract, raw, depth, now)
+                if last:
+                    sample.update(last_raw_at=last, last_raw_source='sealed_before_roll')
+        elif sample['state'] == 'raw_feed_stale' or not current:
+            problems.append(dict(code='independent_study_raw_unavailable', contract_id=contract,
+                                 action='Check the raw market feed and recorder status for this study.'))
+        if not sample['helper_fresh']:
+            problems.append(dict(code='independent_study_status_unavailable', contract_id=contract,
+                                 action='Check the study task. There is no recent listening heartbeat for this contract.'))
         result.append(dict(account=scope['account'], config=scope.get('config'), **sample))
         if sample['state'] == 'study_stalled':
             problems.append(dict(code='independent_study_stalled', contract_id=sample['contract_id'],

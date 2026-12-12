@@ -146,6 +146,15 @@ stale raw receipts and the reconnect interval have separate statuses. Only proce
 events advance the watermark. Full release verification records study freshness alongside
 recorder continuity.
 
+The raw recorder can roll to the next MNQ contract while a study stays on its
+configured contract. Recorders warns about this mismatch in both open and closed
+sessions. At a scheduled close it can show the old contract's last market event
+within one minute of the most recent regular close. This requires a continuous,
+verified tail of the current owner's capture with the explicit roll to the new
+contract. The read is limited to 64 sealed segments and 16 MiB uncompressed.
+That historical timestamp never advances study progress or establishes a live feed.
+The study must still publish a matching listening heartbeat within 90 seconds.
+
 On November 19 the independent receipt stopped at 19:06:24 ET with `OperationalError`.
 The host task and worker reader continued. The error receipt omitted the SQLite subcode.
 A second busy writer during boundary cleanup could terminate the independent thread after
