@@ -40,6 +40,7 @@ from .services.bot_service import (
 from .services.bot_provider_health import BotProviderHealth, provider_health_message
 from .services.projectx_client import PROJECTX_ERROR_NETWORK, ProjectXClient
 from .services.projectx_streaming_runtime import StreamingRuntime, create_streaming_runtime
+from .services.topbot_rollover import DeliveryMonitor, RollTarget
 from .services.trading_day import (
     futures_session_is_open,
     trading_day_bounds_utc,
@@ -224,6 +225,7 @@ class BotWorkerRuntime:
         self._retry_not_before_by_run: dict[int, float] = {}
         self._retry_failures_by_run: dict[int, int] = {}
         self._blocked_episodes: dict[int, str] = {}
+        self._delivery_monitors: dict[int, DeliveryMonitor] = {}
         self._provider_retry_not_before_by_user: dict[str, float] = {}
         self._provider_retry_failures_by_user: dict[str, int] = {}
         self._reconcile_retry_not_before = 0.0
@@ -467,6 +469,7 @@ class BotWorkerRuntime:
                 ).distinct().all()
             }
         active_run_ids = set(run_ids)
+        self._delivery_monitors = {k: v for k, v in self._delivery_monitors.items() if k in active_run_ids}
         self._blocked_episodes = {k: v for k, v in self._blocked_episodes.items() if k in active_run_ids}
         self._retry_not_before_by_run = {
             run_id: retry_at
@@ -765,6 +768,13 @@ class BotWorkerRuntime:
             dom_run = str(config.strategy_type) == "topbot_adaptive" and dom_selected(config.strategy_params)
             profit_guard_live = dom_run and not bool(run.dry_run)
             dom_params = dict(config.strategy_params or {})
+            roll_target = None
+            if profit_guard_live and dom_params.get("auto_roll_mnq") is True:
+                from .services.bot_service import _bot_config_evaluation_snapshot
+                roll_target = RollTarget(run_id, config_id, user_id, account_id, archive_contract,
+                                         _bot_config_evaluation_snapshot(config))
+            else:
+                self._delivery_monitors.pop(run_id, None)
             trading_hours = (config.trading_start_time, config.trading_end_time)
             last_dom_episode = state.get("dom_episode_evaluated")
             resume_pending = state.get("practice_auto_resume_pending") is True
@@ -815,6 +825,20 @@ class BotWorkerRuntime:
                         logger.error("topbot_profit_guard_storage_unavailable", extra={"bot_run_id": run_id})
                     logger.warning("topbot_profit_guard_unavailable", extra={"bot_run_id": run_id})
                     return {"evaluated": False, "provider_ok": False}
+                if roll_target and not guard.get("has_open_position"):
+                    monitor = self._delivery_monitors.setdefault(run_id, DeliveryMonitor())
+                    token = BotWorkerLeaseToken(
+                        lease_name=_LEASE_NAME, owner_id=self.owner_id,
+                        lease_ttl_seconds=self.settings.lease_ttl_seconds,
+                        mutation_allowed=lambda: (not self._shutdown_requested.is_set()
+                                                  and self.snapshot().owns_lease
+                                                  and _background_live_execution_enabled()),
+                    )
+                    if not monitor.entry_ready(roll_target, client, self.session_factory, token,
+                                               lambda r, c: _run_disarm_reason(r, c) is None):
+                        if monitor.status == "rolled":
+                            self._blocked_episodes.pop(run_id, None)
+                        return {"evaluated": False, "provider_ok": provider_ok}
                 if guard["trigger"]:
                     try:
                         self._observe_daily_block(run_id, user_id, archive_contract, dom_params,
@@ -840,6 +864,11 @@ class BotWorkerRuntime:
             # arrive during that work; compare their age with the clock read
             # under the feed lock, not with the earlier scheduling timestamp.
             depth = feed.snapshot(user_id, archive_contract)
+            roll = state.get("mnq_rollover")
+            if roll and roll["contract_id"] == archive_contract and depth.get("episode_at"):
+                # A shared book might already have an episode from before this roll.
+                if datetime.fromisoformat(depth["episode_at"]) <= datetime.fromisoformat(roll["at"]):
+                    return {"evaluated": False, "provider_ok": provider_ok}
             # Record each qualifying episode once. Idle decisions retain the
             # existing candle cadence rather than writing depth ticks to SQL.
             evaluation_due = evaluation_due or bool(depth.get("ready") and depth.get("episode_at")
@@ -859,6 +888,8 @@ class BotWorkerRuntime:
             if row is None:
                 return {"evaluated": False, "provider_ok": provider_ok}
             current_run, current_config = row
+            if roll_target and _bot_config_evaluation_snapshot(current_config) != roll_target.version:
+                return {"evaluated": False, "provider_ok": provider_ok}
             invalid_reason = _run_disarm_reason(current_run, current_config)
             if invalid_reason is not None:
                 return {"evaluated": False, "provider_ok": provider_ok}

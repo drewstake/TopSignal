@@ -5,6 +5,29 @@ import type { BotConfig } from "../../lib/types";
 import { botsApi } from "../../lib/api";
 import { OrderflowSettings } from "./OrderflowSettings";
 
+it("saves automatic rollover independently without resubmitting trade settings", async () => {
+  const bot = { id: 40, contract_id: "CON.F.US.MNQ.H27", order_size: 1, max_daily_loss: 500,
+    updated_at: "2026-12-14T15:00:00Z", strategy_params: { exit_mode: "trailing" } } as BotConfig;
+  const onChanged = vi.fn();
+  const save = vi.spyOn(botsApi, "saveOrderflowSettings").mockResolvedValue({
+    ...bot, updated_at: "2026-12-14T15:01:00Z", strategy_params: { ...bot.strategy_params, auto_roll_mnq: true },
+  });
+  const view = render(<OrderflowSettings bot={bot} onChanged={onChanged} />);
+  const toggle = screen.getByRole<HTMLInputElement>("checkbox", { name: "Automatic MNQ rollover" });
+  expect(toggle.checked).toBe(false);
+  expect(screen.getByText(/Current contract H27/)).toBeTruthy();
+  fireEvent.click(toggle);
+  await waitFor(() => expect(onChanged).toHaveBeenCalledOnce());
+  expect(save).toHaveBeenCalledWith(40, { auto_roll_mnq: true, expected_updated_at: bot.updated_at });
+  expect(toggle.checked).toBe(true);
+  save.mockRejectedValueOnce(new Error("Settings changed"));
+  fireEvent.click(toggle);
+  expect((await screen.findByRole("alert")).textContent).toBe("Settings changed");
+  expect(toggle.checked).toBe(true);
+  view.unmount();
+  save.mockRestore();
+});
+
 it("keeps unsaved edits through polling and saves the entry threshold and fixed bracket", async () => {
   const bot = { id: 40, order_size: 2, max_daily_loss: 800, updated_at: "2026-11-19T10:00:00Z",
     strategy_params: { daily_pnl_limit: 800, imbalance_direction: "following" } } as BotConfig;
@@ -16,6 +39,7 @@ it("keeps unsaved edits through polling and saves the entry threshold and fixed 
   fireEvent.change(screen.getByLabelText("Take-profit (points)"), { target: { value: "37.5" } });
   fireEvent.change(screen.getByLabelText("Minimum entry imbalance (%)"), { target: { value: "20" } });
   view.rerender(<OrderflowSettings bot={{ ...bot }} onChanged={onChanged} />);
+  expect(screen.getByRole<HTMLInputElement>("checkbox").disabled).toBe(true);
   expect(save).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole("button", { name: "Save settings" }));
   await waitFor(() => expect(onChanged).toHaveBeenCalledOnce());

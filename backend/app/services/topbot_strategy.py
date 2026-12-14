@@ -68,6 +68,11 @@ def normalize_params(params=None):
     if not isinstance(auto_resume, bool):
         raise ValueError("Invalid practice_auto_resume")
     result["practice_auto_resume"] = auto_resume
+    auto_roll = (params or {}).get("auto_roll_mnq", False)
+    if type(auto_roll) is not bool:
+        raise ValueError("Invalid auto_roll_mnq")
+    if auto_roll:
+        result["auto_roll_mnq"] = True
     entry_limit = (params or {}).get("daily_entry_limit_enabled", True)
     if not isinstance(entry_limit, bool):
         raise ValueError("Invalid daily_entry_limit_enabled")

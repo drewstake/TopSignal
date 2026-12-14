@@ -89,6 +89,7 @@ from .bot_schemas import (
     BotConfigListOut,
     BotConfigOut,
     BotConfigUpdateIn,
+    MnqRolloverIn,
     OrderflowSettingsIn,
     BotEmergencyFlattenIn,
     BotEmergencyFlattenOut,
@@ -2994,7 +2995,7 @@ def update_trading_bot(
 
 
 @app.patch("/api/bots/{bot_config_id}/orderflow-settings", response_model=BotConfigOut)
-def update_orderflow_settings(bot_config_id: int, payload: OrderflowSettingsIn, db: Session = Depends(get_db)):
+def update_orderflow_settings(bot_config_id: int, payload: OrderflowSettingsIn | MnqRolloverIn, db: Session = Depends(get_db)):
     from .services.bot_service import _as_utc, _require_bot_config, _require_owned_account
     from .services.topbot_strategy import selected
     owner = get_authenticated_user_id()
@@ -3006,6 +3007,17 @@ def update_orderflow_settings(bot_config_id: int, payload: OrderflowSettingsIn, 
             raise ValueError("Orderflow Imbalance settings require an MNQ practice bot")
         if _as_utc(row.updated_at) != _as_utc(payload.expected_updated_at):
             raise HTTPException(status_code=409, detail="Settings changed in another session. Reload the saved settings.")
+        if isinstance(payload, MnqRolloverIn):
+            # A rollover preference must never select fixed exits or change a bracket.
+            params = dict(row.strategy_params)
+            if payload.auto_roll_mnq:
+                params["auto_roll_mnq"] = True
+            else:
+                params.pop("auto_roll_mnq", None)
+            row.strategy_params = params
+            row.updated_at = datetime.now(timezone.utc)
+            db.commit()
+            return serialize_bot_config(row)
         params = {**row.strategy_params, "exit_mode": "fixed", "fixed_bracket_session": None,
                   "entry_contracts": payload.contracts,
                   "daily_loss_limit": payload.daily_loss_limit, "daily_pnl_limit": payload.daily_profit_target,

@@ -26,10 +26,29 @@ export function OrderflowSettings({ bot, onChanged }: { bot: BotConfig; onChange
   const [saved, setSaved] = useState<BotConfig | null>(null);
   const [draft, setDraft] = useState<ReturnType<typeof values> | null>(null);
   const [busy, setBusy] = useState(false);
+  const [rollBusy, setRollBusy] = useState(false);
+  const [rollError, setRollError] = useState("");
   const [message, setMessage] = useState("");
   const current = saved && Date.parse(saved.updated_at) > Date.parse(bot.updated_at) ? saved : bot;
   const timerPercent = (current.strategy_params.imbalance_threshold ?? .1) * 100;
   const form = draft ?? values(current);
+  async function changeRollover(enabled: boolean) {
+    if (draft || busy || rollBusy) return;
+    setRollBusy(true);
+    setRollError("");
+    setMessage("");
+    try {
+      const result = await botsApi.saveOrderflowSettings(bot.id, {
+        auto_roll_mnq: enabled, expected_updated_at: current.updated_at,
+      });
+      setSaved(result);
+    } catch (error) {
+      setRollError(error instanceof Error ? error.message : "Could not change automatic rollover.");
+    } finally {
+      setRollBusy(false);
+      onChanged();
+    }
+  }
   async function save(event: FormEvent) {
     event.preventDefault();
     if (!draft || busy) return;
@@ -55,14 +74,28 @@ export function OrderflowSettings({ bot, onChanged }: { bot: BotConfig; onChange
     <h2 id="orderflow-title" className="text-base font-semibold">Orderflow Imbalance</h2>
     <p className="topbot-muted">{current.strategy_params.imbalance_direction === "following" ? "Bid-heavy → long · Ask-heavy → short" : "Bid-heavy → short · Ask-heavy → long"}
       {" · "}{timerPercent}% imbalance for {current.strategy_params.persistence_seconds ?? 30} seconds to qualify</p>
+    <div className="my-3">
+      <label className="inline-flex items-center gap-2 font-medium">
+        <input type="checkbox" checked={current.strategy_params.auto_roll_mnq === true}
+          disabled={busy || rollBusy || !!draft} aria-describedby="rollover-description"
+          onChange={event => void changeRollover(event.target.checked)} />
+        Automatic MNQ rollover
+      </label>
+      <p id="rollover-description" className="topbot-muted">
+        {current.contract_id && <>Current contract {current.contract_id.split(".").at(-1)}. </>}
+        TopBot follows ProjectX to the next quarterly contract once the practice account is flat and all orders have cleared.
+        {" "}{draft ? "Save or discard edits before changing rollover." : rollBusy ? "Saving…" : "This setting saves immediately."}
+      </p>
+      {rollError && <p role="alert" className="text-app-warning">{rollError}</p>}
+    </div>
     <form onSubmit={save}>
       <div className="topbot-comparison-filters">
         {fields.map(([key, label, step]) => <label key={key}>{label}
-          <input type="number" required disabled={busy} min={step} step={step} max={key === "contracts" ? 2 : undefined}
+          <input type="number" required disabled={busy || rollBusy} min={step} step={step} max={key === "contracts" ? 2 : undefined}
             value={form[key]} onChange={e => { setDraft({ ...form, [key]: e.target.value }); setMessage(""); }} />
         </label>)}
         <label>Minimum entry imbalance (%)
-          <input type="number" required disabled={busy} min={timerPercent} max={90} step="any"
+          <input type="number" required disabled={busy || rollBusy} min={timerPercent} max={90} step="any"
             value={form.entry_imbalance_pct} onChange={e => { setDraft({ ...form, entry_imbalance_pct: e.target.value }); setMessage(""); }} />
         </label>
       </div>

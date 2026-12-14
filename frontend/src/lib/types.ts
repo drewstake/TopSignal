@@ -1103,6 +1103,7 @@ export interface BotStrategyParams {
   entry_imbalance_threshold?: number;
   persistence_seconds?: number;
   daily_entry_limit_enabled?: boolean;
+  auto_roll_mnq?: boolean;
   fixed_bracket_session?: string | null;
   revision?: string;
   model_version?: string;

@@ -118,6 +118,12 @@ class BotConfigCreateIn(BotConfigBase):
     enabled: bool = False
 
 
+class MnqRolloverIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    auto_roll_mnq: StrictBool
+    expected_updated_at: datetime
+
+
 class OrderflowSettingsIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     contracts: int = Field(strict=True, ge=1, le=2)

@@ -11223,6 +11223,12 @@ def evaluate_risk_gates(
             )
         else:
             try:
+                # A delivery can change between the worker's periodic checks.
+                # Never retarget an already-qualified signal to another book.
+                if dom_strategy and not position_reducing and config.strategy_params.get("auto_roll_mnq") is True:
+                    from .topbot_rollover import active_delivery
+                    if active_delivery(client) != contract_id:
+                        raise ProjectXClientError("ProjectX did not confirm this entry's active MNQ delivery.")
                 preflight = _fetch_live_execution_preflight(
                     client,
                     account_id=int(config.account_id),

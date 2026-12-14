@@ -60,6 +60,31 @@ this account's preference. Other accounts default to requiring rearming.
 Durable open-position obligations continue to be managed by the worker.
 Refreshing or closing the dashboard does not stop a run.
 
+### Automatic MNQ rollover
+
+The **Automatic MNQ rollover** checkbox under **Strategy settings → Orderflow
+Imbalance** saves independently of the exit and size controls. It defaults to
+off for each bot and survives Stop / Start. Turning it on does not arm a bot
+or change its practice auto-resume preference.
+
+An opted-in running practice bot checks ProjectX once a minute for the active
+MNQ delivery, including outside entry hours. It also verifies the delivery at
+entry preflight. Only the next quarter in the H → M → U → Z → H sequence can
+replace the saved contract. An ambiguous, unexpected or unavailable delivery
+pauses new entries until a later check succeeds. Check Bot logs for
+`topbot_contract_rollover` if the mismatch persists.
+
+The worker waits for a verified tradable simulated account with no positions,
+working orders, pending exits or unsettled submissions. A stop or settings
+edit during verification wins. The worker records a lifecycle decision and
+updates the contract on the same run, leaving trade settings and daily limits
+intact. It never closes or transfers a position to roll. The next worker cycle
+subscribes to the new delivery and waits for fresh depth and a new qualifying
+signal. The old book keeps its normal two-minute idle grace and any active
+research retention. Market connections may take time to become available.
+
+### Daily P&L protection
+
 Daily P&L protection uses account-wide realized net P&L on the existing daily
 loss-check fee basis plus current unrealized P&L. At **+$500** or **−$500**, close
 TopBot's owned position and pause new entries until the next trading session.

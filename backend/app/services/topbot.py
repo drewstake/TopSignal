@@ -116,6 +116,8 @@ def prepare_topbot(
         values["strategy_params"]["practice_auto_resume"] = existing.strategy_params.get("practice_auto_resume") is True
         values["strategy_params"]["daily_entry_limit_enabled"] = existing.strategy_params.get("daily_entry_limit_enabled") is not False
         saved = normalize_params(existing.strategy_params)
+        if saved.get("auto_roll_mnq"):
+            values["strategy_params"]["auto_roll_mnq"] = True
         values["strategy_params"]["exit_mode"] = saved["exit_mode"]
         if "entry_contracts" in saved:
             contracts = saved["entry_contracts"]
