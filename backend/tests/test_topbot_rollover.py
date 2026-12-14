@@ -182,6 +182,32 @@ def test_retry_waits_for_flat_and_rate_limits_probes(session_factory, setup, mon
         assert db.get(BotConfig, 1).contract_id == NEW
 
 
+def test_worker_confirms_current_delivery_and_logs_recovery_once(setup, monkeypatch):
+    clock = [topbot_rollover.monotonic()]
+    monkeypatch.setattr(topbot_rollover, "monotonic", lambda: clock[0])
+    events = []
+    monkeypatch.setattr(topbot_rollover, "diagnostic", lambda logger, name, **fields: events.append(fields))
+    for active in [True, True, False, False, True]:
+        setup.broker.contracts[0].update(id=OLD, active_contract=active)
+        setup.cycle()
+        clock[0] += 61
+    assert [event["reason_code"] for event in events] == ["current", "delivery_unverified", "current"]
+    assert all(event["account_id"] == 101 and event["bot_run_id"] == 1 for event in events)
+
+
+def test_same_run_follows_multiple_quarters_without_resetting_settings(session_factory, setup):
+    for delivery in (NEW, "CON.F.US.MNQ.M27", "CON.F.US.MNQ.U27", "CON.F.US.MNQ.Z27"):
+        setup.broker.contracts[0]["id"] = delivery
+        setup.cycle()
+        with session_factory() as db:
+            cfg = db.get(BotConfig, 1)
+            assert cfg.contract_id == delivery and cfg.strategy_params == PARAMS
+            assert db.query(BotRun).one().id == 1
+    with session_factory() as db:
+        assert db.query(BotDecision).count() == 4
+        assert db.query(BotOrderAttempt).count() == 0
+
+
 def test_current_delivery_rechecked_at_entry_between_polls(session_factory, setup, monkeypatch):
     setup.broker.contracts[0]["id"] = OLD
     setup.cycle()

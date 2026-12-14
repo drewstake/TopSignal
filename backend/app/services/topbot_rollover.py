@@ -140,10 +140,13 @@ class DeliveryMonitor:
         except ProjectXClientError:
             result = "provider_unavailable"
 
-        if result != "current" and (self.target != target or self.status != result):
+        # Confirm the first successful check and recovery in Bot logs too.
+        # Repeated polls with the same result should stay quiet.
+        if self.target != target or self.status != result:
             diagnostic(logger, "topbot_contract_rollover",
-                       level=logging.INFO if result == "rolled" else logging.WARNING,
+                       level=logging.INFO if result in {"current", "rolled"} else logging.WARNING,
                        bot_run_id=target.run_id, bot_config_id=target.config_id,
+                       account_id=target.account_id, user_id=target.owner,
                        contract_id=target.contract, reason_code=result,
                        reason=f"ProjectX active MNQ delivery: {delivery or 'unverified'}")
         self.target, self.retry_at, self.status = target, now + 60, result
