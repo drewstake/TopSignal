@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { act, cleanup, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { accountsApi } from "../../../lib/api";
 import { getScopedStorageKey } from "../../../lib/storageScope";
@@ -77,6 +77,8 @@ it("loads only the selected CT account's consistency stats and uses its own payo
   expect(a.getByText("+$1,000")).toBeTruthy();
   expect(a.getByText("+1 pending")).toBeTruthy();
   expect(a.getByText("Pending")).toBeTruthy();
+  expect(screen.queryByText("Estimated max request")).toBeNull();
+  expect(screen.queryByRole("combobox")).toBeNull();
   expect(screen.getByRole("columnheader", { name: "Session net range" })).toBeTruthy();
   expect(screen.queryByRole("columnheader", { name: /Max session net|Additional net needed/ })).toBeNull();
   expect(a.getByRole("cell", { name: "$100.01 to $599.99" })).toBeTruthy();
@@ -92,6 +94,7 @@ it("loads only the selected CT account's consistency stats and uses its own payo
   expect(a.getByText("+$300")).toBeTruthy();
   expect(a.getByText("66.67%")).toBeTruthy();
   expect(a.getByText("1 more trading day needed")).toBeTruthy();
+  expect(screen.queryByText("Estimated max request")).toBeNull();
   expect(a.getByText("Needs more trading days")).toBeTruthy();
   view.rerender(<AccountProgressPanel {...props} account={second} accounts={roster} singleTrade={null} />);
   const b = within(screen.getByRole("rowheader", { name: "Desk 11" }).closest("tr")!);
@@ -110,11 +113,42 @@ it("shows estimated eligibility for seven locked days and a 32.17% best day", as
   const days = ["07", "08", "09", "11", "14"].map(d => day(`2026-12-${d}`, 300));
   days.push(day("2026-12-10", 823.06), day("2026-12-15", 235.36));
   vi.spyOn(accountsApi, "getPnlCalendar").mockResolvedValue(days);
-  render(<AccountProgressPanel {...props} account={{ ...first, balance: 2558.42 }} singleTrade={null} />);
+  const account = { ...first, balance: 2558.42 };
+  const view = render(<AccountProgressPanel {...props} account={account} singleTrade={null} />);
   expect(screen.getByRole("columnheader", { name: "Payout eligibility" })).toBeTruthy();
   expect(await screen.findByText("Likely eligible")).toBeTruthy();
   expect(screen.getByText("32.17%")).toBeTruthy();
   expect(screen.getByText("-$500.76 to $1,705.61")).toBeTruthy();
+  expect(screen.queryByRole("combobox")).toBeNull();
+  const payout = within(screen.getByLabelText("Estimated payout before fees"));
+  expect(payout.getByText("$1,279.21")).toBeTruthy();
+  expect(payout.getByText("You keep (90%) before fees")).toBeTruthy();
+  expect(payout.getByText("$1,151.29")).toBeTruthy();
+  expect(payout.getByText("Topstep (10%)")).toBeTruthy();
+  expect(payout.getByText("$127.92")).toBeTruthy();
+  view.rerender(<AccountProgressPanel {...props} account={{ ...account, provider_data_stale: true }} singleTrade={null} />);
+  expect(screen.queryByText("$1,151.29")).toBeNull();
+  expect(screen.getByText("Refresh account balance")).toBeTruthy();
+});
+
+it("uses the selected account's saved cap only when half its balance exceeds $3,000", async () => {
+  vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-12-15T22:45:00Z") });
+  vi.spyOn(accountsApi, "getPnlCalendar").mockResolvedValue(["07", "08", "09"].map(d => day(`2026-12-${d}`, 300)));
+  const panel = (account: AccountInfo) =>
+    <AccountProgressPanel {...props} account={{ ...account, balance: 10000 }} singleTrade={null} />;
+  const view = render(panel(first));
+  const cap = await screen.findByRole("combobox", { name: "Topstep payout cap" });
+  expect(screen.queryByText("Estimated max request")).toBeNull();
+  fireEvent.change(cap, { target: { value: "4000" } });
+  expect(screen.getByText("$3,600.00")).toBeTruthy();
+  expect(screen.getByText("$400.00")).toBeTruthy();
+  view.rerender(panel(second));
+  expect(await screen.findByRole("combobox", { name: "Topstep payout cap" })).toBeTruthy();
+  expect(screen.queryByText("$3,600.00")).toBeNull();
+  view.rerender(panel(first));
+  expect(await screen.findByText("$3,600.00")).toBeTruthy();
+  fireEvent.change(screen.getByRole("combobox"), { target: { value: "" } });
+  expect(screen.queryByText("Estimated max request")).toBeNull();
 });
 
 it("locks the third day at 4:10 ET and updates payout eligibility at 5 ET without a reload", async () => {

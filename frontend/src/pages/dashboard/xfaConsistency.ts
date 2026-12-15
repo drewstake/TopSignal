@@ -4,6 +4,9 @@ export const XFA_CONSISTENCY_PERCENT = 40;
 export const XFA_REQUIRED_DAYS = 3;
 // A $125 minimum request can use at most half of the current XFA balance.
 const XFA_MIN_BALANCE = 250;
+// Consistency caps for the three plan sizes, including the higher promotional caps.
+// A DLL tag alone doesn't establish when the trader added the limit.
+export const XFA_PAYOUT_CAPS = [3000, 4000, 6000, 8000, 12000] as const;
 
 export function getXfaConsistency(
   days: readonly AccountPnlCalendarDay[],
@@ -50,7 +53,9 @@ export function getXfaConsistency(
   };
 }
 
-type PayoutStatus = { label: "Likely eligible" | "Not yet" | "Pending" | "Check account"; detail?: string };
+type PayoutStatus =
+  | { label: "Likely eligible"; halfBalanceCents: number; detail?: never }
+  | { label: "Not yet" | "Pending" | "Check account"; detail: string };
 
 // https://help.topstep.com/en/articles/8284233-topstep-payout-policy
 export function getXfaPayoutStatus(
@@ -78,5 +83,20 @@ export function getXfaPayoutStatus(
   if (account.balance < XFA_MIN_BALANCE) {
     return { label: "Not yet", detail: `$${XFA_MIN_BALANCE} balance needed` };
   }
-  return { label: "Likely eligible" };
+  // Drop a half cent so the request never exceeds 50% of the current balance.
+  return { label: "Likely eligible", halfBalanceCents: Math.floor(Math.round(account.balance * 100) / 2) };
+}
+
+export function getXfaPayoutSplit(halfBalanceCents: number, cap: number | null) {
+  const needsCap = halfBalanceCents > XFA_PAYOUT_CAPS[0] * 100;
+  const selectedCap = XFA_PAYOUT_CAPS.find(value => value === cap);
+  if (needsCap && selectedCap === undefined) return null;
+  const requestCents = Math.min(halfBalanceCents, (selectedCap ?? XFA_PAYOUT_CAPS[0]) * 100);
+  const traderCents = Math.round(requestCents * 9 / 10);
+  return {
+    needsCap,
+    request: requestCents / 100,
+    trader: traderCents / 100,
+    topstep: (requestCents - traderCents) / 100,
+  };
 }

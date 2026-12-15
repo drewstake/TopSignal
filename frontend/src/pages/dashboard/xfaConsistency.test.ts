@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import type { AccountPnlCalendarDay } from "../../lib/types";
-import { getXfaConsistency, getXfaPayoutStatus } from "./xfaConsistency";
+import { getXfaConsistency, getXfaPayoutSplit, getXfaPayoutStatus } from "./xfaConsistency";
 
 const today = "2026-12-09";
 function day(date: string, net_pnl: number, trade_count = 1): AccountPnlCalendarDay {
@@ -19,6 +19,28 @@ it("includes losing and breakeven days, excludes the payout day and future dates
 
 const active = { balance: 250, provider_data_stale: false, account_state: "ACTIVE", can_trade: true } as const;
 const threeDays = [day("2026-12-07", 400), day("2026-12-08", 300), day(today, 300)];
+
+it.each([
+  [250, 125, 112.50, 12.50],
+  [2558.42, 1279.21, 1151.29, 127.92],
+  [2558.43, 1279.21, 1151.29, 127.92],
+  [250.10, 125.05, 112.55, 12.50],
+  [6000.01, 3000, 2700, 300],
+])("splits half of a $%s balance independently of cycle profit and reconciles every cent", (balance, request, trader, topstep) => {
+  const stats = getXfaConsistency(threeDays, "", today, true);
+  const status = getXfaPayoutStatus(stats, { ...active, balance }, true);
+  if (status.label !== "Likely eligible") throw Error(status.detail);
+  expect(getXfaPayoutSplit(status.halfBalanceCents, null)).toEqual({ request, trader, topstep, needsCap: false });
+});
+
+it("requires a valid cap only when it can affect the payout and applies it before the split", () => {
+  expect(getXfaPayoutSplit(300001, null)).toBeNull();
+  expect(getXfaPayoutSplit(300001, 9999)).toBeNull();
+  expect(getXfaPayoutSplit(350000, 4000)).toEqual({ request: 3500, trader: 3150, topstep: 350, needsCap: true });
+  for (const cap of [3000, 4000, 6000, 8000, 12000]) {
+    expect(getXfaPayoutSplit(1500000, cap)).toEqual({ request: cap, trader: cap * 0.9, topstep: cap * 0.1, needsCap: true });
+  }
+});
 
 it("accepts exactly 40% for payouts, rejects a one-cent miss and resets after a payout request", () => {
   const exact = getXfaConsistency(threeDays, "", today, true);
