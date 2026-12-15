@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Card, CardDescription, CardHeader, CardTitle } from "../../../components/ui/Card";
 import { accountsApi } from "../../../lib/api";
 import { useXfaPayoutDay, xfaPayoutDayKey } from "../../../lib/xfaPayoutDay";
-import { getTradingDayRange, tradingDayKey } from "../../../lib/tradingDay";
+import { getXfaSession } from "../../../lib/tradingDay";
 import { ACCOUNT_TRADES_SYNCED_EVENT, type AccountTradesSyncedDetail } from "../../../lib/tradeSyncEvents";
 import type { AccountInfo, AccountPnlCalendarDay } from "../../../lib/types";
 import { formatCurrency, formatPercent, formatPnl } from "../../../utils/formatters";
@@ -73,25 +73,28 @@ function ConsistencyRow({ account, storageKey, tradingDay, sessionClosed, reload
 }
 
 export function XfaConsistencyPanel({ account, reloadVersion }: { account: AccountInfo; reloadVersion: number }) {
-  const [now, setNow] = useState(Date.now);
+  const [session, setSession] = useState(() => getXfaSession(Date.now()));
   useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 60_000);
-    return () => window.clearInterval(timer);
-  }, []);
-  const day = tradingDayKey(new Date(now));
-  const sessionClosed = now > Date.parse(getTradingDayRange(day)!.end);
+    const sync = () => setSession(getXfaSession(Date.now()));
+    const timer = window.setTimeout(sync, Math.max(0, session.nextChangeAt - Date.now()));
+    document.addEventListener("visibilitychange", sync);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", sync);
+    };
+  }, [session]);
   const storageKey = xfaPayoutDayKey(account.id);
   return <Card aria-label="XFA consistency">
     <CardHeader>
       <CardTitle>XFA consistency</CardTitle>
-      <CardDescription>Trade at least {XFA_REQUIRED_DAYS} days. Finishing the session within the net range puts your best day below {XFA_CONSISTENCY_PERCENT}% of net profit. The range updates for the next session at the 4 p.m. CT lock.</CardDescription>
+      <CardDescription>Trade at least {XFA_REQUIRED_DAYS} days. Finishing the session within the net range puts your best day below {XFA_CONSISTENCY_PERCENT}% of net profit. At 4:10 p.m. ET, the day locks and the range updates for the next session.</CardDescription>
     </CardHeader>
     <div className="overflow-x-auto"><table className="w-full text-left text-sm tabular-nums">
       <thead className="text-app-muted-text"><tr>{["Account", "Net profit", "Best day", "Best day share", "Session net range", "Locked days"].map(label =>
         <th scope="col" className="p-2" key={label}>{label}</th>)}</tr></thead>
       <tbody>
         <ConsistencyRow key={storageKey} account={account} storageKey={storageKey}
-          tradingDay={day} sessionClosed={sessionClosed} reloadVersion={reloadVersion} />
+          tradingDay={session.tradingDay} sessionClosed={session.sessionClosed} reloadVersion={reloadVersion} />
       </tbody>
     </table></div>
   </Card>;

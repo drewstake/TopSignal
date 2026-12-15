@@ -102,6 +102,31 @@ it("loads only the selected CT account's consistency stats and uses its own payo
   expect(await screen.findByText("66.67%")).toBeTruthy();
 });
 
+it("locks the pending XFA day and updates the range at 4:10 p.m. ET in an open tab", async () => {
+  vi.useFakeTimers({ now: new Date("2026-12-15T21:09:59.999Z") });
+  const days = ["07", "08", "09", "10", "11", "14", "15", "16"].map(d => day(`2026-12-${d}`, 100));
+  vi.spyOn(accountsApi, "getPnlCalendar").mockResolvedValue(days);
+  await act(async () => { render(<AccountProgressPanel {...props} account={first} singleTrade={null} />); });
+  expect(screen.getByRole("cell", { name: /^6\s*\+1 pending$/ })).toBeTruthy();
+  expect(screen.getByText("-$349.99 to $399.99")).toBeTruthy();
+
+  await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+  expect(screen.getByRole("cell", { name: "7" })).toBeTruthy();
+  expect(screen.queryByText("+1 pending")).toBeNull();
+  expect(screen.getByText("-$449.99 to $466.66")).toBeTruthy();
+
+  await act(async () => { await vi.advanceTimersByTimeAsync(110 * 60_000); });
+  expect(screen.getByRole("cell", { name: /^7\s*\+1 pending$/ })).toBeTruthy();
+});
+
+it("shows today's XFA day as locked when opened after the cutoff during daylight saving time", async () => {
+  vi.useFakeTimers({ now: new Date("2026-07-14T20:15:00Z") });
+  vi.spyOn(accountsApi, "getPnlCalendar").mockResolvedValue([day("2026-07-14", 100)]);
+  await act(async () => { render(<AccountProgressPanel {...props} account={first} singleTrade={null} />); });
+  expect(screen.getByRole("cell", { name: "1" })).toBeTruthy();
+  expect(screen.queryByText("+1 pending")).toBeNull();
+});
+
 it("shows one strict net range and distinguishes a result just below 40% from an exact 40%", async () => {
   vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-12-09T20:00Z") });
   const days = [day("2026-12-04", 820.06), day("2026-12-07", 500), day("2026-12-08", 405.12), day("2026-12-09", 324.98)];

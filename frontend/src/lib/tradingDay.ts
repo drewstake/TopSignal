@@ -123,6 +123,18 @@ export function tradingDayKey(value: Date | string): string {
   return baseDate;
 }
 
+export function getXfaSession(now: number) {
+  const tradingDay = tradingDayKey(new Date(now));
+  const { year, month, day } = parseIsoDateInput(tradingDay)!;
+  // XFA progress locks at Topstep's 4:10 p.m. ET cutoff, before the exchange session ends.
+  const lockAt = easternLocalDateTimeToUtc(year, month, day, 16, 10, 0, 0).getTime();
+  const sessionClosed = now >= lockAt;
+  const nextChangeAt = sessionClosed
+    ? easternLocalDateTimeToUtc(year, month, day, TRADING_DAY_ROLLOVER_HOUR, 0, 0, 0).getTime()
+    : lockAt;
+  return { tradingDay, sessionClosed, nextChangeAt };
+}
+
 export function getTradingDayRange(value: string): { start: string; end: string } | null {
   const parsed = parseIsoDateInput(value);
   const priorDate = addIsoDays(value, -1);
