@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import type { AccountPnlCalendarDay } from "../../lib/types";
-import { getXfaConsistency } from "./xfaConsistency";
+import { getXfaConsistency, getXfaPayoutStatus } from "./xfaConsistency";
 
 const today = "2026-12-09";
 function day(date: string, net_pnl: number, trade_count = 1): AccountPnlCalendarDay {
@@ -11,10 +11,41 @@ it("includes losing and breakeven days, excludes the payout day and future dates
   const rows = [day("2026-12-01", 9000), day("2026-12-02", 300), day("2026-12-03", 100),
     day("2026-12-04", -50), day("2026-12-07", 0), day("2026-12-08", 0, 0), day(today, 50), day("2026-12-10", 1000)];
   expect(getXfaConsistency(rows, "2026-12-02", today, false)).toEqual({
-    net: 100, best: 100, share: 100, sessionRange: null, lockedDays: 3, openDay: true,
+    net: 100, best: 100, share: 100, sessionRange: null, lockedDays: 3, openDay: true, qualifiedBeforeToday: false,
   });
   expect(getXfaConsistency(rows, "2026-12-02", today, true)).toMatchObject({ lockedDays: 4, openDay: false });
   expect(getXfaConsistency(rows, today, today, true)).toMatchObject({ net: 0, best: null, share: null, sessionRange: null, lockedDays: 0 });
+});
+
+const active = { balance: 250, provider_data_stale: false, account_state: "ACTIVE", can_trade: true } as const;
+const threeDays = [day("2026-12-07", 400), day("2026-12-08", 300), day(today, 300)];
+
+it("accepts exactly 40% for payouts, rejects a one-cent miss and resets after a payout request", () => {
+  const exact = getXfaConsistency(threeDays, "", today, true);
+  expect(getXfaPayoutStatus(exact, active, true).label).toBe("Likely eligible");
+  const miss = getXfaConsistency([...threeDays.slice(0, 2), day(today, 299.99)], "", today, true);
+  expect(getXfaPayoutStatus(miss, active, true).detail).toBe("Best day exceeds 40%");
+  const reset = getXfaConsistency(threeDays, "2026-12-07", today, true);
+  expect(getXfaPayoutStatus(reset, active, true).detail).toBe("1 more trading day needed");
+  const loss = getXfaConsistency([...threeDays.slice(0, 2), day(today, -700)], "", today, true);
+  expect(getXfaPayoutStatus(loss, active, true).detail).toBe("Positive net profit needed");
+});
+
+it("checks the current balance and account status separately from cycle profit", () => {
+  const stats = getXfaConsistency(threeDays, "", today, true);
+  expect(getXfaPayoutStatus(stats, { ...active, balance: 249.99 }, true).detail).toBe("$250 balance needed");
+  for (const account of [{ ...active, balance: null }, { ...active, provider_data_stale: true },
+    { ...active, account_state: "LOCKED_OUT" as const }, { ...active, can_trade: false }]) {
+    expect(getXfaPayoutStatus(stats, account, true).label).toBe("Check account");
+  }
+});
+
+it("does not rely on an unlocked improvement or ignore a new loss", () => {
+  const prior = [day("2026-12-04", 400), day("2026-12-07", 300), day("2026-12-08", 200)];
+  const improved = getXfaConsistency([...prior, day(today, 100)], "", today, false);
+  expect(getXfaPayoutStatus(improved, active, false).label).toBe("Pending");
+  const declined = getXfaConsistency([...prior, day("2026-12-03", 100), day(today, -1)], "", today, false);
+  expect(getXfaPayoutStatus(declined, active, false).label).toBe("Not yet");
 });
 
 it("excludes exact 40% at both ends and rounds fractional boundaries inward", () => {

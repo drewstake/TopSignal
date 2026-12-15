@@ -44,7 +44,7 @@ it("excludes unmatched, ambiguous, unselected and unreadable fills", async () =>
 });
 
 const express = (id: number, provider_name: string): AccountInfo => ({
-  ...accounts[0], id, name: `Desk ${id}`, provider_name,
+  ...accounts[0], id, name: `Desk ${id}`, provider_name, provider_data_stale: false, can_trade: true,
 });
 const first = express(10, "EXPRESS-V2-CT-DLL-192577-38052525");
 const second = express(11, "XFA-V2-CT-11");
@@ -76,6 +76,7 @@ it("loads only the selected CT account's consistency stats and uses its own payo
   expect(await a.findByText("40.00%")).toBeTruthy();
   expect(a.getByText("+$1,000")).toBeTruthy();
   expect(a.getByText("+1 pending")).toBeTruthy();
+  expect(a.getByText("Pending")).toBeTruthy();
   expect(screen.getByRole("columnheader", { name: "Session net range" })).toBeTruthy();
   expect(screen.queryByRole("columnheader", { name: /Max session net|Additional net needed/ })).toBeNull();
   expect(a.getByRole("cell", { name: "$100.01 to $599.99" })).toBeTruthy();
@@ -90,16 +91,46 @@ it("loads only the selected CT account's consistency stats and uses its own payo
   });
   expect(a.getByText("+$300")).toBeTruthy();
   expect(a.getByText("66.67%")).toBeTruthy();
+  expect(a.getByText("1 more trading day needed")).toBeTruthy();
   expect(a.getByText("Needs more trading days")).toBeTruthy();
   view.rerender(<AccountProgressPanel {...props} account={second} accounts={roster} singleTrade={null} />);
   const b = within(screen.getByRole("rowheader", { name: "Desk 11" }).closest("tr")!);
   expect(screen.getAllByRole("rowheader")).toHaveLength(1);
   expect(screen.queryByText("66.67%")).toBeNull();
   expect(await b.findByText("100.00%")).toBeTruthy();
+  expect(b.getByText("2 more trading days needed")).toBeTruthy();
   expect(b.getByText("Needs more trading days")).toBeTruthy();
   expect(calendar.mock.calls).toEqual([[first.id, { all_time: true }], [second.id, { all_time: true }]]);
   view.rerender(panel);
   expect(await screen.findByText("66.67%")).toBeTruthy();
+});
+
+it("shows estimated eligibility for seven locked days and a 32.17% best day", async () => {
+  vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-12-15T22:45:00Z") });
+  const days = ["07", "08", "09", "11", "14"].map(d => day(`2026-12-${d}`, 300));
+  days.push(day("2026-12-10", 823.06), day("2026-12-15", 235.36));
+  vi.spyOn(accountsApi, "getPnlCalendar").mockResolvedValue(days);
+  render(<AccountProgressPanel {...props} account={{ ...first, balance: 2558.42 }} singleTrade={null} />);
+  expect(screen.getByRole("columnheader", { name: "Payout eligibility" })).toBeTruthy();
+  expect(await screen.findByText("Likely eligible")).toBeTruthy();
+  expect(screen.getByText("32.17%")).toBeTruthy();
+  expect(screen.getByText("-$500.76 to $1,705.61")).toBeTruthy();
+});
+
+it("locks the third day at 4:10 ET and updates payout eligibility at 5 ET without a reload", async () => {
+  vi.useFakeTimers({ now: new Date("2026-07-15T20:09:59.999Z") });
+  vi.spyOn(accountsApi, "getPnlCalendar").mockResolvedValue([
+    day("2026-07-13", 100), day("2026-07-14", 100), day("2026-07-15", 100),
+  ]);
+  await act(async () => { render(<AccountProgressPanel {...props} account={first} singleTrade={null} />); });
+  expect(screen.getByText("Pending")).toBeTruthy();
+  await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+  expect(screen.getByRole("cell", { name: "3" })).toBeTruthy();
+  expect(screen.getByText("Topstep locks today at 5 p.m. ET")).toBeTruthy();
+  await act(async () => { await vi.advanceTimersByTimeAsync(50 * 60_000 - 1); });
+  expect(screen.getByText("Pending")).toBeTruthy();
+  await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+  expect(screen.getByText("Likely eligible")).toBeTruthy();
 });
 
 it("locks the pending XFA day and updates the range at 4:10 p.m. ET in an open tab", async () => {
@@ -109,13 +140,16 @@ it("locks the pending XFA day and updates the range at 4:10 p.m. ET in an open t
   await act(async () => { render(<AccountProgressPanel {...props} account={first} singleTrade={null} />); });
   expect(screen.getByRole("cell", { name: /^6\s*\+1 pending$/ })).toBeTruthy();
   expect(screen.getByText("-$349.99 to $399.99")).toBeTruthy();
+  expect(screen.getByText("Likely eligible")).toBeTruthy();
 
   await act(async () => { await vi.advanceTimersByTimeAsync(1); });
   expect(screen.getByRole("cell", { name: "7" })).toBeTruthy();
   expect(screen.queryByText("+1 pending")).toBeNull();
   expect(screen.getByText("-$449.99 to $466.66")).toBeTruthy();
 
-  await act(async () => { await vi.advanceTimersByTimeAsync(110 * 60_000); });
+  await act(async () => { await vi.advanceTimersByTimeAsync(50 * 60_000); });
+  expect(screen.getByRole("cell", { name: "7" })).toBeTruthy();
+  await act(async () => { await vi.advanceTimersByTimeAsync(60 * 60_000); });
   expect(screen.getByRole("cell", { name: /^7\s*\+1 pending$/ })).toBeTruthy();
 });
 
