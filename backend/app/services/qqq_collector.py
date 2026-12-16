@@ -100,7 +100,12 @@ def archive(path, snapshot):
         size = db.execute("PRAGMA page_size").fetchone()[0]
         db.execute(f"PRAGMA max_page_count={MAX_BYTES//size}")
         db.execute("CREATE TABLE IF NOT EXISTS levels(available REAL PRIMARY KEY, payload BLOB NOT NULL)")
+        # A late partial sweep must not erase the last successful close for
+        # other filters. Only these four pointers change. History stays immutable.
+        db.execute("CREATE TABLE IF NOT EXISTS latest(scope TEXT PRIMARY KEY, available REAL NOT NULL)")
         db.execute("INSERT INTO levels VALUES (?,?)", (snapshot["available"], payload))
+        db.executemany("INSERT OR REPLACE INTO latest VALUES (?,?)",
+                       [(key, snapshot["available"]) for key in snapshot["scopes"]])
 
 
 def as_of(path, cutoff):
@@ -114,6 +119,16 @@ def as_of(path, cutoff):
         if data["model"] == MODEL:
             return data
     return None
+
+
+def last_observations(path, cutoff):
+    if not path.exists():
+        return []
+    with closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro", uri=True, timeout=1)) as db:
+        rows = db.execute("SELECT payload FROM levels WHERE available IN (SELECT available FROM latest) "
+                          "AND available<=? ORDER BY available", (cutoff,))
+        snapshots = [json.loads(zlib.decompress(row[0])) for row in rows]
+    return [s for s in snapshots if s["model"] == MODEL]
 
 
 class Collector:
@@ -223,9 +238,9 @@ class Collector:
                 await asyncio.sleep(60)
         path = root/"qqq-levels-v1"/owner/"levels.sqlite3"
         try:
-            saved = await asyncio.to_thread(as_of, path, time.time())
-            if saved:
-                self.publish(saved)
+            saved = await asyncio.to_thread(last_observations, path, time.time())
+            for observation in saved:
+                self.publish(observation)
                 self.problem = "Waiting for the first Public refresh"
         except Exception:
             self.storage_warning = True

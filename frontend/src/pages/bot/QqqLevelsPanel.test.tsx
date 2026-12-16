@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import type { IPrimitivePaneRenderer, SeriesAttachedParameter } from "lightweight-charts";
 import * as api from "../../lib/api";
 import { QqqLevelsPanel } from "./QqqLevelsPanel";
 import { chartLines, defaults, layout, QqqOverlay, type Feed, type QqqSnapshot } from "./qqqOverlay";
@@ -70,6 +71,34 @@ it("persists filters per owner and drops hidden levels independently", async () 
   expect((screen.getByLabelText("Expiration") as HTMLSelectElement).value).toBe("week");
   expect(api.requestJson).toHaveBeenLastCalledWith("/api/market-data/nasdaq-gex/qqq",
     expect.objectContaining({query: {contract, scope: "week"}}));
+});
+
+it("paints both colors at a shared tick, separates badges and exposes hover details", () => {
+  const overlay = new QqqOverlay();
+  const subscribe = vi.fn();
+  const chart = {subscribeCrosshairMove: subscribe, unsubscribeCrosshairMove: vi.fn()};
+  const series = {priceToCoordinate: () => 120, priceLines: () => []};
+  overlay.attached({chart, series, requestUpdate: vi.fn()} as unknown as SeriesAttachedParameter);
+  const lines = chartLines(snapshot, {...defaults, flip: false, secondary: false}, "live", 0);
+  overlay.update(lines.map(line => ({...line, price: 26145})));
+  const ctx = {
+    beginPath: vi.fn(), moveTo: vi.fn(), lineTo: vi.fn(), setLineDash: vi.fn(), stroke: vi.fn(),
+    fill: vi.fn(), roundRect: vi.fn(), measureText: () => ({width: 150}), fillText: vi.fn(),
+  };
+  const target = {
+    useMediaCoordinateSpace: (draw: (args: unknown) => void) => draw({context: ctx, mediaSize: {width: 800, height: 350}}),
+  } as unknown as Parameters<IPrimitivePaneRenderer["draw"]>[0];
+  const draw = () => overlay.paneViews().forEach(view => view.renderer()?.draw(target));
+  draw();
+  expect(ctx.moveTo.mock.calls.slice(0, 2)).toEqual([[0, 120], [0, 120]]);
+  expect(ctx.setLineDash.mock.calls).toEqual([[[]], [[8, 8]]]);
+  const [call, put] = ctx.fillText.mock.calls;
+  expect(Math.abs(call[2]-put[2])).toBeGreaterThanOrEqual(22);
+  subscribe.mock.calls[0][0]({point: {x: 740, y: put[2]}, paneIndex: 0});
+  draw();
+  expect(ctx.fillText.mock.calls.some(([text]) => text.includes("QQQ $630.00"))).toBe(true);
+  overlay.detached();
+  expect(chart.unsubscribeCrosshairMove).toHaveBeenCalledWith(subscribe.mock.calls[0][0]);
 });
 
 it("expires a live label even when a request hangs and retains identified closed levels", async () => {

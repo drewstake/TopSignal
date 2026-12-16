@@ -243,6 +243,29 @@ def test_one_missing_expiration_does_not_replace_complete_levels():
     assert c.view(OWNER, CONTRACT, "today", AT+3)["status"] == "live"
 
 
+def test_restart_after_partial_sweep_restores_each_close_without_crossing_roll(tmp_path, monkeypatch):
+    monkeypatch.setattr(feed.shutil, "disk_usage", lambda p: SimpleNamespace(free=12*1024**3))
+    path = tmp_path/"levels.sqlite3"
+    feed.archive(path, snap())
+    late = snap()
+    late["available"] += 10
+    late["scopes"].pop("all")
+    feed.archive(path, late)
+    def restore():
+        c = feed.Collector()
+        c.owner = OWNER
+        for prior in feed.last_observations(path, AT+86400):
+            c.publish(prior)
+        return c
+    c = restore()
+    close = session(DAY)[1]
+    assert c.view(OWNER, CONTRACT, "all", close)["snapshot"]["available"] == AT+1
+    assert c.view(OWNER, CONTRACT, "auto", close)["snapshot"]["available"] == AT+11
+    assert feed.as_of(path, AT+5) == snap()
+    feed.archive(path, dict(late, available=AT+21, contract="CON.F.US.MNQ.M27"))
+    assert "all" not in restore().latest
+
+
 def test_auth_and_network_failures_are_sanitized(monkeypatch):
     class Transport:
         def request(self, method, url, **kwargs):

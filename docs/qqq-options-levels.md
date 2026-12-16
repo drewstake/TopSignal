@@ -26,6 +26,8 @@ The single production API worker targets one sweep every 10 seconds with three c
 
 ## Host and research
 
+Each filter keeps its own most recent successful observation across restarts. If a late sweep misses even one requested expiration, that filter keeps its previous timestamp. After a delivery change, no filter inherits levels from the previous delivery.
+
 The [Individual API agreement](https://public.com/disclosures/individual-API-program) and [market data addendum](https://public.com/disclosures/public-market-data-addendum) apply. Use only for the entitled owner's private, noncommercial application, subject to applicable exchange permissions. No redistribution or raw-chain archive. Stop use and review retention obligations if permissions change.
 
 The production task supplies `TOPSIGNAL_DEPTH_RECORDER_STATUS`. The host reads `public-qqq.fernet` in the protected runtime root above `depth-recorder`. It is a Fernet-sealed JSON object with purpose `public-qqq-v1`, the authorized recorder owner hash in `owner` and the Public personal secret in `secret`, using the protected application credential key. Provision separately over a protected channel, grant the service read only and Administrators and SYSTEM full access. Never put secret material on a command line, in the browser, in Git or in logs. The credential needs read access to the account list and market data with one brokerage account. Restart via the normal release procedure after rotation. The development checkout does not run this collector.

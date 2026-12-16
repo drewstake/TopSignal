@@ -28,7 +28,7 @@ export const scopes: Record<string, string> = {
 };
 export const price = (value: number) => value.toLocaleString("en-US", {minimumFractionDigits: 2, maximumFractionDigits: 2});
 export const usd = (value: number) => value.toLocaleString("en-US", {
-  style: "currency", currency: "USD", notation: "compact", maximumFractionDigits: 2,
+  style: "currency", currency: "USD", notation: "compact", minimumFractionDigits: 0, maximumFractionDigits: 2,
 });
 export const age = (seconds: number) => {
   const n = Math.max(0, Math.floor(seconds));
@@ -137,12 +137,18 @@ export class QqqOverlay implements ISeriesPrimitive {
         return opts.axisLabelVisible && opts.title && v != null ? [Number(v)] : [];
       });
       this.placements = layout(this.lines, y, height, reserved);
+      const painted = new Set<number>();
       for (const {line, y} of [...this.placements].reverse()) {
         ctx.beginPath();
         ctx.globalAlpha = (line.secondary ? .52 : .85) * (line.muted ? .55 : 1);
         ctx.strokeStyle = line.color;
         ctx.lineWidth = line.secondary ? 1 : 1.65;
-        ctx.setLineDash(line.dashed ? [6, 5] : []);
+        // Two sides can legitimately peak at the very same strike. Reveal
+        // both colors without shifting either line off the actual tick.
+        const shared = painted.has(line.price);
+        ctx.setLineDash(shared ? [8, 8] : line.dashed ? [6, 5] : []);
+        ctx.lineDashOffset = shared ? 8 : 0;
+        painted.add(line.price);
         ctx.moveTo(0, y);
         ctx.lineTo(width, y);
         ctx.stroke();
