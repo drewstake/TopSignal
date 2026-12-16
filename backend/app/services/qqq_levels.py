@@ -113,7 +113,7 @@ class Option:
     side: str
     day: date
     strike: float
-    oi: int
+    oi: int | None
     gamma: float | None
     iv: float | None
     quoted: float | None
@@ -188,8 +188,9 @@ def parse_option(row, day, side):
         for key in ("multiplier", "contractMultiplier", "contractSize"):
             if key in obj and number(obj[key], 1e4) != MULTIPLIER:
                 raise ValueError("Adjusted contract")
-    oi = number(row["openInterest"], 1e9, zero=True)
-    if not oi.is_integer():
+    raw_oi = row.get("openInterest")
+    oi = None if raw_oi in (None, "") else number(raw_oi, 1e9, zero=True)
+    if oi is not None and not oi.is_integer():
         raise ValueError("Invalid open interest")
     greeks = detail.get("greeks") or {}
     bid, bt = observed(row, "bid")
@@ -199,7 +200,7 @@ def parse_option(row, day, side):
         raise ValueError("Crossed option quote")
     volume = optional(row.get("volume"), 1e10, zero=True)
     iv = optional(greeks.get("impliedVolatility"), 6)
-    return Option(side, day, strike, int(oi), optional(greeks.get("gamma"), 10, zero=True),
+    return Option(side, day, strike, int(oi) if oi is not None else None, optional(greeks.get("gamma"), 10, zero=True),
                   iv if iv and iv >= 1e-6 else None, max(bt or 0, at or 0) or None,
                   signed_delta(greeks.get("delta"), side),
                   int(volume) if volume is not None and volume.is_integer() else None,
@@ -276,6 +277,11 @@ def calculate(chains, days, spot, ratio, at, intelligence=None):
         coverage.update(counts)
         fresh_sides = set()
         for row in rows:
+            if row.oi is None:
+                coverage["missing_oi"] += 1
+                if abs(row.strike-spot) <= .02*spot:
+                    incomplete_near_spot = True
+                continue
             group = groups[row.side, row.strike]
             group["all_oi"] += row.oi
             fresh = row.quoted is not None and opened[0] <= row.quoted and 0 <= at-row.quoted <= 15

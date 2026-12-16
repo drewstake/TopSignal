@@ -178,6 +178,21 @@ class Schedule:
         self.retries = Counter()
         self.unique = set()
 
+    def resume(self, path, close):
+        """Resume only successful post-grace reads from this session, newest IDs first."""
+        if not path.is_file():
+            return
+        with closing(sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=1)) as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='polls'").fetchone():
+                return
+            for code, received, mode in db.execute(
+                "SELECT symbol,received_ns,mode FROM polls ORDER BY id DESC LIMIT 50000"
+            ):
+                if received < int((close+90)*1e9):
+                    break
+                if mode == "backfill":
+                    self.completed.add(code)
+
     def batch(self, state, core, now, mode):
         if mode == "backfill":
             excluded = self.completed | {c for c, n in self.retries.items() if n >= 3}
@@ -242,6 +257,9 @@ def record(stop, path, root, *, scanning=False):
                 shared = book(owner, day)
                 if health.get("day") != day.isoformat():
                     schedule = Schedule()
+                    if scanning and mode == "backfill":
+                        schedule.resume(folder/"options.sqlite3", hours[1])
+                    health.update(resumed=len(schedule.completed), unique_contracts=0)
                     health.update(day=day.isoformat(), inserted=0, polls=0, failures=0, window_cuts=0, sweeps=0)
                     health.pop("latest_trade_ms", None)
                     refresh = 0
@@ -263,7 +281,11 @@ def record(stop, path, root, *, scanning=False):
                     refresh = now+60
                     health.update(mode=mode, contracts=len(core), anchor=spot)
                 codes = schedule.batch(shared, core, now, mode)
-                health.update(universe=len(shared.directory), pending=len(shared.pending), core=len(core))
+                with shared.lock:
+                    if mode == "backfill":
+                        for code in schedule.completed.intersection(shared.pending):
+                            shared.pending.pop(code, None)
+                    health.update(universe=len(shared.directory), pending=len(shared.pending), core=len(core))
                 if not codes:
                     if mode == "backfill" and (not scanning or shared.closed):
                         if shared.select(1, schedule.completed | {k for k,v in schedule.retries.items() if v >= 3}, now):
@@ -305,10 +327,6 @@ def record(stop, path, root, *, scanning=False):
                         health["window_cuts"] += cut
                         if latest:
                             health["latest_trade_ms"] = max(latest, health.get("latest_trade_ms", 0))
-                if mode == "backfill":
-                    with shared.lock:
-                        for code in schedule.completed.intersection(shared.pending):
-                            shared.pending.pop(code, None)
                 health.update(failed_contracts=list(schedule.retries)[:50] or failed,
                               sweeps=health["sweeps"]+1, pending=len(shared.pending))
                 report(folder, health, "partial" if failed else "recording")

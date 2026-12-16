@@ -158,7 +158,7 @@ export const QqqLevelsPanel = memo(function QqqLevelsPanel({contract, owner, onL
           {data.expirations.length} of {data.available_expirations} expirations · {coverage.used_C}/{coverage.C} calls · {coverage.used_P}/{coverage.P} puts
           {" "}· Inputs and ranked strikes</summary>
           <p className="my-1">{data.expirations.join(" · ")}</p>
-          <p>Excluded · {coverage.stale ?? 0} old or undated quotes · {coverage.invalid ?? 0} invalid rows · {coverage.missing_gamma ?? 0} missing gamma.
+          <p>Excluded · {coverage.stale ?? 0} old or undated quotes · {coverage.invalid ?? 0} invalid rows · {coverage.missing_gamma ?? 0} missing gamma · {coverage.missing_oi ?? 0} missing open interest.
             {" "}{coverage.missing_iv ?? 0} rows without usable IV left out of flip modeling. Quote times do not date the Greeks or daily open interest.</p>
           <div className="mt-2 grid gap-1 sm:grid-cols-2">
             {data.walls.map(w => <p key={w.side+w.rank} className="tabular-nums">

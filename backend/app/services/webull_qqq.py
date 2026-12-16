@@ -68,7 +68,7 @@ def compare(public, data, now):
         if other is not None and row.gamma is not None:
             gamma.append(abs(other-row.gamma))
         interest = optional(item.get("open_interest"), 1e9, zero=True)
-        if interest is not None and interest.is_integer():
+        if row.oi is not None and interest is not None and interest.is_integer():
             oi.append(interest == row.oi)
         bid, ask = (optional(item.get(k), 1e4) for k in ("bid", "ask"))
         if (bid and ask and ask >= bid and row.bid and row.ask and row.bid_at and row.ask_at

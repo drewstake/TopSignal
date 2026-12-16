@@ -12,7 +12,7 @@ import pytest
 
 from app.services import qqq_chain as chain, qqq_collector as feed, webull_chain as wc, webull_options as op
 from app.services.qqq_intelligence import flow
-from app.services.qqq_levels import Option, Quote, session
+from app.services.qqq_levels import Option, Quote, calculate, parse_option, session
 
 DAY = date(2026, 12, 16)
 AT = session(DAY)[0]+120
@@ -45,6 +45,39 @@ def test_snapshot_fields_clocks_duplicates_identity_and_delay():
         assert wc.parse([row], [CODE], AT)[CODE].quoted is None
     with pytest.raises(ValueError):
         wc.parse([raw(), raw()], [CODE, PUT], AT)
+
+
+@pytest.mark.parametrize("missing", ["",None])
+def test_missing_oi_preserves_quotes_and_activity_without_false_exposure(missing):
+    state = chain.Book(DAY)
+    observation = wc.parse([raw(open_interest=missing)], [CODE], AT)
+    assert observation[CODE].oi is None and observation[CODE].bid == 1.1
+    state.observe("webull", observation, AT)
+    assert state.select(1, set(), AT) == [CODE]
+    backup = {DAY: ([PUBLIC], Counter(C=1))}
+    assert state.merge([DAY], backup, AT)[1] == backup
+    record = dict(instrument=dict(symbol=CODE, type="OPTION"), optionDetails=dict(strikePrice=641),
+                  outcome="SUCCESS", openInterest=missing, volume=3)
+    assert parse_option(record, DAY, "C").oi is None
+    rows = [observation[CODE], replace(PUBLIC, strike=642), replace(PUBLIC, side="P", strike=640)]
+    result = calculate({DAY: (rows,Counter(C=2,P=1))}, [DAY], 641, 41, AT)
+    assert result["coverage"]["missing_oi"] == 1 and result["coverage"]["used_C"] == 1
+    assert result["flip"] is None and result["oi_peaks"]["C"]["strike"] == 642
+    assert wc.parse([raw(open_interest="0")], [CODE], AT)[CODE].oi == 0
+
+
+def test_resume_skips_only_post_close_successes(tmp_path):
+    path = tmp_path/"test.sqlite3"
+    end = session(DAY)[1]
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("CREATE TABLE polls(id INTEGER PRIMARY KEY,symbol,received_ns,mode)")
+        db.executemany("INSERT INTO polls(symbol,received_ns,mode) VALUES(?,?,?)",
+                       [(PUT, int((end-86400)*1e9), "backfill"), (PUT, int((end+30)*1e9), "session"),
+                        (CODE, int((end+600)*1e9), "backfill")])
+    scheduler = op.Schedule()
+    scheduler.resume(path, end)
+    assert scheduler.completed == {CODE}
+    assert scheduler.batch(chain.Book(DAY), [PUT, CODE], end+900, "backfill") == [PUT]
 
 
 def test_preference_freshness_and_switch_do_not_manufacture_flow():
@@ -103,6 +136,20 @@ def test_snapshot_rotation_interleaves_and_finishes_every_series():
         rotation.advance(len(codes), False)
     assert seen == sorted(state.directory)
     assert not rotation.wide
+
+
+def test_slow_front_rotation_reserves_broad_requests(monkeypatch):
+    state = chain.Book(DAY)
+    state.directory = {CODE: DAY, PUT: DAY}
+    rotation = wc.Rotation()
+    clock = iter(range(0,2000,20))
+    monkeypatch.setattr(wc.time, "monotonic", lambda: next(clock))
+    turns = []
+    for _ in range(20):
+        batch = rotation.next(state, False)
+        turns.append(rotation.fast_turn)
+        rotation.advance(len(batch), False)
+    assert rotation.fast_weight == 3 and turns[-12:].count(False) == 3
 
 
 def test_snapshot_archive_and_provider_clocks(tmp_path):

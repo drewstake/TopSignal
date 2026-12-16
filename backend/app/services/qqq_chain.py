@@ -104,7 +104,7 @@ class Book:
         by_day = {}
         for code, row in primary.items():
             if (row.quoted and self.start <= row.quoted <= now and now-row.quoted <= 15
-                    and row.gamma is not None and (row.bid or row.ask)
+                    and row.oi is not None and row.gamma is not None and (row.bid or row.ask)
                     and not (row.bid and row.ask and row.bid > row.ask)):
                 by_day.setdefault(row.day, {})[code] = row
         expected = Counter(directory.values())

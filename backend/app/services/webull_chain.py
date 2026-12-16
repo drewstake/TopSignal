@@ -24,15 +24,16 @@ def snapshot(raw, requested, now):
         raise ValueError("Unverified contract")
     expiry, side, strike = match.groups()
     day = datetime.strptime(expiry, "%y%m%d").date()
-    oi = size(raw.get("open_interest"))
-    if oi is None or Decimal(raw["strike_price"])*1000 != int(strike):
+    raw_oi = raw.get("open_interest")
+    oi = size(raw_oi)
+    if (oi is None and raw_oi not in ("", None)) or Decimal(raw["strike_price"])*1000 != int(strike):
         raise ValueError("Invalid contract fields")
     def clock(key):
         stamp = optional(raw.get(key), 1e14)
         return stamp/1000 if stamp and stamp/1000 <= now+2 else None
     bid, ask = (optional(raw.get(k), 1e4, zero=True) for k in ("bid", "ask"))
     quote = clock("quote_time")
-    if bid and ask and bid > ask:
+    if not (bid or ask) or (bid and ask and bid > ask):
         quote = None
     return Option(side, day, int(strike)/1000, oi, optional(raw.get("gamma"), 10, zero=True),
                   optional(raw.get("imp_vol"), 6), quote, signed_delta(raw.get("delta"), side),
@@ -75,6 +76,9 @@ class Rotation:
         self.fast, self.wide = deque(), deque()
         self.fast_turn = True
         self.passes = 0
+        self.turn = 0
+        self.fast_weight = 1
+        self.started = None
 
     def next(self, state, backfill):
         if not self.wide:
@@ -89,6 +93,16 @@ class Rotation:
             codes = state.universe()
             front = [c for c in codes if c[:9] == codes[0][:9]]
             self.fast.extend(dict.fromkeys((*state.core, *front)))
+            # Aim for a fresh front expiry within the 15 s valuation limit.
+            # Even during slow responses, give the wider chain at least one in four starts.
+            now = time.monotonic()
+            if self.started is not None:
+                elapsed = now-self.started
+                if elapsed > 13:
+                    self.fast_weight = min(3, self.fast_weight+1)
+                elif elapsed < 9:
+                    self.fast_weight = max(1, self.fast_weight-1)
+            self.started = now
         queue = self.fast if self.fast_turn else self.wide
         return list(islice(queue, 20))
 
@@ -96,7 +110,8 @@ class Rotation:
         target = self.wide if backfill or not self.fast_turn else self.fast
         for _ in range(count):
             target.popleft()
-        self.fast_turn = not self.fast_turn
+        self.turn = (self.turn+1) % (self.fast_weight+1)
+        self.fast_turn = self.turn < self.fast_weight
 
 
 def scan(stop, path, root, *, directory=False):
