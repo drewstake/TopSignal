@@ -14,6 +14,7 @@ INSTRUMENT = {"symbol": "QQQ", "type": "EQUITY"}
 API = "https://api.public.com/"
 TOKEN = "userapiauthservice/personal/access-tokens"
 ACCOUNTS = "userapigateway/trading/account"
+SPACING = .15  # at most seven starts in a rolling second
 
 
 class FeedError(Exception):
@@ -79,7 +80,7 @@ class PublicQQQ:
             if not trading(time.time()):
                 raise FeedError("Options session ended")
             # Below Public's account-wide 10 requests/second, including retries.
-            self.next_request = time.monotonic()+.21
+            self.next_request = time.monotonic()+SPACING
         try:
             return await asyncio.to_thread(self.fetch, path, payload, self.token)
         except FeedError as exc:
@@ -121,7 +122,8 @@ class PublicQQQ:
 
     async def chains(self, days):
         # Leave room for a timed equity quote on the same rate limiter.
-        slots = asyncio.Semaphore(3)
+        start = time.monotonic()
+        slots = asyncio.Semaphore(4)
         async def chain(day):
             async with slots:
                 data = await self.request(self.path+"option-chain",
@@ -132,6 +134,21 @@ class PublicQQQ:
         if self.paused:
             raise self.paused
         chains = {day: result for day, result in zip(days, results) if not isinstance(result, BaseException)}
+        # Repair at most two isolated holes, nearest first. Don't amplify an
+        # outage, retry an access denial or race the next scheduled sweep.
+        missing = sorted(set(days)-chains.keys())
+        self.repairs = 0
+        if chains and 0 < len(missing) <= 2 and time.monotonic()-start < 6:
+            for day in missing:
+                try:
+                    if time.monotonic()-start >= 7:
+                        break
+                    chains[day] = await chain(day)
+                    self.repairs += 1
+                except (FeedError, ValueError, TimeoutError, TypeError, KeyError):
+                    if self.paused:
+                        raise self.paused
+                    break
         if not chains:
             raise FeedError("QQQ chains unavailable")
         return chains

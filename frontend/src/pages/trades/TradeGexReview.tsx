@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { requestJson } from "../../lib/api";
 import { NasdaqGexPanel, type GexLine } from "../bot/NasdaqGexPanel";
+import { price, usd, type OptionsContext } from "../bot/qqqOverlay";
 import type { ExecutionEvidence } from "./TradeRecordingEvidence";
 import type { ProgressTimeline } from "./TradeProgress";
 
@@ -15,13 +16,20 @@ export function TradeGexReview({contract,entry,fills,timeline}: {
   const [lines,setLines] = useState<GexLine[]>([]);
   const [tape,setTape] = useState<Tape|null>(null);
   const [error,setError] = useState(false);
+  const [options, setOptions] = useState<OptionsContext|null>();
+  const [show, setShow] = useState(true);
+  const micro = contract.includes(".MNQ.");
   useEffect(()=>{
     const controller = new AbortController();
-    requestJson<Tape>("/api/market-data/nasdaq-gex/entry-tape", {signal:controller.signal,query:{contract,as_of:entry.at}})
+    requestJson<{snapshot: OptionsContext|null}>("/api/market-data/nasdaq-gex/qqq/at",
+      {signal:controller.signal,query:{contract,as_of:entry.at}})
+      .then(r=>{if (!controller.signal.aborted) setOptions(r.snapshot ?? null);})
+      .catch(()=>{if (!controller.signal.aborted) setOptions(null);});
+    if (micro) requestJson<Tape>("/api/market-data/nasdaq-gex/entry-tape", {signal:controller.signal,query:{contract,as_of:entry.at}})
       .then(r=>{if (!controller.signal.aborted) setTape(r);})
       .catch(()=>{if (!controller.signal.aborted) setError(true);});
     return ()=>controller.abort();
-  },[contract,entry.at]);
+  },[contract,entry.at,micro]);
   const first = Date.parse(entry.at)/1000;
   const samples = (timeline?.samples ?? []).filter(s=>s.mark!=null && !s.issue && s.ts>=first);
   const marks = samples.map(s=>s.mark!);
@@ -32,19 +40,33 @@ export function TradeGexReview({contract,entry,fills,timeline}: {
   const end = Math.max(first+1,...fills.map(f=>f.ts),...samples.map(s=>s.ts));
   const x = (ts:number) => 65+(ts-first)/(end-first)*615;
   const y = (p:number) => 130-110*(p-lo)/(hi-lo);
+  const levels = show && options ? [
+    ...options.walls.map(w=>({label:w.side === "C" ? "Call" : "Put", price:w.price, color:w.side === "C" ? "#ff858b" : "#51d5ab"})),
+    ...(options.flip ? [{label:"Flip", price:options.flip.price, color:"#be94ff"}] : []),
+  ] : [];
   return <div className="my-4 space-y-2">
-    <NasdaqGexPanel contract={contract} asOf={entry.at} entryPrice={entry.price} onLines={setLines}/>
-    {lines.length>0 && <svg role="img" aria-label="Entry-time gamma levels with recorded MNQ prices and broker fills" viewBox="0 0 750 154" className="w-full rounded-xl bg-slate-900">
+    {micro && <NasdaqGexPanel contract={contract} asOf={entry.at} entryPrice={entry.price} onLines={setLines}/>}
+    <div className="flex flex-wrap gap-x-3 gap-y-1 text-xs text-app-muted">
+      {options ? <>
+        <label className="flex items-center gap-1 text-app-text"><input type="checkbox" checked={show}
+          onChange={e=>setShow(e.target.checked)}/>QQQ at entry · {options.expiration}</label>
+        {levels.map(l=><span key={l.label} style={{color:l.color}}>{l.label} {price(l.price)} ({(l.price-entry.price).toFixed(2)} pts)</span>)}
+        <span>Net {usd(options.net)} · {options.regime ?? "Earlier model"} · published {(first-options.available).toFixed(1)}s before entry</span>
+      </> : options === null ? "No fresh QQQ publication at entry." : "Reading QQQ history…"}
+    </div>
+    {(lines.length>0 || levels.length>0) && <svg role="img" aria-label="Entry-time gamma levels with recorded prices and broker fills" viewBox="0 0 750 154" className="w-full rounded-xl bg-slate-900">
       {[lo,entry.price,hi].map((v,i)=><text key={i} x="5" y={y(v)+4} fill="#aab4c6" fontSize="10">{v.toFixed(2)}</text>)}
       {lines.filter(l=>l.price>=lo && l.price<=hi).map(l=><g key={l.price+"-"+l.flip}>
         <line x1="64" x2="687" y1={y(l.price)} y2={y(l.price)} stroke={l.flip?"#e9a64f":"#8d83d7"} strokeDasharray="4 3"/>
         <text x="689" y={y(l.price)+3} fontSize="10" fill="#c4b5fd">{l.price.toFixed(2)}</text></g>)}
+      {levels.filter(l=>l.price>=lo && l.price<=hi).map(l=><line key={l.label} x1="64" x2="687"
+        y1={y(l.price)} y2={y(l.price)} stroke={l.color} strokeDasharray="6 3"><title>QQQ {l.label} {price(l.price)}</title></line>)}
       {samples.map((s,i)=><circle key={s.id ?? i} cx={x(s.ts)} cy={y(s.mark!)} r="1.5" fill="#70b7cf"/>)}
       {fills.map(f=><circle key={f.trade_id} cx={x(f.ts)} cy={y(f.price)} r="4" fill={f.side==="BUY"?"#69d2ac":"#f89d98"}><title>{f.side} {f.quantity} @ {f.price}</title></circle>)}
       <text x="65" y="148" fill="#adb9c9" fontSize="10">Entry · broker fills and observed marks</text>
       <text x="680" y="148" textAnchor="end" fill="#adb9c9" fontSize="10">+{Math.round(end-first)} s</text>
     </svg>}
-    <p className="text-xs text-app-muted">{tape ? <>Recorded 30 s before entry · {tape.coverage} · bid {fmt(tape.bid)} / ask {fmt(tape.ask)} · displayed depth {fmt(tape.bid_size)} bid / {fmt(tape.ask_size)} ask contracts · print volume {fmt(tape.volume)} · provider buy−sell delta {fmt(tape.delta)} · unclassified volume {fmt(tape.unknown_volume)}</> :
-      error ? "Recorded pre-entry depth and volume unavailable." : "Reading recorded pre-entry depth and volume…"}</p>
+    {micro && <p className="text-xs text-app-muted">{tape ? <>Recorded 30 s before entry · {tape.coverage} · bid {fmt(tape.bid)} / ask {fmt(tape.ask)} · displayed depth {fmt(tape.bid_size)} bid / {fmt(tape.ask_size)} ask contracts · print volume {fmt(tape.volume)} · provider buy−sell delta {fmt(tape.delta)} · unclassified volume {fmt(tape.unknown_volume)}</> :
+      error ? "Recorded pre-entry depth and volume unavailable." : "Reading recorded pre-entry depth and volume…"}</p>}
   </div>;
 }

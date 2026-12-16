@@ -1,7 +1,7 @@
 """One production API lifespan task, independent of bot, accounts and browsers."""
 import asyncio
 from contextlib import closing
-from datetime import datetime
+from datetime import date, datetime
 import json
 import os
 from pathlib import Path
@@ -16,12 +16,14 @@ from cryptography.fernet import Fernet
 from .nasdaq_gex_import import timestamp
 from .probabilistic_shadow import cache_root
 from .public_qqq import FeedError, PublicQQQ
+from .qqq_intelligence import Intelligence
+from .qqq_history import location, prepare
+from .webull_qqq import Comparison, sample
 from .qqq_levels import (
-    Basis, CONTRACT, MODEL, Quote, TRADING_TZ, calculate, expirations,
+    Basis, CONTRACT, LEGACY_MODEL, MODEL, Quote, TRADING_TZ, calculate, expirations,
     number, session, trading,
 )
 
-MAX_BYTES = 4 * 1024**3
 INTERVAL = 10
 
 
@@ -66,10 +68,13 @@ def recorder(status, root, owner, at):
     return contract, Quote((bid+ask)/2, received-max(ages)/1000)
 
 
-def build(days, chains, spot, contract, future, ratio, at):
+def build(days, chains, spot, contract, future, ratio, at, intelligence=None):
     if not trading(at):
         raise ValueError("Session ended")
     scopes = expirations(days, at)
+    if intelligence is None:
+        intelligence = Intelligence()
+    intelligence.begin(contract, at, scopes)
     by_dates, results = {}, {}
     for scope, dates in scopes.items():
         if not dates or any(day not in chains for day in dates):
@@ -77,7 +82,7 @@ def build(days, chains, spot, contract, future, ratio, at):
         key = tuple(dates)
         if key not in by_dates:
             try:
-                by_dates[key] = calculate(chains, dates, spot.price, ratio, at)
+                by_dates[key] = calculate(chains, dates, spot.price, ratio, at, intelligence)
             except ValueError:
                 continue
         results[scope] = by_dates[key]
@@ -85,7 +90,8 @@ def build(days, chains, spot, contract, future, ratio, at):
         raise FeedError("No fresh two-sided QQQ coverage")
     return dict(model=MODEL, contract=contract, qqq=spot.price, qqq_at=spot.at,
                 future=future.price, future_at=future.at, ratio=ratio, valued=at,
-                available_expirations=len(scopes["all"]), has_today=bool(scopes["today"]),
+                available_expirations=len(scopes["all"]), received_expirations=len(chains),
+                has_today=bool(scopes["today"]),
                 scopes=results)
 
 
@@ -93,13 +99,9 @@ def archive(path, snapshot):
     # No contracts, quotes history, identities or API payloads. Compact derived
     # levels include the two input midpoints and clocks for point-in-time research.
     path.parent.mkdir(parents=True, exist_ok=True)
-    if shutil.disk_usage(path.parent).free < 10 * 1024**3:
-        raise OSError("Capacity floor")
     payload = zlib.compress(json.dumps(snapshot, separators=(",", ":"), allow_nan=False).encode())
     with closing(sqlite3.connect(path, timeout=1)) as db, db:
-        size = db.execute("PRAGMA page_size").fetchone()[0]
-        db.execute(f"PRAGMA max_page_count={MAX_BYTES//size}")
-        db.execute("CREATE TABLE IF NOT EXISTS levels(available REAL PRIMARY KEY, payload BLOB NOT NULL)")
+        prepare(db, path)
         # A late partial sweep must not erase the last successful close for
         # other filters. Only these four pointers change. History stays immutable.
         db.execute("CREATE TABLE IF NOT EXISTS latest(scope TEXT PRIMARY KEY, available REAL NOT NULL)")
@@ -116,7 +118,7 @@ def as_of(path, cutoff):
                          (cutoff,)).fetchone()
     if row:
         data = json.loads(zlib.decompress(row[0]))
-        if data["model"] == MODEL:
+        if data["model"] in (MODEL, LEGACY_MODEL):
             return data
     return None
 
@@ -128,7 +130,7 @@ def last_observations(path, cutoff):
         rows = db.execute("SELECT payload FROM levels WHERE available IN (SELECT available FROM latest) "
                           "AND available<=? ORDER BY available", (cutoff,))
         snapshots = [json.loads(zlib.decompress(row[0])) for row in rows]
-    return [s for s in snapshots if s["model"] == MODEL]
+    return [s for s in snapshots if s["model"] in (MODEL, LEGACY_MODEL)]
 
 
 class Collector:
@@ -138,6 +140,10 @@ class Collector:
         self.problem = "Public feed unavailable"
         self.storage_warning = False
         self.basis = Basis()
+        self.intelligence = Intelligence()
+        self.comparison = Comparison()
+        self.attempts = self.complete = 0
+        self.observation_warning = False
         self.delivery = None
         self.fresh_scopes = set()
 
@@ -177,10 +183,17 @@ class Collector:
         else:
             status = "live"
         snapshot = {k: v for k, v in data.items() if k != "scopes"}
+        if "flow" in result:
+            key = tuple(date.fromisoformat(day) for day in result["expirations"])
+            clock, leaders = self.intelligence.leaders.get(key, (None, []))
+            result = dict(result, flow=dict(result["flow"], leaders=leaders if clock == data["valued"] else []))
         return dict(scope=scope, status=status, reason=reason, server_time=now, expires=expires,
+                    observation_warning=self.observation_warning, attempts=self.attempts, complete=self.complete,
+                    webull=dict(self.comparison.latest, attempts=self.comparison.attempts,
+                                matches=self.comparison.success),
                     close=close, storage_warning=self.storage_warning, snapshot={**snapshot, **result})
 
-    async def paired(self, status, root, client):
+    async def paired(self, status, root, client, count):
         # Schedule near a recorder publication during the sweep. Account for
         # Public's second-resolution clock and a short queue at the pacer.
         def publication():
@@ -190,7 +203,10 @@ class Collector:
             now = time.time()
             if not 0 <= now-last <= 8:
                 raise ValueError("Stalled recorder")
-            delay = 3.5 + (last+.6-now-3.5) % 5
+            # Closest five-second publication to the expected end of this sweep.
+            from .public_qqq import SPACING
+            earliest = max(.1, min(5., count*SPACING-2.5))
+            delay = earliest + (last+.55-now-earliest) % 5
             await asyncio.sleep(delay)
             spot = await client.spot()
             now = time.time()
@@ -206,7 +222,7 @@ class Collector:
     async def cycle(self, client, status, root, path):
         start = time.monotonic()
         days = await client.active()
-        chains, pair = await asyncio.gather(client.chains(days), self.paired(status, root, client),
+        chains, pair = await asyncio.gather(client.chains(days), self.paired(status, root, client, len(days)),
                                             return_exceptions=True)
         for result in (chains, pair):
             if isinstance(result, BaseException):
@@ -214,9 +230,13 @@ class Collector:
         spot, contract, future, ratio = pair
         if time.time()-min(spot.at, future.at) > 7:
             raise PairUnavailable
-        data = await asyncio.to_thread(build, days, chains, spot, contract, future, ratio, time.time())
-        data.update(available=time.time(), duration=round(time.monotonic()-start, 3))
+        data = await asyncio.to_thread(build, days, chains, spot, contract, future, ratio, time.time(),
+                                       self.intelligence)
+        data.update(available=time.time(), duration=round(time.monotonic()-start, 3), repairs=client.repairs)
         self.publish(data)
+        self.complete += int("all" in data["scopes"])
+        if days[0] in chains:
+            self.comparison.submit(data["available"], sample(chains[days[0]][0], spot.price))
         try:
             await asyncio.to_thread(archive, path, data)
             self.storage_warning = False
@@ -236,7 +256,7 @@ class Collector:
             except Exception:
                 self.problem = "Public credential unavailable"
                 await asyncio.sleep(60)
-        path = root/"qqq-levels-v1"/owner/"levels.sqlite3"
+        path = location(root, owner)
         try:
             saved = await asyncio.to_thread(last_observations, path, time.time())
             for observation in saved:
@@ -244,13 +264,22 @@ class Collector:
                 self.problem = "Waiting for the first Public refresh"
         except Exception:
             self.storage_warning = True
-        client, failures = PublicQQQ(secret), 0
+        secondary = asyncio.create_task(self.comparison.run(status, owner))
+        try:
+            await self.collect(PublicQQQ(secret), status, root, path)
+        finally:
+            secondary.cancel()
+            await asyncio.gather(secondary, return_exceptions=True)
+
+    async def collect(self, client, status, root, path):
+        failures = 0
         while True:
             if not trading(time.time()):
                 await asyncio.sleep(5)
                 continue
             start, retry = time.monotonic(), 0
             try:
+                self.attempts += 1
                 await self.cycle(client, status, root, path)
                 failures = 0
             except PairUnavailable:

@@ -10,12 +10,14 @@ from statistics import median
 import numpy as np
 
 from .nasdaq_gex_import import timestamp
-from .nasdaq_gex_model import YEAR, SQRT_2PI, _crossings
+from .nasdaq_gex_model import SQRT_2PI, _crossings
 from .trading_day import TRADING_TZ, futures_holiday_schedule
 
-MODEL = "qqq-public-gamma-ratio-v1"
+LEGACY_MODEL = "qqq-public-gamma-ratio-v1"
+MODEL = "qqq-public-gamma-ratio-v2"
+YEAR = 365.25 * 86400
 MULTIPLIER = 100
-CONTRACT = re.compile(r"CON\.F\.US\.M?NQ\.([HMUZ]\d{2})")
+CONTRACT = re.compile(r"CON\.F\.US\.[EM]?NQ\.([HMUZ]\d{2})")
 OSI = re.compile(r"QQQ(\d{6})([CP])(\d{8})")
 MAX_WALLS = 5
 
@@ -103,7 +105,7 @@ def mapped(strike, ratio):
     return floor(number(strike, 1e4)*number(ratio, 100)*4 + .5)/4
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Option:
     side: str
     day: date
@@ -112,6 +114,14 @@ class Option:
     gamma: float | None
     iv: float | None
     quoted: float | None
+    delta: float | None = None
+    volume: int | None = None
+    last: float | None = None
+    traded: float | None = None
+    bid: float | None = None
+    ask: float | None = None
+    bid_at: float | None = None
+    ask_at: float | None = None
 
 
 def optional(value, maximum, *, zero=False):
@@ -119,6 +129,27 @@ def optional(value, maximum, *, zero=False):
         return number(value, maximum, zero=zero)
     except (ValueError, OverflowError):
         return None
+
+
+def observed(row, field):
+    price = optional(row.get(field), 1e4)
+    if price is not None:
+        try:
+            return price, timestamp(row[field+"Timestamp"])
+        except (TypeError, ValueError, KeyError, OverflowError, AttributeError):
+            pass
+    return None, None
+
+
+def signed_delta(value, side):
+    try:
+        if not isinstance(value, bool):
+            delta = float(value)
+            if 0 <= (delta if side == "C" else -delta) <= 1:
+                return delta
+    except (TypeError, ValueError, OverflowError):
+        pass
+    return None
 
 
 def parse_option(row, day, side):
@@ -138,15 +169,18 @@ def parse_option(row, day, side):
     if not oi.is_integer():
         raise ValueError("Invalid open interest")
     greeks = detail.get("greeks") or {}
-    times = []
-    for field in ("bid", "ask"):
-        if optional(row.get(field), 1e4):
-            try:
-                times.append(timestamp(row[field+"Timestamp"]))
-            except (TypeError, ValueError, KeyError):
-                pass
+    bid, bt = observed(row, "bid")
+    ask, at = observed(row, "ask")
+    last, traded = observed(row, "last")
+    if bid and ask and bid > ask:
+        raise ValueError("Crossed option quote")
+    volume = optional(row.get("volume"), 1e10, zero=True)
+    iv = optional(greeks.get("impliedVolatility"), 6)
     return Option(side, day, strike, int(oi), optional(greeks.get("gamma"), 10, zero=True),
-                  optional(greeks.get("impliedVolatility"), 6), max(times, default=None))
+                  iv if iv and iv >= 1e-6 else None, max(bt or 0, at or 0) or None,
+                  signed_delta(greeks.get("delta"), side),
+                  int(volume) if volume is not None and volume.is_integer() else None,
+                  last, traded, bid, ask, bt, at)
 
 
 def parse_chain(chain, day):
@@ -202,7 +236,7 @@ def flip_level(rows, spot, at, gross, net):
     return None
 
 
-def calculate(chains, days, spot, ratio, at):
+def calculate(chains, days, spot, ratio, at, intelligence=None):
     """Aggregate once per distinct expiration set. OI ranks don't depend on Greeks."""
     number(spot, 1e4)
     groups = defaultdict(lambda: {"exposure": 0., "oi": 0, "all_oi": 0, "days": set(), "quoted": at})
@@ -256,6 +290,13 @@ def calculate(chains, days, spot, ratio, at):
                               quoted=g["quoted"]))
     net = totals["C"]-totals["P"]
     flip = None if incomplete_near_spot or coverage["invalid"] else flip_level(valid, spot, at, sum(totals.values()), net)
-    return dict(walls=walls, oi_peaks=oi_peaks, totals=totals, net=net, coverage=dict(coverage),
-                expirations=[d.isoformat() for d in days], oldest=min(r.quoted for r in valid),
-                flip=dict(strike=flip, price=mapped(flip, ratio)) if flip else None)
+    result = dict(walls=walls, oi_peaks=oi_peaks, totals=totals, net=net, coverage=dict(coverage),
+                  expirations=[d.isoformat() for d in days], oldest=min(r.quoted for r in valid),
+                  flip=dict(strike=flip, price=mapped(flip, ratio)) if flip else None)
+    if intelligence is not None:
+        # An unavailable optional diagnostic must not discard a usable base view.
+        try:
+            intelligence.analyze(result, valid, days, spot, ratio, at, groups, incomplete_near_spot)
+        except (ArithmeticError, ValueError, TypeError, KeyError, IndexError):
+            result["analysis_unavailable"] = True
+    return result

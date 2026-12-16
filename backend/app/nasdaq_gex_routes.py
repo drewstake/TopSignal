@@ -38,6 +38,22 @@ def _cutoff(as_of):
     return as_of.timestamp()
 
 
+@router.get("/qqq/at")
+def qqq_at(response: Response, contract: str, as_of: datetime, user: str = Depends(market_data_user_id)):
+    from .services.qqq_history import lookup
+    from .services.qqq_levels import CONTRACT
+    if not CONTRACT.fullmatch(contract):
+        raise HTTPException(422, "Select a dated MNQ or NQ delivery.")
+    response.headers["Cache-Control"] = "private, no-store"
+    cutoff = _cutoff(as_of)
+    if not _reads.acquire(blocking=False):
+        raise HTTPException(429, "Options history is busy.")
+    try:
+        return dict(cutoff=cutoff, snapshot=lookup(user, contract, cutoff))
+    finally:
+        _reads.release()
+
+
 @router.get("/levels")
 def get_levels(response: Response, contract: str = Query(max_length=40), as_of: datetime | None = None,
                scope: Literal["all","today"]="all", mode: Literal["auto","daily","intraday","live"]="auto",

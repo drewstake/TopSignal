@@ -1,13 +1,14 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Button } from "../../components/ui/Button";
 import { ApiError, requestJson } from "../../lib/api";
+import { price, usd, type OptionsContext } from "../bot/qqqOverlay";
 
 type Signal = { id: number; at: string; contract: string; imbalance: "bid-heavy" | "ask-heavy"; rule: string };
 type SignalPage = { account_id: number; signals: Signal[]; day: string | null; previous_day: string | null;
   next_day: string | null; next_before: number | null };
-type Exit = { at: string; price: number; reason: string; gross: number; fees: number; net: number };
+type Exit = { at: string; price: number; reason: string; gross: number; fees: number; net: number; options?: OptionsContext|null };
 type Outcome = { account_id: number; id: number; entry: number | null; side: string; quantity: number;
-  exits: Record<string, Exit | undefined>; coverage: string | null };
+  exits: Record<string, Exit | undefined>; coverage: string | null; options?: OptionsContext|null; entry_options?: OptionsContext|null };
 type Settings = { stop_a: string; target_a: string; stop_b: string; target_b: string;
   quantity: number; direction: "following" | "contrarian"; timed: boolean };
 const defaults: Settings = { stop_a: "25", target_a: "25", stop_b: "15", target_b: "30",
@@ -142,6 +143,14 @@ function SignalDay({ accountId, day, onDay }: { accountId: number; day: string; 
   </>;
 }
 
+function Conditions({view}: {view?: OptionsContext|null}) {
+  return <div className="text-xs text-app-muted">{view ? <>
+    QQQ {view.expiration} · {usd(view.net)} {view.regime && "· "+view.regime}<br/>
+    {view.walls.map(w => w.side+" "+price(w.price)).join(" · ")}
+    {view.flip && " · Flip "+price(view.flip.price)}
+  </> : "QQQ unavailable"}</div>;
+}
+
 function ReplayResults({ settings, rows, count }: { settings: Settings; rows: Outcome[]; count: number }) {
   const paired = rows.filter(r => r.exits.a && r.exits.b);
   const total = (key: string) => paired.length ? dollars.format(paired.reduce((sum, row) => sum + row.exits[key]!.net, 0)) : "—";
@@ -152,9 +161,10 @@ function ReplayResults({ settings, rows, count }: { settings: Settings; rows: Ou
     <p role="status">{rows.length} of {count} signals processed · {settings.quantity} MNQ · {settings.direction === "following" ? "Follow" : "Fade"} imbalance</p>
     <p className="topbot-muted">Net on {paired.length} signals with both exits resolved · A {total("a")} · B {total("b")}</p>
     <div className="topbot-stat-table"><table><thead><tr><th>Signal</th><th>Side / entry</th>{columns.map(([k, label]) => <th key={k}>{label}</th>)}</tr></thead>
-      <tbody>{rows.map(r => <tr key={r.id}><th>#{r.id}</th><td>{r.side} · {r.entry ?? "—"}</td>
+      <tbody>{rows.map(r => <tr key={r.id}><th>#{r.id}<Conditions view={r.options}/></th><td>{r.side} · {r.entry ?? "—"}
+        {r.entry != null && r.entry_options?.available !== r.options?.available && <Conditions view={r.entry_options}/>}</td>
         {columns.map(([k]) => { const exit = r.exits[k]; return <td key={k}>{exit
-          ? `${dollars.format(exit.net)} · ${exit.reason} @ ${exit.price}`
+          ? <>{`${dollars.format(exit.net)} · ${exit.reason} @ ${exit.price}`}<Conditions view={exit.options}/></>
           : `Unresolved · ${r.coverage ?? "No quote in exit window"}`}</td>; })}</tr>)}</tbody></table></div>
   </section>;
 }

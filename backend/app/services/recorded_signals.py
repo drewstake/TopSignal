@@ -183,6 +183,7 @@ def _run(cap, anchor, gap_at, brackets, direction, quantity, timed, result):
                 result["entry"] = sweep_price(entry_book, entry_best, quantity, sign == 1)
                 if result["entry"] is None:
                     return "Insufficient displayed entry size"
+                result["entry_at"] = now.isoformat()
             levels, best = (book.bids, bid) if sign == 1 else (book.asks, ask)
             sweep = sweep_price(levels, best, quantity, sign == -1)
             if sweep is None:
@@ -212,6 +213,7 @@ def simulated_fill(reason, price, at, sign, quantity, entry):
 
 
 def replay_signal(owner, account, signal_id, *, direction, quantity, stop_a, target_a, stop_b, target_b, timed=False):
+    from .qqq_history import lookup
     path = _study_path(owner, account)
     if not path.exists():
         raise SignalNotFound("signal_not_found")
@@ -238,6 +240,12 @@ def replay_signal(owner, account, signal_id, *, direction, quantity, stop_a, tar
                 raise ValueError("capture_id_mismatch")
             brackets = {"a": Bracket(stop_a, target_a), "b": Bracket(stop_b, target_b)}
             result["coverage"] = _run(cap, anchor, gap_at, brackets, direction, quantity, timed, result)
+    # Descriptive only. The simulator has already resolved every available fill.
+    result["options"] = lookup(owner, anchor["contract"], anchor["at"])
+    if result.get("entry_at"):
+        result["entry_options"] = lookup(owner, anchor["contract"], datetime.fromisoformat(result["entry_at"]).timestamp())
+    for fill in result["exits"].values():
+        fill["options"] = lookup(owner, anchor["contract"], datetime.fromisoformat(fill["at"]).timestamp())
     return result
 
 

@@ -116,3 +116,31 @@ it("expires a live label even when a request hangs and retains identified closed
   expect(screen.getByText("Market closed")).toBeTruthy();
   expect(onLines.mock.calls.at(-1)?.[0][0].label).toContain("CLOSED");
 });
+
+it("keeps intelligence collapsed and requires explicit choices for extra overlays", async () => {
+  const onLines = vi.fn();
+  const reading: QqqSnapshot = {...snapshot, regime: "pinning", confidence: "high", received_expirations: 31,
+    model_check: {checked: 3, coverage: .99, gamma_error: .04, move: 3.25, atm_iv: .34},
+    clusters: [{strike: 630, price: 26145, low: 629, high: 631, exposure: 500000, share: .25}],
+    trends: [{minutes: 1, seconds: 60, net: 2000, C: {shift: 1, change: .1}, P: {shift: 0, change: null}, flip_shift: null}],
+    flow: {seconds: 10, contracts: 20, premium: null, buys: null, sells: null, priced: 0, signed: 0, gamma: 750,
+      signed_gamma: null, compared: 2, resets: 0, unusual: 0, leaders: []},
+  };
+  vi.mocked(api.requestJson).mockResolvedValue({...feed, snapshot: reading});
+  render(<QqqLevelsPanel contract={contract} owner="test" onLines={onLines}/>);
+  await act(async () => {});
+  expect(screen.queryByText(/pinning/)).toBeNull();
+  fireEvent.click(screen.getByText("Options Intelligence"));
+  expect(screen.getByText(/pinning · high confidence/)).toBeTruthy();
+  expect(screen.getByText(/Gamma error 4.0%/)).toBeTruthy();
+  expect(screen.getByText(/20 contracts · — premium/)).toBeTruthy();
+  expect(screen.getByText(/strike \+1.00/)).toBeTruthy();
+  fireEvent.click(screen.getByText("Level settings"));
+  expect(onLines.mock.calls.at(-1)?.[0]).toHaveLength(4);
+  fireEvent.click(screen.getByLabelText("Expected move"));
+  fireEvent.click(screen.getByLabelText("Gamma clusters"));
+  expect(onLines.mock.calls.at(-1)?.[0].map((l: {label:string})=>l.label)).toEqual(
+    expect.arrayContaining(["PUT WALL + CLUSTER","+1σ","−1σ"]));
+  fireEvent.click(screen.getByText("Options Intelligence"));
+  expect(screen.queryByText(/pinning/)).toBeNull();
+});

@@ -1,5 +1,6 @@
 import { memo, useEffect, useState } from "react";
 import { requestJson } from "../../lib/api";
+import { OptionsIntelligence } from "./OptionsIntelligence";
 import { age, chartLines, defaults, price, scopes, usd, type Feed, type QqqLine, type Settings, type Status } from "./qqqOverlay";
 
 const stamp = (t: number) => new Date(t*1000).toLocaleString("en-US", {
@@ -7,13 +8,14 @@ const stamp = (t: number) => new Date(t*1000).toLocaleString("en-US", {
 }) + " ET";
 const labels = {live: "Live", closed: "Market closed", stale: "Stale", unavailable: "Unavailable"};
 const select = "ml-1 rounded border border-app-border bg-app-surface px-1 py-0.5";
-const toggles = {calls: "Call walls", puts: "Put walls", flip: "Gamma flip", secondary: "Secondary walls"};
+const toggles = {calls: "Call walls", puts: "Put walls", flip: "Gamma flip", secondary: "Secondary walls",
+  clusters: "Gamma clusters", move: "Expected move"};
 
 function load(key: string): Settings {
   const prefs = {...defaults};
   try {
     const saved = JSON.parse(localStorage.getItem(key) || "{}");
-    for (const flag of ["show", "calls", "puts", "flip", "secondary"] as const) {
+    for (const flag of ["show", "calls", "puts", "flip", "secondary", "clusters", "move"] as const) {
       if (typeof saved[flag] === "boolean") prefs[flag] = saved[flag];
     }
     if (Object.hasOwn(scopes, saved.scope)) prefs.scope = saved.scope;
@@ -83,6 +85,7 @@ export const QqqLevelsPanel = memo(function QqqLevelsPanel({contract, owner, onL
   const key = "topsignal.qqqLevels.v1."+owner;
   const [prefs, setPrefs] = useState(() => load(key));
   const [expanded, setExpanded] = useState(false);
+  const [analysis, setAnalysis] = useState(false);
   const {feed, status, now, offset, failed} = useLevels(contract, prefs.scope);
   const data = feed?.snapshot;
   const coverage = data?.coverage;
@@ -116,12 +119,19 @@ export const QqqLevelsPanel = memo(function QqqLevelsPanel({contract, owner, onL
         </span>}
       </>}
       <button type="button" className="ml-auto rounded px-1 font-medium text-app-text-soft hover:text-app-text"
+        aria-expanded={analysis} onClick={() => setAnalysis(v => !v)}>
+        Options Intelligence <span aria-hidden="true">{analysis ? "▴" : "▾"}</span>
+      </button>
+      <button type="button" className="rounded px-1 font-medium text-app-text-soft hover:text-app-text"
         aria-expanded={expanded} onClick={() => setExpanded(v => !v)}>
         Level settings <span aria-hidden="true">{expanded ? "▴" : "▾"}</span>
       </button>
     </div>
     {(failed || feed?.reason) && <p className="mt-1">{failed ? "QQQ feed disconnected" : feed?.reason}</p>}
     {feed?.storage_warning && <p className="mt-1 text-app-warning">Local QQQ research recording paused</p>}
+    {feed?.observation_warning && <p className="mt-1 text-app-warning">Options event recording interrupted</p>}
+    {analysis && (feed && data ? <OptionsIntelligence data={data} feed={feed} now={now}/> :
+      <p className="mt-2">No options analysis available for this delivery and filter.</p>)}
     {expanded && <div className="mt-2 space-y-2 border-t border-app-border pt-2">
       <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-app-text">
         {Object.entries(toggles).map(([key, label]) => <label className="flex items-center gap-1.5" key={key}>

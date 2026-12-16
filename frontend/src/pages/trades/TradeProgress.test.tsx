@@ -22,12 +22,17 @@ describe("trade progress", () => {
     const at="2026-12-08T14:50:40.130961+00:00", contract="CON.F.US.MNQ.Z26";
     vi.mocked(requestJson).mockImplementation(async path=>{
       if (path.endsWith("/progress")) return {entry_basis:{at,price:26813},matches:[],status:{enrolled:true}};
+      if (path.endsWith("/qqq/at")) return {snapshot:{available:Date.parse(at)/1000-2, expiration:"2026-12-08",
+        net:15000, regime:"pinning", walls:[{side:"C", price:26814}]}};
       if (path.endsWith("/entry-tape")) return {coverage:"partial",bid:26812,ask:26813,bid_size:10,ask_size:7,volume:24,delta:-2,unknown_volume:0};
       return {mode:"unavailable",source:null,major:[],flips:[],reason:"No NQ option chain with verified availability at this time."};
     });
     render(<TradeProgressReview trade={{id:1,account_id:1,contract_id:contract,entry_time:"2026-12-08T14:51:40Z"} as AccountTrade} onClose={()=>{}}/>);
     expect(await screen.findByText(/No NQ option chain/)).toBeTruthy();
     expect(screen.getByText(/print volume 24/)).toBeTruthy();
+    expect(screen.getByText(/pinning · published 2.0s before entry/)).toBeTruthy();
+    expect(requestJson).toHaveBeenCalledWith(expect.stringContaining("/qqq/at"),
+      expect.objectContaining({query:{as_of:at,contract}}));
     expect(requestJson).toHaveBeenCalledWith(expect.stringContaining("/nasdaq-gex/levels"),
       expect.objectContaining({query:expect.objectContaining({as_of:at,contract,reconstruct:false})}));
     fireEvent.click(screen.getByLabelText("Include verified reconstructions"));

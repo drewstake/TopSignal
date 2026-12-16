@@ -3608,7 +3608,7 @@ export function BotSignalChart({ monitorOnly = false, monitorDecision, bot: save
           />
         </div>}
         {footprintAvailable && <NasdaqGexPanel key={warmContractKey} contract={footprintContract} onLines={drawGammaLevels}/>}
-        {!demoMode && authenticatedCacheScope && /^CON\.F\.US\.M?NQ\.[HMUZ]\d{2}$/.test(footprintContract) &&
+        {!demoMode && authenticatedCacheScope && /^CON\.F\.US\.[EM]?NQ\.[HMUZ]\d{2}$/.test(footprintContract) &&
           <QqqLevelsPanel key={"qqq:"+warmContractKey} contract={footprintContract} owner={authenticatedCacheScope} onLines={drawOptions}/>}
         {footprintAvailable && <FootprintPanel key={chartViewportKey} contract={footprintContract}
           intervalMs={intervalSecondsFor(chartTimeframe.unit, chartTimeframe.unitNumber) * 1000}

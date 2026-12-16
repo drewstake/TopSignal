@@ -3,7 +3,14 @@ import type { IPrimitivePaneRenderer, IPrimitivePaneView, ISeriesPrimitive, Mous
 type Side = "C" | "P";
 interface Wall {
   side: Side; rank: number; strike: number; price: number; exposure: number; oi: number;
-  expirations: string[]; quoted: number;
+  expirations: string[]; quoted: number; strength?: number; changes?: Record<string, number|null>;
+}
+type Migration = { shift: number; change: number|null };
+type FlowLine = { side: Side; strike: number; expiry: string; volume: number; oi: number; ratio: number|null;
+  change: number|null; unusual: boolean; pressure: string|null; premium: number|null; gamma: number|null };
+export interface OptionsContext {
+  available: number; contract: string; expiration: string; walls: Wall[]; net: number;
+  regime?: string|null; confidence?: string|null; flip: { price: number; strike: number }|null;
 }
 export interface QqqSnapshot {
   contract: string; available: number; qqq: number; qqq_at: number; future: number; future_at: number;
@@ -11,17 +18,35 @@ export interface QqqSnapshot {
   walls: Wall[]; net: number; totals: Record<Side, number>; coverage: Record<string, number>;
   flip: {price: number; strike: number} | null;
   oi_peaks: Record<Side, {strike: number; price: number; oi: number}>;
+  oldest?: number; received_expirations?: number; repairs?: number; confidence?: string; regime?: string; analysis_unavailable?: boolean;
+  clusters?: {strike: number; price: number; low: number; high: number; exposure: number; share: number}[];
+  zero?: {net: number; share: number}|null;
+  model_check?: {checked: number; delta_checked?: number; coverage: number; gamma_error?: number|null;
+    delta_mae?: number|null; delta_shares?: number; vanna_shares?: number; charm_shares?: number;
+    atm_iv?: number; move?: number; skew?: number};
+  attribution?: {seconds: number; matched: number; price: number; volatility: number; time: number;
+    reported_oi: number; residual: number}|null;
+  trends?: {minutes: number; seconds: number; net: number; C: Migration; P: Migration; flip_shift: number|null;
+    signed_contracts?: number; classified?: number; signed_gamma?: number}[];
+  flow?: {seconds: number|null; contracts: number|null; gamma: number|null; buys: number|null; sells: number|null;
+    premium: number|null; signed_gamma: number|null; priced: number; signed: number; compared: number;
+    resets: number; unusual: number; leaders: FlowLine[]};
 }
 export type Status = "live" | "closed" | "stale" | "unavailable";
 export interface Feed {
   scope: string; status: Status; reason?: string; server_time: number; expires: number; close: number;
   storage_warning?: boolean; snapshot: QqqSnapshot | null;
+  attempts?: number; complete?: number; observation_warning?: boolean;
+  webull?: {status: string; attempts: number; matches: number; at?: number; latency_ms?: number;
+    requested?: number; matched?: number; gamma_gap?: number|null; mid_gap?: number|null; oi_match?: number|null;
+    gamma_pairs?: number; mid_pairs?: number; age?: number|null; public_age?: number|null};
 }
 export interface Settings {
-  show: boolean; calls: boolean; puts: boolean; flip: boolean; secondary: boolean; count: number; scope: string;
+  show: boolean; calls: boolean; puts: boolean; flip: boolean; secondary: boolean; clusters: boolean;
+  move: boolean; count: number; scope: string;
 }
 export const defaults: Settings = {
-  show: true, calls: true, puts: true, flip: true, secondary: true, count: 2, scope: "auto",
+  show: true, calls: true, puts: true, flip: true, secondary: true, clusters: false, move: false, count: 2, scope: "auto",
 };
 export const scopes: Record<string, string> = {
   auto: "0DTE or nearest", today: "0DTE only", nearest: "Nearest active", week: "Next 7 days", all: "All expirations",
@@ -53,7 +78,8 @@ export function chartLines(data: QqqSnapshot, prefs: Settings, status: Status, c
     label: prefix + (w.side === "C" ? "CALL WALL" : "PUT WALL") + (w.rank > 1 ? " " + w.rank : ""),
     detail: [
       `QQQ $${price(w.strike)}  ·  ${usd(w.exposure)} / 1%`,
-      `Daily OI  ${w.oi.toLocaleString("en-US")} contracts`,
+      `Daily OI  ${w.oi.toLocaleString("en-US")} contracts` +
+        (w.strength == null ? "" : ` · ${Math.round(w.strength*100)}% of side`),
       `Expiry  ${expiry(w.expirations)}`,
     ],
     quoted: w.quoted,
@@ -64,6 +90,25 @@ export function chartLines(data: QqqSnapshot, prefs: Settings, status: Status, c
     detail: [`QQQ $${price(data.flip.strike)}  ·  modeled net zero`,
       "Daily OI  ·  long calls, short puts assumed", `Expiry  ${expiry(data.expirations)}`],
   });
+  if (prefs.clusters) for (const zone of data.clusters ?? []) {
+    const coincident = lines.find(line => line.price === zone.price);
+    if (coincident) {
+      coincident.label += " + CLUSTER";
+      coincident.detail[2] += ` · cluster ${(zone.share*100).toFixed(1)}%`;
+      continue;
+    }
+    lines.push({...common, price: zone.price, color: "#e8b968", secondary: true, dashed: true,
+      label: prefix+"CLUSTER", quoted: data.oldest ?? data.qqq_at, detail: [
+        `QQQ $${zone.low} – $${zone.high} · gross concentration`,
+        `${usd(zone.exposure)} · ${(zone.share*100).toFixed(1)}% of gross`, expiry(data.expirations)]});
+  }
+  const move = data.model_check?.move;
+  if (prefs.move && move) for (const sign of [1, -1]) {
+    const level = Math.round((data.qqq+sign*move)*data.ratio*4)/4;
+    lines.push({...common, price: level, color: "#77b9ec", secondary: true, dashed: true,
+      label: prefix+(sign > 0 ? "+1σ" : "−1σ"), quoted: data.oldest ?? data.qqq_at, detail: [
+        `QQQ ±$${price(move)} · ATM volatility`, "Modeled move to equity close", data.expirations[0]]});
+  }
   return lines.sort((a, b) => Number(a.secondary) - Number(b.secondary));
 }
 

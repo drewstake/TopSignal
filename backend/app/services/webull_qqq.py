@@ -1,0 +1,131 @@
+"""Optional Webull comparison. Only GET the documented US option snapshot endpoint."""
+import asyncio
+from base64 import b64encode
+from datetime import datetime, timezone
+import hashlib
+import hmac
+import json
+import os
+from statistics import median
+import time
+from urllib.parse import quote
+from uuid import uuid4
+
+from cryptography.fernet import Fernet
+import requests
+
+from .public_qqq import retry_delay
+from .qqq_levels import optional, trading
+
+HOST = "api.webull.com"
+PATH = "/market-data/options/snapshots/list"
+
+
+def headers(config, query, stamp, nonce):
+    signed = {"host": HOST, "x-app-key": config["app_key"], "x-signature-algorithm": "HMAC-SHA256",
+              "x-signature-version": "1.0", "x-timestamp": stamp, "x-signature-nonce": nonce}
+    ordered = "&".join(f"{k}={v}" for k, v in sorted({**query, **signed}.items()))
+    digest = hmac.new((config["app_secret"]+"&").encode(), quote(PATH+"&"+ordered, safe="").encode(),
+                      hashlib.sha256)
+    return {**signed, "x-version": "v3", "x-access-token": config["access_token"],
+            "x-signature": b64encode(digest.digest()).decode()}
+
+
+def sample(rows, spot):
+    return {f"QQQ{r.day:%y%m%d}{r.side}{round(r.strike*1000):08d}": r
+            for r in sorted(rows, key=lambda r: (abs(r.strike-spot), r.strike, r.side))[:20]}
+
+
+def compare(public, data, now):
+    if not isinstance(data, list) or len(data) > len(public):
+        raise ValueError("Invalid Webull response")
+    seen, mid, gamma, oi, ages, public_ages = set(), [], [], [], [], []
+    for item in data:
+        symbol = item["symbol"]
+        if symbol in seen or symbol not in public:
+            raise ValueError("Unmatched Webull contract")
+        seen.add(symbol)
+        row = public[symbol]
+        stamp = float(item["quote_time"])/1000
+        if not 0 <= now-stamp <= 15:
+            continue
+        ages.append(now-stamp)
+        if row.quoted is None or not 0 <= now-row.quoted <= 15 or abs(row.quoted-stamp) > 2:
+            continue
+        public_ages.append(now-row.quoted)
+        other = optional(item.get("gamma"), 10, zero=True)
+        if other is not None and row.gamma is not None:
+            gamma.append(abs(other-row.gamma))
+        interest = optional(item.get("open_interest"), 1e9, zero=True)
+        if interest is not None and interest.is_integer():
+            oi.append(interest == row.oi)
+        bid, ask = (optional(item.get(k), 1e4) for k in ("bid", "ask"))
+        if (bid and ask and ask >= bid and row.bid and row.ask and row.bid_at and row.ask_at
+                and max(abs(stamp-row.bid_at), abs(stamp-row.ask_at)) <= 2):
+            mid.append(abs((ask+bid-row.bid-row.ask)/2))
+    return dict(status="matched" if public_ages else "no synchronized quotes", at=now,
+                requested=len(public), returned=len(seen), fresh=len(ages), matched=len(public_ages),
+                gamma_pairs=len(gamma), gamma_gap=median(gamma) if gamma else None,
+                mid_pairs=len(mid), mid_gap=median(mid) if mid else None,
+                oi_pairs=len(oi), oi_match=sum(oi)/len(oi) if oi else None,
+                age=median(ages) if ages else None, public_age=median(public_ages) if public_ages else None)
+
+
+def fetch(path, owner, public):
+    cipher = Fernet(os.environ["CREDENTIALS_ENCRYPTION_KEY"].encode("ascii"))
+    config = json.loads(cipher.decrypt(path.read_bytes()))
+    if (config["purpose"] != "webull-qqq-v1" or config["owner"] != owner
+            or not all(isinstance(config[k], str) and config[k].strip()
+                       for k in ("app_key", "app_secret", "access_token"))):
+        raise ValueError("Invalid Webull configuration")
+    query = {"category": "US_OPTION", "symbols": ",".join(public)}
+    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    signed = headers(config, query, stamp, uuid4().hex)
+    with requests.Session() as http:
+        http.trust_env = False
+        start = time.monotonic()
+        with http.get("https://"+HOST+PATH, params=query, headers=signed,
+                      timeout=(2, 3), allow_redirects=False) as response:
+            if response.status_code == 429:
+                return {"status": "rate limited"}, retry_delay(response.headers.get("Retry-After"))
+            if response.status_code != 200:
+                raise ValueError("Webull unavailable")
+            result = compare(public, response.json(), time.time())
+            return dict(result, latency_ms=round((time.monotonic()-start)*1000)), 0
+
+
+class Comparison:
+    def __init__(self):
+        self.latest = dict(status="disabled")
+        self.attempts = self.success = 0
+        self.pending = None
+        self.ready = asyncio.Event()
+
+    def submit(self, at, rows):
+        self.pending = (at, rows)
+        self.ready.set()
+
+    async def run(self, status, owner):
+        path = status.parent.parent/"webull-qqq.fernet"
+        while True:
+            await self.ready.wait()
+            self.ready.clear()
+            delay = 0
+            try:
+                if not await asyncio.to_thread(path.is_file):
+                    self.latest = dict(status="disabled")
+                    delay = 60
+                elif self.pending and trading(time.time()):
+                    at, sample_rows = self.pending
+                    self.pending = None
+                    if 0 <= time.time()-at <= 10 and sample_rows:
+                        self.attempts += 1
+                        result, retry = await asyncio.to_thread(fetch, path, owner, sample_rows)
+                        self.latest = result
+                        self.success += int(result["status"] == "matched")
+                        delay = max(8, retry, 60 if retry else 0)
+            except Exception:
+                # Neither auth failures nor untrusted vendor responses leave the task.
+                self.latest = dict(status="unavailable")
+                delay = 60
+            await asyncio.sleep(delay)
