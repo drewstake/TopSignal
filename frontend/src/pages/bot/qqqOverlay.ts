@@ -13,6 +13,7 @@ export interface OptionsContext {
   regime?: string|null; confidence?: string|null; flip: { price: number; strike: number }|null;
 }
 export interface QqqSnapshot {
+  spot_source?: "public" | "webull";
   contract: string; available: number; qqq: number; qqq_at: number; future: number; future_at: number;
   ratio: number; duration: number; public_front_ms?: number|null; expirations: string[]; available_expirations: number;
   walls: Wall[]; net: number; totals: Record<Side, number>; coverage: Record<string, number>;
@@ -63,17 +64,21 @@ export const age = (seconds: number) => {
 };
 
 export interface QqqLine {
+  source?: string;
   label: string; price: number; color: string; secondary: boolean; dashed: boolean; muted: boolean;
   detail: string[]; quoted: number; clockOffset: number;
 }
 const paint = { C: "#ff676e", P: "#35d599", flip: "#be94ff" };
+export function providers(data: QqqSnapshot) {
+  return data.coverage.webull ? (data.coverage.public ? "Webull + Public" : "Webull") : "Public.com";
+}
 function expiry(days: string[]) {
   return days.length <= 2 ? days.join(" · ") : `${days[0]} – ${days.at(-1)}  (${days.length})`;
 }
 export function chartLines(data: QqqSnapshot, prefs: Settings, status: Status, clockOffset: number): QqqLine[] {
   if (!prefs.show || status === "unavailable") return [];
   const prefix = status === "live" ? "" : status === "closed" ? "CLOSED  " : "STALE  ";
-  const common = { muted: status !== "live", clockOffset };
+  const common = { muted: status !== "live", clockOffset, source: providers(data) };
   const lines = data.walls.filter(w => (w.side === "C" ? prefs.calls : prefs.puts) &&
     w.rank <= (prefs.secondary ? prefs.count : 1)).map(w => ({
     ...common, price: w.price, color: paint[w.side], secondary: w.rank > 1, dashed: w.rank > 1,
@@ -233,7 +238,7 @@ export class QqqOverlay implements ISeriesPrimitive {
       if (!hovered) return;
       const {line, y} = hovered;
       const rows = [line.label+"   "+price(line.price), ...line.detail,
-        "Public.com  ·  quote age " + age(Date.now()/1000+line.clockOffset-line.quoted)];
+        (line.source ?? "QQQ")+"  ·  quote age " + age(Date.now()/1000+line.clockOffset-line.quoted)];
       const x = 12;
       const top = y > height/2 ? 28 : height-110;
       const w = Math.min(width-x-6, 278);

@@ -76,7 +76,7 @@ export function OptionsIntelligence({data, feed, now}: {data: QqqSnapshot; feed:
         Only prints at a recent bid or ask get a side. Opening trades and intraday positions are unknown. A dash means unavailable.</p>
     </details>}
     {webull && <details><summary className="cursor-pointer">Webull comparison · {webull.status}{webull.at ? " · "+age(now-webull.at)+" ago" : ""}</summary>
-      <p>Public supplies all levels. The read-only comparison samples up to 20 nearby contracts from the nearest expiry.</p>
+      <p>Levels prefer fresh Webull quotes and use Public for gaps. This separate comparison samples up to 20 nearby contracts from the nearest expiry.</p>
       {data.public_front_ms != null && <p>Public nearest chain · {data.public_front_ms} ms this sweep</p>}
       {webull.attempts > 0 && <p>Since start · {webull.responses ?? "—"}/{webull.attempts} valid Webull responses · {webull.matches} synchronized</p>}
       {webull.at != null && <>

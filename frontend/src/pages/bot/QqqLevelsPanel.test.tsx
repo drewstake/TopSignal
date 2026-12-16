@@ -127,13 +127,15 @@ it("keeps intelligence collapsed and requires explicit choices for extra overlay
     flow: {seconds: 10, contracts: 20, premium: null, buys: null, sells: null, priced: 0, signed: 0, gamma: 750,
       signed_gamma: null, compared: 2, resets: 0, unusual: 0, leaders: []},
   };
-  vi.mocked(api.requestJson).mockResolvedValue({...feed, snapshot: {...reading, public_front_ms: 85}, archive_failures: 2,
+  vi.mocked(api.requestJson).mockResolvedValue({...feed, snapshot: {...reading, public_front_ms: 85,
+    spot_source: "webull", coverage: {...reading.coverage, webull: 12, public: 7}}, archive_failures: 2,
     webull: {status: "matched", attempts: 6, responses: 5, matches: 3, at: reading.available,
       public_ms: 92, latency_ms: 148, requested: 20, returned: 19, fresh: 17, public_fresh: 18,
       matched: 10, public_age: 1.7, age: 1.1, mid_pairs: 8, gamma_pairs: 9, oi_pairs: 10, oi_match: .9}});
   render(<QqqLevelsPanel contract={contract} owner="test" onLines={onLines}/>);
   await act(async () => {});
   expect(screen.queryByText(/pinning/)).toBeNull();
+  expect(screen.getByText(/Webull \+ Public ·/)).toBeTruthy();
   fireEvent.click(screen.getByText("Options Intelligence"));
   expect(screen.getByText(/pinning · high confidence/)).toBeTruthy();
   const clockCheck = screen.getByText(/Equity close.*Gamma error 4.0%/);
@@ -151,6 +153,7 @@ it("keeps intelligence collapsed and requires explicit choices for extra overlay
   expect(screen.getByText(/strike \+1.00/)).toBeTruthy();
   fireEvent.click(screen.getByText("Level settings"));
   expect(onLines.mock.calls.at(-1)?.[0]).toHaveLength(4);
+  expect(screen.getByText(/Contracts used · Webull 12 · Public 7 · QQQ midpoint from Webull/)).toBeTruthy();
   fireEvent.click(screen.getByLabelText("Expected move"));
   fireEvent.click(screen.getByLabelText("Gamma clusters"));
   expect(onLines.mock.calls.at(-1)?.[0].map((l: {label:string})=>l.label)).toEqual(

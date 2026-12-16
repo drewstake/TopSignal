@@ -19,8 +19,10 @@ from .public_qqq import SPACING, FeedError, PublicQQQ
 from .qqq_intelligence import Intelligence
 from .qqq_history import location, prepare
 from .webull_qqq import Comparison
+from . import qqq_chain
+from .webull_tape import owner_hash
 from .qqq_levels import (
-    Basis, CONTRACT, LEGACY_MODEL, MODEL, Quote, TRADING_TZ, calculate, expirations,
+    Basis, CONTRACT, READABLE_MODELS, MODEL, Quote, TRADING_TZ, calculate, expirations,
     number, session, trading,
 )
 
@@ -142,7 +144,7 @@ def as_of(path, cutoff):
                          (cutoff,)).fetchone()
     if row:
         data = json.loads(zlib.decompress(row[0]))
-        if data["model"] in (MODEL, LEGACY_MODEL):
+        if data["model"] in READABLE_MODELS:
             return data
     return None
 
@@ -154,14 +156,17 @@ def last_observations(path, cutoff):
         rows = db.execute("SELECT payload FROM levels WHERE available IN (SELECT available FROM latest) "
                           "AND available<=? ORDER BY available", (cutoff,))
         snapshots = [json.loads(zlib.decompress(row[0])) for row in rows]
-    return [s for s in snapshots if s["model"] in (MODEL, LEGACY_MODEL)]
+    return [s for s in snapshots if s["model"] in READABLE_MODELS]
 
 
 class Collector:
     def __init__(self):
         self.owner = None
         self.latest = {}
-        self.problem = "Public feed unavailable"
+        self.problem = "QQQ feeds unavailable"
+        self.public_retry = 0.
+        self.spot_source = "public"
+        self.chain_warning = False
         self.storage_warning = False
         self.archive_failures = 0
         self.basis = Basis()
@@ -191,7 +196,7 @@ class Collector:
     def view(self, owner, contract, scope, now):
         empty = dict(status="unavailable", server_time=now, scope=scope, snapshot=None)
         if owner != self.owner:
-            return dict(empty, reason="No Public feed for this user")
+            return dict(empty, reason="No QQQ feed for this user")
         if self.delivery and CONTRACT.fullmatch(self.delivery)[1] != CONTRACT.fullmatch(contract)[1]:
             return dict(empty, reason="Recorder is on "+self.delivery.split(".")[-1]+" delivery")
         if scope == "auto":
@@ -222,7 +227,7 @@ class Collector:
                     observation_warning=self.observation_warning, attempts=self.attempts, complete=self.complete,
                     webull=dict(self.comparison.latest, attempts=self.comparison.attempts, responses=self.comparison.responses,
                                 matches=self.comparison.success),
-                    close=close, storage_warning=self.storage_warning, snapshot={**snapshot, **result})
+                    close=close, storage_warning=self.storage_warning or self.chain_warning, snapshot={**snapshot, **result})
 
     async def paired(self, status, root, client, count):
         # Schedule near a recorder publication during the sweep. Account for
@@ -236,9 +241,19 @@ class Collector:
                 raise ValueError("Stalled recorder")
             delay, self.phase_adjustment = pair_schedule(now-last, count)
             await asyncio.sleep(delay)
-            spot = await client.spot()
+            try:
+                spot = await asyncio.to_thread(qqq_chain.midpoint, root, self.owner, time.time())
+                self.spot_source = "webull"
+            except (sqlite3.Error, OSError, TypeError, ValueError):
+                spot = None
             now = time.time()
             contract, future = await asyncio.to_thread(recorder, status, root, self.owner, now)
+            if spot is None or abs(spot.at-future.at) > 1.5:
+                if not client or time.monotonic() < self.public_retry:
+                    raise PairUnavailable
+                spot = await client.spot()
+                self.spot_source = "public"
+                now = time.time()
             if self.delivery and self.delivery != contract:
                 self.latest.clear()
             self.delivery = contract
@@ -247,26 +262,56 @@ class Collector:
         except (ValueError, KeyError, OSError, TypeError):
             raise PairUnavailable from None
 
+    async def public_rows(self, client, days, root):
+        if not client or not days:
+            return {}
+        chains = await client.chains(days)
+        try:
+            await asyncio.to_thread(qqq_chain.public_sweep, root, self.owner, chains, time.time_ns())
+            self.chain_warning = False
+        except Exception:
+            self.chain_warning = True
+            self.archive_failures += 1
+        return chains
+
     async def cycle(self, client, status, root, path):
         start = time.monotonic()
-        days = await client.active()
-        chains, pair = await asyncio.gather(client.chains(days), self.paired(status, root, client, len(days)),
-                                            return_exceptions=True)
-        for result in (chains, pair):
-            if isinstance(result, BaseException):
-                raise result
+        today = datetime.fromtimestamp(time.time(), TRADING_TZ).date()
+        state = qqq_chain.book(self.owner, today)
+        days = []
+        if client and start >= self.public_retry:
+            try:
+                days = await client.active()
+            except Exception as exc:
+                self.public_retry = time.monotonic()+max(10, getattr(exc, "retry", 0))
+                if not state.directory:
+                    raise
+        public, pair = await asyncio.gather(self.public_rows(client, days, root),
+                                           self.paired(status, root, client if days else None, len(days)),
+                                           return_exceptions=True)
+        if isinstance(public, Exception):
+            self.public_retry = time.monotonic()+max(10, getattr(public, "retry", 0))
+            if not state.directory:
+                raise public
+            public = {}
+        if isinstance(pair, BaseException):
+            raise pair
         spot, contract, future, ratio = pair
-        if time.time()-min(spot.at, future.at) > 7:
+        state.anchor = spot
+        at = time.time()
+        if at-min(spot.at, future.at) > 7:
             raise PairUnavailable
-        data = await asyncio.to_thread(build, days, chains, spot, contract, future, ratio, time.time(),
+        dates, chains = await asyncio.to_thread(state.merge, days, public, at)
+        data = await asyncio.to_thread(build, dates, chains, spot, contract, future, ratio, at,
                                        self.intelligence)
-        front_ms = client.front_ms if days[0] in chains else None
-        data.update(available=time.time(), duration=round(time.monotonic()-start, 3), repairs=client.repairs,
+        front_ms = client.front_ms if days and days[0] in public else None
+        data.update(available=time.time(), duration=round(time.monotonic()-start, 3),
+                    repairs=client.repairs if public else 0, spot_source=self.spot_source,
                     public_front_ms=front_ms)
         self.publish(data)
         self.complete += int("all" in data["scopes"])
-        if days[0] in chains:
-            self.comparison.submit(data["available"], chains[days[0]][0], spot.price, front_ms)
+        if days and days[0] in public:
+            self.comparison.submit(data["available"], public[days[0]][0], spot.price, front_ms)
         try:
             await asyncio.to_thread(archive, path, data)
             self.storage_warning = False
@@ -285,19 +330,24 @@ class Collector:
                 self.owner = owner
                 break
             except Exception:
-                self.problem = "Public credential unavailable"
-                await asyncio.sleep(60)
+                try:
+                    owner = await asyncio.to_thread(owner_hash, root)
+                    self.owner, secret = owner, None
+                    break
+                except Exception:
+                    self.problem = "QQQ feed unavailable"
+                    await asyncio.sleep(60)
         path = location(root, owner)
         try:
             saved = await asyncio.to_thread(last_observations, path, time.time())
             for observation in saved:
                 self.publish(observation)
-                self.problem = "Waiting for the first Public refresh"
+                self.problem = "Waiting for the first QQQ refresh"
         except Exception:
             self.storage_warning = True
         secondary = asyncio.create_task(self.comparison.run(status, owner))
         try:
-            await self.collect(PublicQQQ(secret), status, root, path)
+            await self.collect(PublicQQQ(secret) if secret else None, status, root, path)
         finally:
             secondary.cancel()
             await asyncio.gather(secondary, return_exceptions=True)
@@ -312,6 +362,13 @@ class Collector:
             adjustment = self.phase_adjustment = 0.
             try:
                 self.attempts += 1
+                if client is None and status and start >= self.public_retry:
+                    try:
+                        owner, secret = await asyncio.to_thread(credential, status)
+                        if owner == self.owner:
+                            client = PublicQQQ(secret)
+                    except Exception:
+                        self.public_retry = start+60
                 await self.cycle(client, status, root, path)
                 adjustment = self.phase_adjustment
                 failures = 0

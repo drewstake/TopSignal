@@ -1,8 +1,8 @@
 """Owner-scoped QQQ option prints. Market data and instrument lookup only."""
 import asyncio
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from contextlib import closing
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 import os
 from pathlib import Path
@@ -15,40 +15,24 @@ import requests
 
 from .probabilistic_shadow import cache_root
 from .public_qqq import retry_delay
-from .qqq_levels import OSI, TRADING_TZ, session
+from .qqq_chain import book
+from .webull_chain import LIST as CONTRACTS, listed, scan
+from .qqq_levels import TRADING_TZ, session
 from .webull_qqq import HOST, headers
 from .webull_tape import PURPOSE, FeedFailure, capacity, load_config, numeric, owner_hash, report
 
-CONTRACTS = "/trading/instruments/options/contracts/list"
 TICKS = "/market-data/options/ticks/list"
 STORE = "webull-qqq-options-v1"
 MAX_BYTES = 24 * 1024**3
 LIMIT = 1200
-SPACING = .25
+SPACING = .22
 
 
 def symbols(data, day, spot):
     """Keep complete, standard call/put pairs only, sorted nearest first."""
-    strikes = defaultdict(lambda: defaultdict(dict))
-    for item in data:
-        code = item["symbol"]
-        match = OSI.fullmatch(code)
-        if not match or item["root_symbol"] != "QQQ" or item["underlying_symbol"] != "QQQ":
-            continue
-        expiry = date.fromisoformat(item["expiration_date"])
-        stamp, right, suffix = match.groups()
-        strike = int(suffix)/1000
-        if (expiry < day or expiry > day+timedelta(days=7) or stamp != expiry.strftime("%y%m%d")
-                or Decimal(item["multiplier"]) != 100 or int(suffix) != Decimal(item["strike_price"])*1000
-                or item["option_type"] != {"C": "CALL", "P": "PUT"}[right]):
-            continue
-        strikes[expiry][strike][right] = code
-    result = []
-    for expiry, width in zip(sorted(strikes), (15, 7)):
-        pairs = strikes[expiry]
-        ranked = sorted((k for k in pairs if len(pairs[k]) == 2), key=lambda k: (abs(k-spot), k))
-        for k in ranked[:width]:
-            result.extend((pairs[k]["C"], pairs[k]["P"]))
+    pairs = (listed(item, day) for item in data)
+    codes = [pair[0] for pair in pairs if pair and pair[1] <= day+timedelta(days=7)]
+    result = nearest(codes, spot)
     if not result:
         raise FeedFailure("no_contracts")
     return result
@@ -75,20 +59,25 @@ class Client:
         self.http = http
         self.http.trust_env = False
         self.stop = stop
-        self.ready = 0.
+        self.ready = self.contract_ready = 0.
 
     def get(self, cfg, path, query):
         if path not in (CONTRACTS, TICKS):
             raise ValueError("Unsupported request")
-        if self.stop.wait(max(0., self.ready-time.monotonic())):
+        budget = self.contract_ready if path == CONTRACTS else self.ready
+        if self.stop.wait(max(0., budget-time.monotonic())):
             raise FeedFailure("stopped")
-        self.ready = time.monotonic()+SPACING
+        if path == CONTRACTS:
+            self.contract_ready = time.monotonic()+6  # directory uses at most 48/min
+        else:
+            self.ready = time.monotonic()+SPACING
         stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         signed = headers(cfg, query, stamp, uuid4().hex, path=path)
         with self.http.get("https://"+HOST+path, headers=signed, params=query,
                            timeout=(2, 4), allow_redirects=False) as response:
             if response.status_code == 429:
-                self.ready = time.monotonic()+max(60, retry_delay(response.headers.get("Retry-After")))
+                self.ready = self.contract_ready = time.monotonic()+max(
+                    60, retry_delay(response.headers.get("Retry-After")))
             if response.status_code != 200:
                 raise FeedFailure("http_"+str(response.status_code))
             return response.json()
@@ -182,10 +171,56 @@ def poll(db, client, cfg, code, hours, mode):
     return added, int(cut), newest
 
 
-def record(stop, path, root):
+class Schedule:
+    def __init__(self):
+        self.rotation = deque()
+        self.completed = set()
+        self.retries = Counter()
+        self.unique = set()
+
+    def batch(self, state, core, now, mode):
+        if mode == "backfill":
+            excluded = self.completed | {c for c, n in self.retries.items() if n >= 3}
+            queued = [code for code in core if code not in excluded]
+            queued.extend(state.select(48-len(queued), excluded | set(queued), now))
+            return queued
+
+        # Protected requests for the core. Split spare capacity between bursts,
+        # oldest uncollected activity and a fair rotation over all listed series.
+        used = set(core)
+        burst = state.select(10, used, now, burst=True)
+        used.update(burst)
+        active = state.select(16-len(burst), used, now)
+        used.update(active)
+        if not self.rotation:
+            self.rotation.extend(state.universe())
+        wide = []
+        while self.rotation and len(wide) < 22-len(burst)-len(active):
+            code = self.rotation.popleft()
+            if code not in used:
+                wide.append(code)
+        return [*core, *burst, *active, *wide]
+
+
+def nearest(codes, spot):
+    strikes = defaultdict(lambda: defaultdict(dict))
+    for code in codes:
+        strike = int(code[-8:])/1000
+        strikes[code[:9]][strike][code[9]] = code
+    result = []
+    for expiry, width in zip(sorted(strikes), (15, 7)):
+        pairs = strikes[expiry]
+        ranked = sorted((k for k in pairs if len(pairs[k]) == 2), key=lambda k: (abs(k-spot), k))
+        for k in ranked[:width]:
+            result.extend((pairs[k]["C"], pairs[k]["P"]))
+    return result
+
+
+def record(stop, path, root, *, scanning=False):
     health = dict(inserted=0, polls=0, failures=0, window_cuts=0, sweeps=0)
     bound = finished = folder = None
     refresh = 0
+    schedule = Schedule()
     with requests.Session() as http:
         client = Client(http, stop)
         while not stop.is_set():
@@ -204,11 +239,41 @@ def record(stop, path, root):
                 folder = root/STORE/owner
                 folder.mkdir(parents=True, exist_ok=True)
                 cfg = load_config(path, owner)
-                if now >= refresh or health.get("mode") != mode or health.get("day") != day.isoformat():
-                    spot = reference(root/PURPOSE/owner/"qqq.sqlite3", hours)
-                    codes = client.contracts(cfg, day, spot)
+                shared = book(owner, day)
+                if health.get("day") != day.isoformat():
+                    schedule = Schedule()
+                    health.update(day=day.isoformat(), inserted=0, polls=0, failures=0, window_cuts=0, sweeps=0)
+                    health.pop("latest_trade_ms", None)
+                    refresh = 0
+                if now >= refresh or health.get("mode") != mode:
+                    universe = shared.universe()
+                    try:
+                        spot = reference(root/PURPOSE/owner/"qqq.sqlite3", hours)
+                    except (sqlite3.Error, ValueError, TypeError, FeedFailure):
+                        if not universe:
+                            raise
+                        spot = None
+                    if shared.anchor and 0 <= now-shared.anchor.at <= 25:
+                        spot = shared.anchor.price
+                    if not universe:
+                        core = client.contracts(cfg, day, spot)
+                    else:
+                        core = nearest(universe, spot) if spot else []
+                    shared.core = tuple(core)
                     refresh = now+60
-                    health.update(day=day.isoformat(), mode=mode, contracts=len(codes), anchor=spot)
+                    health.update(mode=mode, contracts=len(core), anchor=spot)
+                codes = schedule.batch(shared, core, now, mode)
+                health.update(universe=len(shared.directory), pending=len(shared.pending), core=len(core))
+                if not codes:
+                    if mode == "backfill" and (not scanning or shared.closed):
+                        if shared.select(1, schedule.completed | {k for k,v in schedule.retries.items() if v >= 3}, now):
+                            continue
+                        finished = day
+                        report(folder, health, "partial" if schedule.retries else "closed")
+                    else:
+                        report(folder, health, "waiting_for_snapshots")
+                        stop.wait(2)
+                    continue
                 with closing(sqlite3.connect(folder/"options.sqlite3", timeout=1)) as db:
                     prepare(db, folder)
                     failed = []
@@ -224,20 +289,31 @@ def record(stop, path, root):
                                 "http_400", "http_404", "http_417", "invalid_window", "unverified_feed"
                             }:
                                 raise
+                            if mode == "backfill":
+                                schedule.retries[code] += 1
                             failed.append(code)
                             health["failures"] += 1
                             continue
+                        shared.consumed(code, time.time())
+                        schedule.unique.add(code)
+                        health["unique_contracts"] = len(schedule.unique)
+                        if mode == "backfill":
+                            schedule.completed.add(code)
+                            schedule.retries.pop(code, None)
                         health["polls"] += 1
                         health["inserted"] += added
                         health["window_cuts"] += cut
                         if latest:
                             health["latest_trade_ms"] = max(latest, health.get("latest_trade_ms", 0))
-                health.update(failed_contracts=failed, sweeps=health["sweeps"]+1)
-                report(folder, health, "partial" if failed else "closed" if mode == "backfill" else "recording")
-                if mode == "backfill" and not failed:
-                    finished = day
+                if mode == "backfill":
+                    with shared.lock:
+                        for code in schedule.completed.intersection(shared.pending):
+                            shared.pending.pop(code, None)
+                health.update(failed_contracts=list(schedule.retries)[:50] or failed,
+                              sweeps=health["sweeps"]+1, pending=len(shared.pending))
+                report(folder, health, "partial" if failed else "recording")
                 if failed:
-                    stop.wait(60 if mode == "backfill" or len(failed) == len(codes) else 1)
+                    stop.wait(60 if len(failed) == len(codes) else 1)
             except Exception as exc:
                 health["failures"] += 1
                 state = str(exc) if isinstance(exc, FeedFailure) else "unavailable"
@@ -259,7 +335,10 @@ async def supervise():
     while not await asyncio.to_thread(path.is_file):
         await asyncio.sleep(10)
     stop = threading.Event()
-    worker = asyncio.create_task(asyncio.to_thread(record, stop, path, cache_root()))
+    root = cache_root()
+    worker = asyncio.gather(asyncio.to_thread(record, stop, path, root, scanning=True),
+                            asyncio.to_thread(scan, stop, path, root, directory=True),
+                            asyncio.to_thread(scan, stop, path, root))
     try:
         await asyncio.shield(worker)
     finally:

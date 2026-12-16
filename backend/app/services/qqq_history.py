@@ -13,7 +13,7 @@ import zlib
 
 from .nasdaq_gex_import import timestamp
 from .probabilistic_shadow import cache_root, scope_hash
-from .qqq_levels import CONTRACT, LEGACY_MODEL, MODEL, TRADING_TZ, trading
+from .qqq_levels import CONTRACT, READABLE_MODELS, TRADING_TZ, trading
 
 MAX_BYTES = 4 * 1024**3
 
@@ -50,7 +50,7 @@ def context(db, contract, cutoff):
     scope = "today" if data["has_today"] else "nearest"
     result = data["scopes"].get(scope)
     if (not result or not source or source[1] != wanted[1] or data["available"] != row[0]
-            or data["model"] not in (LEGACY_MODEL, MODEL)
+            or data["model"] not in READABLE_MODELS
             or not data["valued"] <= row[0] <= cutoff
             or not all(data["valued"] >= clock > cutoff-20 for clock in (data["qqq_at"], data["future_at"]))
             or not data["valued"] >= result["oldest"] > cutoff-30):

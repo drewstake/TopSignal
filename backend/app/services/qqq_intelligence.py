@@ -79,7 +79,7 @@ def explain(previous, rows, spot, at, net):
     for r in rows:
         p = old.get(series(r))
         expiry = session(r.day)[1]-EQUITY_CLOSE_LEAD
-        if p and p.iv and r.iv and expiry > at and (p.oi or r.oi):
+        if p and p.source == r.source and p.iv and r.iv and expiry > at and (p.oi or r.oi):
             inputs.append((r.strike, expiry, p.iv, r.iv, p.oi, r.oi, 1 if r.side == "C" else -1))
     if not inputs:
         return None
@@ -110,7 +110,7 @@ def flow(rows, old, spot, at, since):
             continue
         p = old.get(series(r))
         change = None
-        if p and p.volume is not None:
+        if p and p.source == r.source and p.volume is not None:
             if r.volume >= p.volume:
                 change = r.volume-p.volume
                 totals["contracts"] += change

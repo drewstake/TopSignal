@@ -1,7 +1,7 @@
 import { memo, useEffect, useState } from "react";
 import { requestJson } from "../../lib/api";
 import { OptionsIntelligence } from "./OptionsIntelligence";
-import { age, chartLines, defaults, price, scopes, usd, type Feed, type QqqLine, type Settings, type Status } from "./qqqOverlay";
+import { age, chartLines, defaults, price, providers, scopes, usd, type Feed, type QqqLine, type Settings, type Status } from "./qqqOverlay";
 
 const stamp = (t: number) => new Date(t*1000).toLocaleString("en-US", {
   timeZone: "America/New_York", month: "short", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit",
@@ -109,7 +109,7 @@ export const QqqLevelsPanel = memo(function QqqLevelsPanel({contract, owner, onL
         {!feed && !failed ? "Connecting" : labels[status]}
       </span>
       {data && feed && <>
-        <span>Public.com · {feed.scope === "today" ? "0DTE" : scopes[feed.scope]} · Updated {stamp(data.available)}</span>
+        <span>{providers(data)} · {feed.scope === "today" ? "0DTE" : scopes[feed.scope]} · Updated {stamp(data.available)}</span>
         {prefs.show && summary?.map(w => <span key={w.side} className="inline-flex items-center gap-1.5 font-medium text-app-text">
           <span className={`h-0.5 w-3 ${w.side === "C" ? "bg-[#ff676e]" : "bg-[#35d599]"}`}/>
           {w.side === "C" ? "Call" : "Put"} {price(w.price)}
@@ -146,6 +146,8 @@ export const QqqLevelsPanel = memo(function QqqLevelsPanel({contract, owner, onL
         </select></label>
       </div>
       {data && coverage && feed && <>
+        {data.spot_source && <p>Contracts used · Webull {coverage.webull ?? 0} · Public {coverage.public ?? 0}
+          {" "}· QQQ midpoint from {data.spot_source === "webull" ? "Webull" : "Public"}</p>}
         <p>QQQ ${price(data.qqq)} · MNQ {data.contract.split(".").at(-1)} {price(data.future)} · Smoothed ratio {data.ratio.toFixed(5)} ·
           {" "}Quote ages {age(now-data.qqq_at)} / {age(now-data.future_at)} · Sweep {data.duration.toFixed(1)}s · Session close {stamp(feed.close)}</p>
         <p>Estimated net GEX {usd(data.net)} per 1% QQQ move · Calls {usd(data.totals.C)} − puts {usd(data.totals.P)}.
@@ -157,7 +159,7 @@ export const QqqLevelsPanel = memo(function QqqLevelsPanel({contract, owner, onL
           {" "}· Inputs and ranked strikes</summary>
           <p className="my-1">{data.expirations.join(" · ")}</p>
           <p>Excluded · {coverage.stale ?? 0} old or undated quotes · {coverage.invalid ?? 0} invalid rows · {coverage.missing_gamma ?? 0} missing gamma.
-            {" "}{coverage.missing_iv ?? 0} rows without usable IV left out of flip modeling. Public does not timestamp Greeks or daily OI separately.</p>
+            {" "}{coverage.missing_iv ?? 0} rows without usable IV left out of flip modeling. Quote times do not date the Greeks or daily open interest.</p>
           <div className="mt-2 grid gap-1 sm:grid-cols-2">
             {data.walls.map(w => <p key={w.side+w.rank} className="tabular-nums">
               {w.side === "C" ? "Call" : "Put"} #{w.rank} · ${price(w.strike)} → {price(w.price)} · {usd(w.exposure)} · OI {w.oi.toLocaleString()}

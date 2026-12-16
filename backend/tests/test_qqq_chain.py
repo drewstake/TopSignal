@@ -1,0 +1,230 @@
+import asyncio
+from collections import Counter
+from contextlib import closing
+from dataclasses import replace
+from datetime import date, timedelta
+import json
+import sqlite3
+from types import SimpleNamespace
+import zlib
+
+import pytest
+
+from app.services import qqq_chain as chain, qqq_collector as feed, webull_chain as wc, webull_options as op
+from app.services.qqq_intelligence import flow
+from app.services.qqq_levels import Option, Quote, session
+
+DAY = date(2026, 12, 16)
+AT = session(DAY)[0]+120
+OWNER = "1"*64
+CODE = "QQQ261216C00641000"
+PUT = CODE.replace("C", "P")
+PUBLIC = Option("C", DAY, 641, 200, .04, .30, AT, .5, 8, 1.2, AT, 1.1, 1.2, AT, AT)
+PRIMARY = replace(PUBLIC, source="webull", gamma=.1, volume=200)
+
+
+@pytest.fixture(autouse=True)
+def isolate(monkeypatch):
+    chain.book.cache_clear()
+    monkeypatch.setattr(chain, "capacity", lambda _: None)
+    yield
+    chain.book.cache_clear()
+
+
+def raw(code=CODE, **kwargs):
+    return dict(symbol=code, delay_minutes=0, strike_price="641.00", open_interest="200",
+                gamma=".1", delta=".5", imp_vol=".3", volume="200", price="1.20", bid="1.1", ask="1.2",
+                quote_time=int(AT*1000), last_trade_time=int(AT*1000)) | kwargs
+
+
+def test_snapshot_fields_clocks_duplicates_identity_and_delay():
+    assert wc.parse([raw()], [CODE], AT) == {CODE: PRIMARY}
+    for row in [raw(delay_minutes=15), raw(PUT), raw(strike_price="640"), raw(open_interest="NaN")]:
+        assert not wc.parse([row], [CODE], AT)
+    for row in [raw(bid="2"), raw(quote_time=(AT+60)*1000)]:
+        assert wc.parse([row], [CODE], AT)[CODE].quoted is None
+    with pytest.raises(ValueError):
+        wc.parse([raw(), raw()], [CODE, PUT], AT)
+
+
+def test_preference_freshness_and_switch_do_not_manufacture_flow():
+    state = chain.Book(DAY)
+    public = {DAY: ([PUBLIC, replace(PUBLIC, side="P")], Counter(C=1, P=1))}
+    state.observe("webull", {CODE: PRIMARY}, AT)
+    dates, merged = state.merge([DAY], public, AT)
+    assert dates == [DAY] and merged[DAY][0][0] == PRIMARY
+    assert merged[DAY][0][1].source == "public"
+    assert state.merge([DAY], public, AT+16)[1] == public
+    assert public[DAY][0][0] == PUBLIC
+    stats = flow([PRIMARY], {(DAY, "C", 641): PUBLIC}, 641, AT, AT-5)
+    assert stats["compared"] == 0 and not stats["contracts"]
+    assert chain.book(OWNER, DAY) is not chain.book("b"*64, DAY)
+    assert chain.book(OWNER, DAY) is not chain.book(OWNER, DAY+timedelta(days=1))
+
+
+def test_active_and_quiet_materially_expand_the_core_without_starvation():
+    state = chain.Book(DAY)
+    codes = [f"QQQ2612{d}{side}{k*1000:08d}" for d in (16,17,18) for side in "CP" for k in range(615,665)]
+    state.directory = {code: DAY+timedelta(days=int(code[7:9])-16) for code in codes}
+    core = op.nearest(codes, 641)
+    assert len(core) == len(set(core)) == 44 and core[0] == CODE
+    active = {code: replace(PUBLIC, strike=int(code[-8:])/1000) for code in codes[:40]}
+    state.observe("public", active, AT)
+    outside = codes[-1]
+    state.observe("webull", {outside: PRIMARY}, AT)
+    state.observe("webull", {outside: replace(PRIMARY, volume=1500)}, AT+5)
+    scheduler = op.Schedule()
+    batch = scheduler.batch(state, core, AT+5, "session")
+    assert batch[:44] == core and batch[44] == outside
+    assert len(set(batch)) == len(batch) == 66
+    state.consumed(outside, AT+6)
+    assert outside not in state.pending
+    seen = set()
+    for _ in range(55):
+        seen.update(scheduler.batch(state, core, AT+10, "session"))
+    assert set(codes) == seen
+    scheduler.completed.update(core)
+    assert not set(core).intersection(scheduler.batch(state, core, AT, "backfill"))
+
+
+def test_snapshot_rotation_interleaves_and_finishes_every_series():
+    state = chain.Book(DAY)
+    state.directory = {f"QQQ2612{d}C{k*1000:08d}": DAY+timedelta(days=d-16)
+                       for d in (16,17) for k in range(600,645)}
+    rotation = wc.Rotation()
+    seen = []
+    for turn in range(10):
+        codes = rotation.next(state, False)
+        assert 0 < len(codes) <= 20
+        if turn%2:
+            seen.extend(codes)
+        else:
+            assert all(c.startswith("QQQ261216") for c in codes)
+        rotation.advance(len(codes), False)
+    assert seen == sorted(state.directory)
+    assert not rotation.wide
+
+
+def test_snapshot_archive_and_provider_clocks(tmp_path):
+    ns = int(AT*1e9)
+    chain.save(tmp_path, "webull", "backfill", ns, [CODE, PUT], {CODE: PRIMARY})
+    with closing(sqlite3.connect(tmp_path/"webull.sqlite3")) as db:
+        stamp, mode, requested, returned, payload = db.execute("SELECT * FROM batches").fetchone()
+    assert (stamp, mode, requested, returned) == (ns, "backfill", 2, 1)
+    data = json.loads(zlib.decompress(payload))
+    assert data["missing"] == [PUT]
+    row = dict(zip(data["columns"], data["rows"][0]))
+    assert row["symbol"] == CODE and row["volume"] == 200 and row["quoted"] == AT
+    folder = tmp_path/chain.PURPOSE/OWNER
+    folder.mkdir(parents=True)
+    with closing(sqlite3.connect(folder/"qqq.sqlite3")) as db, db:
+        db.execute("CREATE TABLE events(kind,received_ns,bid,ask,provider_time)")
+        db.execute("INSERT INTO events VALUES ('quote', ?, '640.95', '641.05', ?)", (ns, int(AT*1000)))
+    assert chain.midpoint(tmp_path, OWNER, AT+1) == Quote(641, AT)
+    with pytest.raises(ValueError):
+        chain.midpoint(tmp_path, OWNER, AT+7)
+
+
+def test_public_outage_requires_complete_directory_and_fresh_webull_rows(tmp_path, monkeypatch):
+    state = chain.book(OWNER, DAY)
+    state.directory = {CODE: DAY, PUT: DAY}
+    state.observe("webull", {CODE: PRIMARY}, AT)
+    assert state.merge([], {}, AT)[1] == {}
+    state.observe("webull", {PUT: replace(PRIMARY, side="P", delta=-.5)}, AT)
+    assert not state.merge([], {}, AT+16)[1]
+    c = feed.Collector()
+    c.owner = OWNER
+    async def fail():
+        raise feed.FeedError("rate limited", 60)
+    async def pair(*args):
+        return Quote(641,AT), "CON.F.US.MNQ.H27", Quote(26145,AT), 41.
+    monkeypatch.setattr(c, "paired", pair)
+    monkeypatch.setattr(feed.time, "time", lambda: AT)
+    monkeypatch.setattr(feed, "archive", lambda *a: None)
+    asyncio.run(c.cycle(SimpleNamespace(active=fail), None, tmp_path, None))
+    assert c.latest["today"]["scopes"]["today"]["coverage"]["webull"] == 2
+    assert c.public_retry > feed.time.monotonic()+55
+
+
+def test_public_archive_survives_missed_futures_pair(tmp_path, monkeypatch):
+    c = feed.Collector()
+    c.owner = OWNER
+    async def active():
+        return [DAY]
+    async def chains(days):
+        return {DAY: ([PUBLIC], Counter(C=1))}
+    async def fail(*args):
+        raise feed.PairUnavailable
+    monkeypatch.setattr(c, "paired", fail)
+    monkeypatch.setattr(feed.time, "time", lambda: AT)
+    monkeypatch.setattr(feed.time, "time_ns", lambda: int(AT*1e9))
+    with pytest.raises(feed.PairUnavailable):
+        asyncio.run(c.cycle(SimpleNamespace(active=active, chains=chains), None, tmp_path, None))
+    assert chain.book(OWNER, DAY).public[CODE] == PUBLIC and not c.latest
+    assert (tmp_path/chain.STORE/OWNER/"public.sqlite3").exists()
+
+
+def test_close_lists_pages_saves_snapshot_and_backfills_active_distant_strike(tmp_path, monkeypatch):
+    closed = session(DAY)[1]+600
+    monkeypatch.setattr(wc.time, "time", lambda: closed)
+    monkeypatch.setattr(wc.time, "time_ns", lambda: int(closed*1e9))
+    monkeypatch.setattr(op, "capacity", lambda _: None)
+    monkeypatch.setattr(op, "reference", lambda *args: 641)
+    distant = "QQQ261218C00710000"
+    requests = []
+
+    class Stop:
+        done = False
+        def is_set(self):
+            return self.done
+        def wait(self, delay):
+            assert delay < 3 or delay == 30
+            if delay == 30:
+                self.done = True
+            return self.done
+
+    class Response:
+        status_code = 200
+        def __init__(self, data):
+            self.data = data
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            pass
+        def json(self):
+            return self.data
+
+    class Http:
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            pass
+        def get(self, url, params, **kwargs):
+            assert not kwargs["allow_redirects"] and not self.trust_env
+            requests.append(url)
+            if url.endswith(wc.LIST):
+                item = dict(symbol=CODE, expiration_date=DAY.isoformat(), option_type="CALL",
+                            root_symbol="QQQ", underlying_symbol="QQQ", multiplier="100", strike_price="641")
+                if "pagination_key" not in params:
+                    return Response(dict(data=[item], pagination_key="next"))
+                return Response(dict(data=[dict(item, option_type="PUT", symbol=PUT),
+                    dict(item, expiration_date="2026-12-18", symbol=distant, strike_price="710")]))
+            if url.endswith(wc.PATH):
+                assert set(params["symbols"].split(",")) == {CODE, PUT, distant}
+                return Response([raw(), raw(PUT), raw(distant, strike_price="710")])
+            assert url.endswith(op.TICKS)
+            return Response(dict(symbol=params["symbol"], delay_minutes=0,
+                                 result=[dict(time=int(AT*1000), price="1.2", volume="42", side="B")]))
+
+    for mod in (op,wc):
+        monkeypatch.setattr(mod, "owner_hash", lambda _: OWNER)
+        monkeypatch.setattr(mod, "load_config", lambda *_: dict(app_key="test", app_secret="test"))
+    monkeypatch.setattr(wc.requests, "Session", Http)
+    wc.scan(Stop(), None, tmp_path, directory=True)
+    wc.scan(Stop(), None, tmp_path)
+    state = chain.book(OWNER, DAY)
+    assert state.closed and len(state.webull) == 3
+    op.record(Stop(), None, tmp_path, scanning=True)
+    assert len(requests) == 6 and not state.pending
+    with closing(sqlite3.connect(tmp_path/op.STORE/OWNER/"options.sqlite3")) as db:
+        assert db.execute("SELECT volume,mode FROM prints WHERE symbol=?", (distant,)).fetchone() == (42,"backfill")

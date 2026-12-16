@@ -25,6 +25,7 @@ the development default is `backend/storage/databento`.
 
 | Data | Location and policy |
 | --- | --- |
+| Private QQQ normalized option snapshots and individual trades | [Owner-scoped SQLite](options-study.md) in the local market cache. `qqq-chain-v1/` has a 64 GiB cap per source and `webull-qqq-options-v1/` a 24 GiB cap. Full-cache backup, 10 GiB free-space floor, no raw API bodies or cloud copy |
 | Private QQQ calculated walls, analytics, pricing pair, availability and observation links | [Owner-scoped SQLite](qqq-options-levels.md) in `qqq-levels-v1/` under the market cache. Full-cache backup, 4 GiB per owner, 10 GiB free-space floor, no raw chain or cloud copy |
 | Nasdaq options revisions, original files, availability evidence and recorded MNQ marks | Owner-scoped SQLite under `nasdaq-gex-v1/` on the cache drive. Full-cache online backup, 1 GiB per owner, 10 GiB free-space floor and immutable historical inputs. [Workflow and limits](nasdaq-gex.md) |
 | Trade history sync coverage/revisions, frozen trade-review bundles and copied replay results | Local cache `trade-history-sync-v1/` and `trade-review-v1/`; keep hashes, originals and off-device receipts; no cloud arrays |

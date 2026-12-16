@@ -14,7 +14,8 @@ from .nasdaq_gex_model import SQRT_2PI, _crossings
 from .trading_day import TRADING_TZ, futures_holiday_schedule
 
 LEGACY_MODEL = "qqq-public-gamma-ratio-v1"
-MODEL = "qqq-public-gamma-ratio-v2"
+MODEL = "qqq-webull-primary-gamma-ratio-v3"
+READABLE_MODELS = (MODEL, LEGACY_MODEL, "qqq-public-gamma-ratio-v2")
 YEAR = 365.25 * 86400
 MULTIPLIER = 100
 # QQQ options close 15 minutes after the equity benchmark, including early closes.
@@ -124,6 +125,26 @@ class Option:
     ask: float | None = None
     bid_at: float | None = None
     ask_at: float | None = None
+    source: str = "public"
+    bid_size: int | None = None
+    ask_size: int | None = None
+    theta: float | None = None
+    vega: float | None = None
+    rho: float | None = None
+
+
+def size(value):
+    n = optional(value, 1e10, zero=True)
+    return int(n) if n is not None and n.is_integer() else None
+
+
+def greek(value):
+    try:
+        n = float(value)
+        if not isinstance(value, bool) and abs(n) <= 1e6:
+            return n
+    except (TypeError, ValueError, OverflowError):
+        pass
 
 
 def optional(value, maximum, *, zero=False):
@@ -182,7 +203,8 @@ def parse_option(row, day, side):
                   iv if iv and iv >= 1e-6 else None, max(bt or 0, at or 0) or None,
                   signed_delta(greeks.get("delta"), side),
                   int(volume) if volume is not None and volume.is_integer() else None,
-                  last, traded, bid, ask, bt, at)
+                  last, traded, bid, ask, bt, at, "public", size(row.get("bidSize")), size(row.get("askSize")),
+                  *(greek(greeks.get(k)) for k in ("theta", "vega", "rho")))
 
 
 def parse_chain(chain, day):
@@ -264,6 +286,7 @@ def calculate(chains, days, spot, ratio, at, intelligence=None):
                 continue
             fresh_sides.add(row.side)
             coverage["used_"+row.side] += 1
+            coverage[row.source] += 1
             valid.append(row)
             if not row.iv:
                 coverage["missing_iv"] += 1
