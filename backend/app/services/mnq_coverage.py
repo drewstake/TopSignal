@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from bisect import bisect_left
 from collections import Counter, defaultdict
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
 from hashlib import sha256
@@ -203,13 +203,13 @@ def segment_facts(index, marker, m, totals, observe=None):
     return spans
 
 
-def market_facts(root, owner, start, end, *, observe=None):
+def market_facts(root, owner, start, end, *, observe=None, persist=True):
     totals = root / "depth-recordings-v1" / "totals"
     spans, errors, through = [], 0, None
     if not totals.is_dir():
         return spans, errors, through
     safe_path(totals, root)
-    with optional_cache(root, owner) as index:
+    with (optional_cache(root, owner) if persist else nullcontext()) as index:
         for day_dir, _ in directories(totals, r"\d{4}-\d{2}-\d{2}"):
             for run, _ in directories(day_dir, r"[a-f0-9]{32}"):
                 safe_path(run, totals)

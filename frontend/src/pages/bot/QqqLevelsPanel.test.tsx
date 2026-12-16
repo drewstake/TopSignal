@@ -126,7 +126,10 @@ it("keeps intelligence collapsed and requires explicit choices for extra overlay
     flow: {seconds: 10, contracts: 20, premium: null, buys: null, sells: null, priced: 0, signed: 0, gamma: 750,
       signed_gamma: null, compared: 2, resets: 0, unusual: 0, leaders: []},
   };
-  vi.mocked(api.requestJson).mockResolvedValue({...feed, snapshot: reading, archive_failures: 2});
+  vi.mocked(api.requestJson).mockResolvedValue({...feed, snapshot: {...reading, public_front_ms: 85}, archive_failures: 2,
+    webull: {status: "matched", attempts: 6, responses: 5, matches: 3, at: reading.available,
+      public_ms: 92, latency_ms: 148, requested: 20, returned: 19, fresh: 17, public_fresh: 18,
+      matched: 10, public_age: 1.7, age: 1.1, mid_pairs: 8, gamma_pairs: 9, oi_pairs: 10, oi_match: .9}});
   render(<QqqLevelsPanel contract={contract} owner="test" onLines={onLines}/>);
   await act(async () => {});
   expect(screen.queryByText(/pinning/)).toBeNull();
@@ -135,6 +138,12 @@ it("keeps intelligence collapsed and requires explicit choices for extra overlay
   expect(screen.getByText(/Gamma error 4.0%/)).toBeTruthy();
   expect(screen.getByText(/Archive failures since start 2/)).toBeTruthy();
   expect(screen.getByText(/20 contracts · — premium/)).toBeTruthy();
+  fireEvent.click(screen.getByText(/Webull comparison/));
+  expect(screen.getByText(/85 ms this sweep/)).toBeTruthy();
+  expect(screen.getByText(/5\/6 valid Webull responses · 3 synchronized/)).toBeTruthy();
+  expect(screen.getByText(/19\/20 returned · Fresh within 15s · 18 Public \/ 17 Webull/)).toBeTruthy();
+  expect(screen.getByText(/Public chain 92 ms \/ Webull sample 148 ms/)).toBeTruthy();
+  expect(screen.getByText(/Matched quote ages \(10\/20\) · Public 1.7s \/ Webull 1.1s/)).toBeTruthy();
   expect(screen.getByText(/strike \+1.00/)).toBeTruthy();
   fireEvent.click(screen.getByText("Level settings"));
   expect(onLines.mock.calls.at(-1)?.[0]).toHaveLength(4);

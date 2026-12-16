@@ -2,6 +2,7 @@
 import argparse
 from collections import Counter, defaultdict
 from contextlib import closing
+from dataclasses import dataclass
 from datetime import date, datetime, time as wall_time, timedelta
 import json
 from pathlib import Path
@@ -65,12 +66,41 @@ def report(rows, counts, holdout):
     return result
 
 
-def dom(db, study, source, start, end, *, native=None):
-    """Follow the heavy side on the existing 10%/30s rule. Spread plus existing replay fee."""
-    rows, counts = [], Counter()
-    groups = {key: dict(eligible=0, scored=0, missing_30s=Counter(), missing_120s=Counter())
-              for key in ("near", "other")}
-    mark_ages = []
+@dataclass(frozen=True)
+class Decision:
+    ident: int
+    at: float
+    contract: str
+    sign: int
+    price: float
+    walls: tuple[float, ...]
+    regime: str
+    mark_age: float | None
+
+    def ahead(self, price):
+        candidates = [self.sign*(w-price) for w in self.walls]
+        return min((d for d in candidates if 0 <= d <= 10), default=None)
+
+    @property
+    def near(self):
+        return self.ahead(self.price) is not None
+
+    def score(self, entry, early_exit, final_exit):
+        # Classification and the wall are fixed before observing any simulated fill.
+        ahead = self.ahead(self.price)
+        baseline = self.sign*(final_exit-entry)*POINT_VALUE-ROUND_TURN
+        early = self.sign*(early_exit-entry)*POINT_VALUE-ROUND_TURN
+        reaction = None
+        if ahead is not None:
+            beyond = self.sign*(final_exit-self.price)-ahead
+            reaction = "breakout" if beyond >= 5 else "retreat" if beyond <= -5 else "near"
+        near = ahead is not None
+        return (day(self.at), near, baseline, 0 if near else baseline,
+                early if near else baseline, reaction, self.regime)
+
+
+def decisions(db, study, source, start, end, counts, native=None):
+    """Reserve a common cohort without reading any outcomes."""
     next_at = start
     for ident, at, contract, side, bid, ask in study.execute("""
             SELECT id,at,contract,side,bid,ask FROM anchors
@@ -95,33 +125,42 @@ def dom(db, study, source, start, end, *, native=None):
             continue
         # Reserve the entire horizon before reading outcomes, including censored windows.
         next_at = at+122
-        sign = -side
-        entry = ask if sign == 1 else bid
-        distances = [sign*(w["price"]-entry) for w in view["walls"]]
-        ahead = [distance for distance in distances if 0 <= distance <= 10]
-        group = groups["near" if ahead else "other"]
+        yield Decision(ident, at, contract, -side, ask if side == -1 else bid,
+                       tuple(w["price"] for w in view["walls"]), view.get("regime") or "legacy",
+                       view["mark_age"] if native is not None else None)
+
+
+def original_outcome(study, decision):
+    observed = {seconds: (b, a, reason) for seconds, b, a, reason in study.execute(
+        "SELECT seconds,bid,ask,reason FROM marks WHERE anchor=?", (decision.ident,)).fetchall()}
+    prices = []
+    for horizon in (30, 120):
+        bid, ask, reason = observed.get(horizon, (None, None, "unrecorded"))
+        if reason or not (bid and ask and ask > bid):
+            return None, (horizon, reason or "invalid book")
+        prices.append(bid if decision.sign == 1 else ask)
+    return decision.score(decision.price, *prices), None
+
+
+def dom(db, study, source, start, end, *, native=None):
+    """Follow the heavy side on the existing 10%/30s rule. Spread plus existing replay fee."""
+    rows, counts = [], Counter()
+    groups = {key: dict(eligible=0, scored=0, missing_30s=Counter(), missing_120s=Counter())
+              for key in ("near", "other")}
+    mark_ages = []
+    for decision in decisions(db, study, source, start, end, counts, native):
+        group = groups["near" if decision.near else "other"]
         group["eligible"] += 1
         if native is not None:
-            mark_ages.append(view["mark_age"])
-        observed = {seconds: (b, a, reason) for seconds, b, a, reason in study.execute(
-            "SELECT seconds,bid,ask,reason FROM marks WHERE anchor=?", (ident,))}
-        marks = {h: (b if sign == 1 else a) for h, (b, a, reason) in observed.items()
-                 if not reason and b and a and a > b}
-        if not {30, 120} <= marks.keys():
+            mark_ages.append(decision.mark_age)
+        outcome, missing = original_outcome(study, decision)
+        if missing:
             counts["missing_outcome"] += 1
-            # Count the first missing horizon once, with its original exclusion.
-            h = 30 if 30 not in marks else 120
-            reason = (observed[h][2] or "invalid book") if h in observed else "unrecorded"
+            h, reason = missing
             group[f"missing_{h}s"][reason] += 1
             continue
         group["scored"] += 1
-        baseline, early = [sign*(marks[h]-entry)*POINT_VALUE-ROUND_TURN for h in (120, 30)]
-        reaction = None
-        if ahead:
-            beyond = sign*(marks[120]-entry)-min(ahead)
-            reaction = "breakout" if beyond >= 5 else "retreat" if beyond <= -5 else "near"
-        rows.append((day(at), bool(ahead), baseline, 0 if ahead else baseline,
-                     early if ahead else baseline, reaction, view.get("regime") or "legacy"))
+        rows.append(outcome)
     result = report(rows, counts, native is None and start == TEST)
     result["coverage_by_distance"] = groups
     if rows:

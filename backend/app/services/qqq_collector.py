@@ -18,7 +18,7 @@ from .probabilistic_shadow import cache_root
 from .public_qqq import SPACING, FeedError, PublicQQQ
 from .qqq_intelligence import Intelligence
 from .qqq_history import location, prepare
-from .webull_qqq import Comparison, sample
+from .webull_qqq import Comparison
 from .qqq_levels import (
     Basis, CONTRACT, LEGACY_MODEL, MODEL, Quote, TRADING_TZ, calculate, expirations,
     number, session, trading,
@@ -220,7 +220,7 @@ class Collector:
         return dict(scope=scope, status=status, reason=reason, server_time=now, expires=expires,
                     archive_failures=self.archive_failures,
                     observation_warning=self.observation_warning, attempts=self.attempts, complete=self.complete,
-                    webull=dict(self.comparison.latest, attempts=self.comparison.attempts,
+                    webull=dict(self.comparison.latest, attempts=self.comparison.attempts, responses=self.comparison.responses,
                                 matches=self.comparison.success),
                     close=close, storage_warning=self.storage_warning, snapshot={**snapshot, **result})
 
@@ -260,11 +260,13 @@ class Collector:
             raise PairUnavailable
         data = await asyncio.to_thread(build, days, chains, spot, contract, future, ratio, time.time(),
                                        self.intelligence)
-        data.update(available=time.time(), duration=round(time.monotonic()-start, 3), repairs=client.repairs)
+        front_ms = client.front_ms if days[0] in chains else None
+        data.update(available=time.time(), duration=round(time.monotonic()-start, 3), repairs=client.repairs,
+                    public_front_ms=front_ms)
         self.publish(data)
         self.complete += int("all" in data["scopes"])
         if days[0] in chains:
-            self.comparison.submit(data["available"], sample(chains[days[0]][0], spot.price))
+            self.comparison.submit(data["available"], chains[days[0]][0], spot.price, front_ms)
         try:
             await asyncio.to_thread(archive, path, data)
             self.storage_warning = False

@@ -40,18 +40,24 @@ def compare(public, data, now):
     if not isinstance(data, list) or len(data) > len(public):
         raise ValueError("Invalid Webull response")
     seen, mid, gamma, oi, ages, public_ages = set(), [], [], [], [], []
+    public_fresh = {name for name, row in public.items()
+                    if row.quoted is not None and 0 <= now-row.quoted <= 15}
+    fresh = 0
     for item in data:
         symbol = item["symbol"]
         if symbol in seen or symbol not in public:
             raise ValueError("Unmatched Webull contract")
         seen.add(symbol)
         row = public[symbol]
-        stamp = float(item["quote_time"])/1000
-        if not 0 <= now-stamp <= 15:
+        stamp_ms = optional(item.get("quote_time"), 1e14)
+        if stamp_ms is None or not 0 <= now-stamp_ms/1000 <= 15:
             continue
+        fresh += 1
+        stamp = stamp_ms/1000
+        if symbol not in public_fresh or abs(row.quoted-stamp) > 2:
+            continue
+        # Compare ages on exactly the same contracts, retaining unmatched counts above.
         ages.append(now-stamp)
-        if row.quoted is None or not 0 <= now-row.quoted <= 15 or abs(row.quoted-stamp) > 2:
-            continue
         public_ages.append(now-row.quoted)
         other = optional(item.get("gamma"), 10, zero=True)
         if other is not None and row.gamma is not None:
@@ -61,10 +67,11 @@ def compare(public, data, now):
             oi.append(interest == row.oi)
         bid, ask = (optional(item.get(k), 1e4) for k in ("bid", "ask"))
         if (bid and ask and ask >= bid and row.bid and row.ask and row.bid_at and row.ask_at
-                and max(abs(stamp-row.bid_at), abs(stamp-row.ask_at)) <= 2):
+                and all(0 <= now-t <= 15 and abs(stamp-t) <= 2 for t in (row.bid_at, row.ask_at))):
             mid.append(abs((ask+bid-row.bid-row.ask)/2))
     return dict(status="matched" if public_ages else "no synchronized quotes", at=now,
-                requested=len(public), returned=len(seen), fresh=len(ages), matched=len(public_ages),
+                requested=len(public), returned=len(seen), fresh=fresh, public_fresh=len(public_fresh),
+                matched=len(public_ages),
                 gamma_pairs=len(gamma), gamma_gap=median(gamma) if gamma else None,
                 mid_pairs=len(mid), mid_gap=median(mid) if mid else None,
                 oi_pairs=len(oi), oi_match=sum(oi)/len(oi) if oi else None,
@@ -90,19 +97,20 @@ def fetch(path, owner, public):
                 return {"status": "rate limited"}, retry_delay(response.headers.get("Retry-After"))
             if response.status_code != 200:
                 raise ValueError("Webull unavailable")
-            result = compare(public, response.json(), time.time())
-            return dict(result, latency_ms=round((time.monotonic()-start)*1000)), 0
+            data = response.json()
+            elapsed = round((time.monotonic()-start)*1000)
+            return dict(compare(public, data, time.time()), latency_ms=elapsed), 0
 
 
 class Comparison:
     def __init__(self):
         self.latest = dict(status="disabled")
-        self.attempts = self.success = 0
+        self.attempts = self.responses = self.success = 0
         self.pending = None
         self.ready = asyncio.Event()
 
-    def submit(self, at, rows):
-        self.pending = (at, rows)
+    def submit(self, at, rows, spot, front_ms):
+        self.pending = (at, rows, spot, front_ms)
         self.ready.set()
 
     async def run(self, status, owner):
@@ -116,12 +124,14 @@ class Comparison:
                     self.latest = dict(status="disabled")
                     delay = 60
                 elif self.pending and trading(time.time()):
-                    at, sample_rows = self.pending
+                    at, rows, spot, front_ms = self.pending
                     self.pending = None
-                    if 0 <= time.time()-at <= 10 and sample_rows:
+                    if 0 <= time.time()-at <= 10 and rows:
+                        sample_rows = sample(rows, spot)
                         self.attempts += 1
                         result, retry = await asyncio.to_thread(fetch, path, owner, sample_rows)
-                        self.latest = result
+                        self.latest = dict(result, public_ms=front_ms)
+                        self.responses += int("returned" in result)
                         self.success += int(result["status"] == "matched")
                         delay = max(8, retry, 60 if retry else 0)
             except Exception:

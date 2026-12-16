@@ -249,6 +249,44 @@ def test_webull_read_only_owner_clock_identity_and_no_secret_leak(monkeypatch,tm
     assert result["oi_match"] == 1 and result["gamma_gap"] == result["mid_gap"] == 0
 
 
+def test_webull_uses_identical_pairs_for_age_and_preserves_unmatched_coverage():
+    calls = [option(strike=630+i) for i in range(5)]
+    public = webull.sample(calls, 630)
+    ids = list(public)
+    quotes = [dict(symbol=name, quote_time=None if age is None else (AT-age)*1000, bid=1.4, ask=1.5)
+              for name, age in zip(ids, [0, 14, None, 20])]
+    public[ids[4]] = replace(calls[4], quoted=AT+1)
+    result = webull.compare(public, quotes, AT+1)
+    assert (result["requested"], result["returned"], result["fresh"], result["public_fresh"]) == (5, 4, 2, 5)
+    assert result["matched"] == result["mid_pairs"] == 1
+    assert result["age"] == result["public_age"] == 1
+    public[ids[0]] = replace(calls[0], quoted=AT-5)
+    result = webull.compare(public, quotes, AT+1)
+    assert result["age"] is result["public_age"] is None
+    assert result["fresh"] == 2 and result["matched"] == 0
+
+
+def test_webull_separates_http_success_from_quote_and_clock_matches(monkeypatch, tmp_path):
+    path = tmp_path/"depth"/"status"
+    (tmp_path/"webull-qqq.fernet").touch()
+    monkeypatch.setattr(webull, "trading", lambda _: True)
+    adapter = webull.Comparison()
+    async def exercise():
+        async def complete(delay):
+            raise asyncio.CancelledError()
+        monkeypatch.setattr(webull.asyncio, "sleep", complete)
+        for response, counts in [({"status": "matched", "returned": 1}, (1,1,1)),
+                                 ({"status": "no synchronized quotes", "returned": 0}, (2,2,1)),
+                                 ({"status": "rate limited"}, (3,2,1))]:
+            monkeypatch.setattr(webull, "fetch", lambda *args: (response, 0))
+            adapter.submit(webull.time.time(), [option()], 630, 88)
+            with pytest.raises(asyncio.CancelledError):
+                await adapter.run(path, OWNER)
+            assert (adapter.attempts, adapter.responses, adapter.success) == counts
+            assert adapter.latest["public_ms"] == 88
+    asyncio.run(exercise())
+
+
 def test_partial_transport_repair_keeps_rate_pacer(monkeypatch):
     from datetime import timedelta
     other = DAY+timedelta(days=1)
@@ -266,6 +304,7 @@ def test_partial_transport_repair_keeps_rate_pacer(monkeypatch):
     client.path,client.renew = "example/",float("inf")
     chains = asyncio.run(client.chains([DAY,other]))
     assert set(chains) == {DAY,other} and client.repairs == 1 and len(attempts) == 3
+    assert client.front_ms is not None and client.front_ms >= 0
     assert math.ceil(1/public_qqq.SPACING) < 10
 
 

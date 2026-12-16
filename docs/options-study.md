@@ -24,6 +24,8 @@ The service recognizes a separate Fernet-encrypted JSON file named `webull-qqq.f
 
 The fixed production GET uses [Webull's HMAC-SHA256 signing guide](https://developer.webull.com/apis/docs/authentication/signature/), a nonce, UTC clock and v3 header. No redirects. The comparison runs separately, coalesces pending samples and backs off on errors. It requires exact OSIs, freshness within 15 s and source timestamps within 2 s. The midpoint test also requires both Public sides to match that time window. The comparison is diagnostic. Disagreement alone cannot identify which provider is correct. The chart shows sample age so a past match cannot establish current health. A missing or failed comparison never changes Public levels.
 
+The comparison counts fresh quotes for each provider across the requested symbols. Both median ages use only the same synchronized contracts. A valid Webull response can have zero pairs, so response and synchronization counts are separate. Request timings run through JSON decoding and exclude the local pace limiter. Public returns the entire nearest chain over a reusable connection. Webull returns a smaller sample over a separate connection after the sweep. Those differences and the delay between requests affect the numbers. Public's front-chain time stays with the calculated summary. Webull diagnostics stay in memory.
+
 ## Reading the panel
 
 - Each wall's strength is its fraction of its side's measured GEX. Compare that strike's dollars with the observation at or just before 1, 5 and 15 minutes ago, within 20 s. Shifts compare rank-one QQQ strikes. Net and flip changes are separate. A missing prior strike has unknown change. Clusters group listed strikes within $1 of a gross peak and avoid overlapping windows. All comparisons require the same session, dates and futures delivery.
@@ -52,6 +54,23 @@ Follow each 10% / 30 s DOM qualification at the executable side for one MNQ. Com
 Separately, sample wall approaches from outside five points to within five. Use the wall published in the preceding snapshot, require publication before the approaching price timestamp, then freeze that level for 120 s. A touch requires a recorded midpoint reaching or crossing it. A terminal mark at least five points beyond is a breakout, five back is a rejection. Report near, no-touch and interrupted windows separately. The 10 s snapshots can miss intra-sweep crossings. DOM reaction labels use only the terminal executable mark and distinguish retreat from a confirmed rejection. Do not transfer MNQ dollar results to NQ or infer a trading edge without held-out evidence.
 
 Both DOM reports show how many otherwise eligible observations near a wall and elsewhere have complete outcomes. They group exclusions by the first missing horizon and original reason. Unequal rates can bias the results. The separate slippage sensitivity adds one adverse tick each way to each simulated trade. A skipped trade avoids this cost. Neither diagnostic changes the primary rule or holdout.
+
+## Independent recorder sensitivity check
+
+The independent imbalance subscription and the standalone depth recorder have different clocks, connections and gaps. To measure the effect of missing outcomes, keep each original qualification and its classification at decision time. Price **all three** marks separately on the standalone MNQ book. Never replace a missing mark in the primary study. Keep Worker and Independent decisions separate, even where they share an outcome recording.
+
+Use one MNQ at the first recorded bid and ask at least 250 ms after each decision, decision plus 30 seconds and decision plus 120 seconds. Reject waits over two seconds. Require the correct contract, one verified stream, continuous clean observations, positive displayed size, no missing full second and no gap over two seconds from qualification through the last mark. A long pays the ask and sells at the bid. A short sells at the bid and pays the ask. Include $1.22 round trip. The ten-point test uses the original executable decision price and walls known then. An entry that later crosses this threshold never changes selection.
+
+Keep an additional prospective subset from **14:00 through 16:00 ET on December 16, 2026**, fixed before that period began. Report only mature observations and retain the original 122-second reservation. This is an overlapping single-session diagnostic. The January–February holdout and its primary result stay unchanged.
+
+Run one day at a time from the installed backend. The command opens local databases read-only, verifies the relevant sealed totals segments and bypasses coverage cache writes. It runs on demand and leaves the original marks untouched. The daily NQ variant requires the same eligible native history as the original study.
+
+```powershell
+.venv/Scripts/python.exe -B tools/options_recorder_check.py --root D:/TopSignal/data/databento --account 29593203 --day 2026-12-16
+.venv/Scripts/python.exe -B tools/options_recorder_check.py --root D:/TopSignal/data/databento --account 29593203 --day 2026-12-11 --native
+```
+
+The report shows coverage on both recordings, either alone or neither. Compare paired baseline differences on shared decisions to distinguish repricing from a change in the sample. The recorder-only subset tells how the original exclusions affect the result. The two baselines share signals and are correlated. Never pool them. A day in progress can lack the most recent sealed segment. A later run can include it after verification. Displayed prices and sizes are recorded observations, with no guarantee of an actual fill or evidence about queue position.
 
 ## Native NQ daily history
 

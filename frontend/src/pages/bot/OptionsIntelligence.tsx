@@ -69,9 +69,16 @@ export function OptionsIntelligence({data, feed, now}: {data: QqqSnapshot; feed:
         Only prints at a recent bid or ask get a side. Opening trades and intraday positions are unknown. A dash means unavailable.</p>
     </details>}
     {webull && <details><summary className="cursor-pointer">Webull comparison · {webull.status}{webull.at ? " · "+age(now-webull.at)+" ago" : ""}</summary>
-      <p>Read-only sample of up to 20 nearby contracts. Public supplies all levels. {webull.matches}/{webull.attempts} sweeps had synchronized quotes.</p>
-      {webull.at && <p>{webull.matched}/{webull.requested} paired · {webull.latency_ms} ms · Quote ages {webull.public_age?.toFixed(1) ?? "—"}s Public / {webull.age?.toFixed(1) ?? "—"}s Webull
-        {" "}· Median gaps · Mid {webull.mid_gap?.toFixed(3) ?? "—"} ({webull.mid_pairs}) · Gamma {webull.gamma_gap?.toFixed(5) ?? "—"} ({webull.gamma_pairs}) · OI agreement {pct(webull.oi_match)}</p>}
+      <p>Public supplies all levels. The read-only comparison samples up to 20 nearby contracts from the nearest expiry.</p>
+      {data.public_front_ms != null && <p>Public nearest chain · {data.public_front_ms} ms this sweep</p>}
+      {webull.attempts > 0 && <p>Since start · {webull.responses ?? "—"}/{webull.attempts} valid Webull responses · {webull.matches} synchronized</p>}
+      {webull.at != null && <>
+        <p>Last sample · {webull.returned ?? "—"}/{webull.requested} returned · Fresh within 15s · {webull.public_fresh ?? "—"} Public / {webull.fresh ?? "—"} Webull</p>
+        <p>Request time · Public chain {webull.public_ms ?? "—"} ms / Webull sample {webull.latency_ms ?? "—"} ms</p>
+        <p>Matched quote ages ({webull.matched}/{webull.requested}) · Public {webull.public_age?.toFixed(1) ?? "—"}s / Webull {webull.age?.toFixed(1) ?? "—"}s</p>
+        <p>Median gaps · Mid {webull.mid_gap?.toFixed(3) ?? "—"} ({webull.mid_pairs}) · Gamma {webull.gamma_gap?.toFixed(5) ?? "—"} ({webull.gamma_pairs})
+          {" "}· OI agreement {pct(webull.oi_match)} ({webull.oi_pairs ?? "—"})</p>
+      </>}
     </details>}
   </div>;
 }

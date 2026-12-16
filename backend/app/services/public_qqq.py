@@ -71,8 +71,9 @@ class PublicQQQ:
         self.dates = []
         self.pacer = asyncio.Lock()
         self.paused = None
+        self.front_ms = None
 
-    async def request(self, path, payload=None):
+    async def request(self, path, payload=None, *, front=False):
         async with self.pacer:
             await asyncio.sleep(max(0., self.next_request-time.monotonic()))
             if self.paused:
@@ -82,7 +83,12 @@ class PublicQQQ:
             # Below Public's account-wide 10 requests/second, including retries.
             self.next_request = time.monotonic()+SPACING
         try:
-            return await asyncio.to_thread(self.fetch, path, payload, self.token)
+            # Time through JSON decoding, excluding rate-limit wait and chain analysis.
+            started = time.monotonic()
+            response = await asyncio.to_thread(self.fetch, path, payload, self.token)
+            if front:
+                self.front_ms = round(1000*(time.monotonic()-started))
+            return response
         except FeedError as exc:
             if isinstance(exc, AccessError):
                 self.renew = 0
@@ -123,13 +129,15 @@ class PublicQQQ:
     async def chains(self, days):
         # Leave room for a timed equity quote on the same rate limiter.
         start = time.monotonic()
+        self.front_ms = None
+        days = sorted(days, reverse=True)
         slots = asyncio.Semaphore(4)
         async def chain(day):
             async with slots:
                 data = await self.request(self.path+"option-chain",
-                                          dict(instrument=INSTRUMENT, expirationDate=day.isoformat()))
+                                          dict(instrument=INSTRUMENT, expirationDate=day.isoformat()),
+                                          front=day == days[-1])
                 return await asyncio.to_thread(parse_chain, data, day)
-        days = sorted(days, reverse=True)
         results = await asyncio.gather(*(chain(d) for d in days), return_exceptions=True)
         if self.paused:
             raise self.paused
