@@ -364,6 +364,8 @@ async def app_lifespan(_: FastAPI):
     options_task = asyncio.create_task(observer(qqq_collector), name="options-observations")
     from .services.webull_tape import supervise as record_webull
     tape_task = asyncio.create_task(record_webull(), name="webull-qqq-tape")
+    from .services.webull_options import supervise as record_webull_options
+    option_tape_task = asyncio.create_task(record_webull_options(), name="webull-qqq-option-prints")
     from .services.liquidity_heatmap_history import HeatmapDeriverSupervisor
     heatmap_deriver = HeatmapDeriverSupervisor()
     try:
@@ -405,8 +407,9 @@ async def app_lifespan(_: FastAPI):
             qqq_task.cancel()
             options_task.cancel()
             tape_task.cancel()
+            option_tape_task.cancel()
             for task in (cleanup_task, loop_monitor_task, blocked_replay_task, short_prints_task,
-                         gex_marks_task, qqq_task, options_task, tape_task):
+                         gex_marks_task, qqq_task, options_task, tape_task, option_tape_task):
                 try:
                     await task
                 except asyncio.CancelledError:
