@@ -1,5 +1,7 @@
 # Nasdaq options levels on MNQ
 
+For the separate live ETF overlay, see [QQQ Options Levels](qqq-options-levels.md).
+
 Open **Bot → Signal Chart → NQ gamma levels** on a dated MNQ contract. **Automatic** uses the newest eligible options revision and a fresh price from the independent MNQ recorder when available. **Expiring this session** follows the New York futures trade date, which advances at 6 p.m. ET. Open **Inspect strikes, inputs and coverage** for ranked concentrations, a specific mapped strike, the contributing expirations and the age of the inputs.
 
 In **Trades → Review path**, the cutoff is the first identified broker entry leg for the reviewed fill. The chart places fills and observed marks on an MNQ price axis. The table also gives distances from the fill for levels outside the path’s viewport. The separate 30-second market context uses the last completed half-second before entry, retained book levels and reported buy/sell trade volume from the independent recorder. Delta is provider-classified buy volume less sell volume. Unknown volume and gaps have separate fields.

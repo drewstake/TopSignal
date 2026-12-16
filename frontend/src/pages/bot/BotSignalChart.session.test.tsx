@@ -25,6 +25,7 @@ vi.mock("lightweight-charts", async (importOriginal) => {
   const scale = { ...viewport, applyOptions: vi.fn(), getVisibleLogicalRange: () => null, subscribeVisibleLogicalRangeChange: vi.fn(),
     unsubscribeVisibleLogicalRangeChange: vi.fn(), setVisibleLogicalRange: vi.fn() };
   const series = { ...chartSeries, applyOptions: vi.fn(), priceScale: () => scale,
+    attachPrimitive: vi.fn(), detachPrimitive: vi.fn(),
     createPriceLine: priceLines.create, removePriceLine: priceLines.remove };
   return { ...actual,
     createChart: () => ({ applyOptions: vi.fn(), resize: vi.fn(), addSeries: () => series, panes: () => [], timeScale: () => scale,

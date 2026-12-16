@@ -358,6 +358,8 @@ async def app_lifespan(_: FastAPI):
     short_prints_task = asyncio.create_task(collect_short_prints(SessionLocal), name="short-signal-prints")
     from .services.nasdaq_gex_store import record_marks
     gex_marks_task = asyncio.create_task(record_marks(), name="gex-recorded-mnq-marks")
+    from .services.qqq_collector import collector as qqq_collector
+    qqq_task = asyncio.create_task(qqq_collector.run(), name="qqq-options-levels")
     from .services.liquidity_heatmap_history import HeatmapDeriverSupervisor
     heatmap_deriver = HeatmapDeriverSupervisor()
     try:
@@ -396,7 +398,8 @@ async def app_lifespan(_: FastAPI):
             blocked_replay_task.cancel()
             short_prints_task.cancel()
             gex_marks_task.cancel()
-            for task in (cleanup_task, loop_monitor_task, blocked_replay_task, short_prints_task, gex_marks_task):
+            qqq_task.cancel()
+            for task in (cleanup_task, loop_monitor_task, blocked_replay_task, short_prints_task, gex_marks_task, qqq_task):
                 try:
                     await task
                 except asyncio.CancelledError:

@@ -17,6 +17,18 @@ _imports = BoundedSemaphore(1)
 _reads = BoundedSemaphore(2)
 
 
+@router.get("/qqq")
+async def qqq_levels(response: Response, contract: str = Query(max_length=40),
+                     scope: Literal["auto", "today", "nearest", "week", "all"] = "auto",
+                     user: str = Depends(market_data_user_id)):
+    from .services.qqq_collector import collector
+    from .services.qqq_levels import CONTRACT
+    if not CONTRACT.fullmatch(contract):
+        raise HTTPException(422, "Select a dated MNQ or NQ delivery.")
+    response.headers["Cache-Control"] = "private, no-store"
+    return collector.view(scope_hash(str(user)), contract, scope, time())
+
+
 def _cutoff(as_of):
     now = time()
     if as_of is None:

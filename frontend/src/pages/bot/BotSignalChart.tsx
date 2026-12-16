@@ -62,6 +62,8 @@ import { candleEndMs, openSessionElapsedSeconds, isConfirmedClosedCandle, type B
 import { BotChartStateOverlay, BotChartStatus } from "./BotChartStatus";
 import { FootprintPanel } from "./FootprintPanel";
 import { NasdaqGexPanel, type GexLine } from "./NasdaqGexPanel";
+import { QqqLevelsPanel } from "./QqqLevelsPanel";
+import { QqqOverlay, type QqqLine } from "./qqqOverlay";
 import {
   ChartToolButton,
   ClearDrawingsIcon,
@@ -354,6 +356,8 @@ export function BotSignalChart({ monitorOnly = false, monitorDecision, bot: save
   const bot = savedBot ?? market ?? null;
   const containerRef = useRef<HTMLDivElement | null>(null);
   const chartHandlesRef = useRef<ChartHandles | null>(null);
+  const optionsOverlayRef = useRef<QqqOverlay | null>(null);
+  const drawOptions = useCallback((lines: QqqLine[]) => optionsOverlayRef.current?.update(lines), []);
   const gammaLinesRef = useRef<IPriceLine[]>([]);
   const drawGammaLevels = useCallback((levels: GexLine[]) => {
     const series = chartHandlesRef.current?.candleSeries;
@@ -1856,6 +1860,9 @@ export function BotSignalChart({ monitorOnly = false, monitorDecision, bot: save
     panes[0]?.setStretchFactor(4);
     panes[1]?.setStretchFactor(1);
     const markers = createSeriesMarkers(candleSeries);
+    const optionsOverlay = new QqqOverlay();
+    candleSeries.attachPrimitive(optionsOverlay);
+    optionsOverlayRef.current = optionsOverlay;
     chartHandlesRef.current = { chart, candleSeries, volumeSeries, fastSeries, slowSeries, vwapSeries, markers };
     const handleThemeChange = () => {
       const nextTheme = readBotChartThemeColors();
@@ -2582,6 +2589,8 @@ export function BotSignalChart({ monitorOnly = false, monitorDecision, bot: save
       if (editState) {
         releaseChartPointerCapture(container, editState.pointerId);
       }
+      candleSeries.detachPrimitive(optionsOverlay);
+      optionsOverlayRef.current = null;
       markers.detach();
       chart.remove();
       chartHandlesRef.current = null;
@@ -3599,6 +3608,8 @@ export function BotSignalChart({ monitorOnly = false, monitorDecision, bot: save
           />
         </div>}
         {footprintAvailable && <NasdaqGexPanel key={warmContractKey} contract={footprintContract} onLines={drawGammaLevels}/>}
+        {!demoMode && authenticatedCacheScope && /^CON\.F\.US\.M?NQ\.[HMUZ]\d{2}$/.test(footprintContract) &&
+          <QqqLevelsPanel key={"qqq:"+warmContractKey} contract={footprintContract} owner={authenticatedCacheScope} onLines={drawOptions}/>}
         {footprintAvailable && <FootprintPanel key={chartViewportKey} contract={footprintContract}
           intervalMs={intervalSecondsFor(chartTimeframe.unit, chartTimeframe.unitNumber) * 1000}
           label={chartTimeframe.label} active={footprintActive} streamsEnabled={streamsEnabled} marketOpen={chartSessionOpen} />}

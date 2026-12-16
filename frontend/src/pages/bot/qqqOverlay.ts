@@ -1,0 +1,206 @@
+import type { IPrimitivePaneRenderer, IPrimitivePaneView, ISeriesPrimitive, MouseEventParams, SeriesAttachedParameter, Time } from "lightweight-charts";
+
+type Side = "C" | "P";
+interface Wall {
+  side: Side; rank: number; strike: number; price: number; exposure: number; oi: number;
+  expirations: string[]; quoted: number;
+}
+export interface QqqSnapshot {
+  contract: string; available: number; qqq: number; qqq_at: number; future: number; future_at: number;
+  ratio: number; duration: number; expirations: string[]; available_expirations: number;
+  walls: Wall[]; net: number; totals: Record<Side, number>; coverage: Record<string, number>;
+  flip: {price: number; strike: number} | null;
+  oi_peaks: Record<Side, {strike: number; price: number; oi: number}>;
+}
+export type Status = "live" | "closed" | "stale" | "unavailable";
+export interface Feed {
+  scope: string; status: Status; reason?: string; server_time: number; expires: number; close: number;
+  storage_warning?: boolean; snapshot: QqqSnapshot | null;
+}
+export interface Settings {
+  show: boolean; calls: boolean; puts: boolean; flip: boolean; secondary: boolean; count: number; scope: string;
+}
+export const defaults: Settings = {
+  show: true, calls: true, puts: true, flip: true, secondary: true, count: 2, scope: "auto",
+};
+export const scopes: Record<string, string> = {
+  auto: "0DTE or nearest", today: "0DTE only", nearest: "Nearest active", week: "Next 7 days", all: "All expirations",
+};
+export const price = (value: number) => value.toLocaleString("en-US", {minimumFractionDigits: 2, maximumFractionDigits: 2});
+export const usd = (value: number) => value.toLocaleString("en-US", {
+  style: "currency", currency: "USD", notation: "compact", maximumFractionDigits: 2,
+});
+export const age = (seconds: number) => {
+  const n = Math.max(0, Math.floor(seconds));
+  return n < 60 ? n + "s" : n < 3600 ? Math.floor(n / 60) + "m" : Math.floor(n / 3600) + "h";
+};
+
+export interface QqqLine {
+  label: string; price: number; color: string; secondary: boolean; dashed: boolean; muted: boolean;
+  detail: string[]; quoted: number; clockOffset: number;
+}
+const paint = { C: "#ff676e", P: "#35d599", flip: "#be94ff" };
+function expiry(days: string[]) {
+  return days.length <= 2 ? days.join(" · ") : `${days[0]} – ${days.at(-1)}  (${days.length})`;
+}
+export function chartLines(data: QqqSnapshot, prefs: Settings, status: Status, clockOffset: number): QqqLine[] {
+  if (!prefs.show || status === "unavailable") return [];
+  const prefix = status === "live" ? "" : status === "closed" ? "CLOSED  " : "STALE  ";
+  const common = { muted: status !== "live", clockOffset };
+  const lines = data.walls.filter(w => (w.side === "C" ? prefs.calls : prefs.puts) &&
+    w.rank <= (prefs.secondary ? prefs.count : 1)).map(w => ({
+    ...common, price: w.price, color: paint[w.side], secondary: w.rank > 1, dashed: w.rank > 1,
+    label: prefix + (w.side === "C" ? "CALL WALL" : "PUT WALL") + (w.rank > 1 ? " " + w.rank : ""),
+    detail: [
+      `QQQ $${price(w.strike)}  ·  ${usd(w.exposure)} / 1%`,
+      `Daily OI  ${w.oi.toLocaleString("en-US")} contracts`,
+      `Expiry  ${expiry(w.expirations)}`,
+    ],
+    quoted: w.quoted,
+  }));
+  if (data.flip && prefs.flip) lines.push({
+    ...common, price: data.flip.price, color: paint.flip, secondary: false, dashed: true,
+    label: prefix + "GAMMA FLIP", quoted: data.qqq_at,
+    detail: [`QQQ $${price(data.flip.strike)}  ·  modeled net zero`,
+      "Daily OI  ·  long calls, short puts assumed", `Expiry  ${expiry(data.expirations)}`],
+  });
+  return lines.sort((a, b) => Number(a.secondary) - Number(b.secondary));
+}
+
+export interface Placement { line: QqqLine; y: number; labelY: number | null }
+export function layout(lines: QqqLine[], coordinate: (price: number) => number | null, height: number, occupied: number[]) {
+  const items: Placement[] = [];
+  for (const line of lines) {
+    const y = coordinate(line.price);
+    if (y == null || !Number.isFinite(y) || y < 0 || y > height) continue;
+    const anchor = Math.max(12, Math.min(y, height-12));
+    let labelY = null;
+    for (let step = 0; step <= 54; step += 3) {
+      const candidate = [anchor-step, anchor+step].find(v =>
+        v >= 11 && v <= height-11 && occupied.every(existing => Math.abs(existing-v) >= 22));
+      if (candidate !== undefined) {
+        labelY = candidate;
+        occupied.push(candidate);
+        break;
+      }
+    }
+    items.push({line, y, labelY});
+  }
+  return items;
+}
+
+// Price coordinates are obtained on each pane draw. No data series or autoscale
+// contribution, and the canvas never takes pointer capture from chart tools.
+export class QqqOverlay implements ISeriesPrimitive {
+  private api?: SeriesAttachedParameter;
+  private lines: QqqLine[] = [];
+  private placements: Placement[] = [];
+  private hover?: QqqLine;
+  private width = 0;
+  private labels = new Map<QqqLine, number>();
+
+  private crosshair = ({point, paneIndex}: MouseEventParams<Time>) => {
+    const items = point && !paneIndex ? this.placements : [];
+    const item = point && (items.find(p => p.labelY !== null && point.x > (this.labels.get(p.line) ?? this.width) &&
+      Math.abs(point.y-p.labelY) <= 10) ?? items.find(p => Math.abs(point.y-p.y) <= 5));
+    if (item?.line !== this.hover) {
+      this.hover = item?.line;
+      this.api?.requestUpdate();
+    }
+  };
+
+  attached(api: SeriesAttachedParameter) {
+    this.api = api;
+    api.chart.subscribeCrosshairMove(this.crosshair);
+  }
+  detached() {
+    this.api?.chart.unsubscribeCrosshairMove(this.crosshair);
+    this.api = undefined;
+  }
+  update(lines: QqqLine[]) {
+    const hovered = this.hover;
+    this.hover = lines.find(l => l.label === hovered?.label && l.price === hovered.price);
+    this.lines = lines;
+    this.api?.requestUpdate();
+  }
+
+  private strokes: IPrimitivePaneRenderer = {
+    draw: target => target.useMediaCoordinateSpace(({context: ctx, mediaSize: {width, height}}) => {
+      this.width = width;
+      this.placements = [];
+      if (!this.api || !this.lines.length) return;
+      const {series} = this.api;
+      const y = (p: number) => series.priceToCoordinate(p);
+      const reserved = series.priceLines().flatMap(l => {
+        const opts = l.options();
+        const v = y(opts.price);
+        return opts.axisLabelVisible && opts.title && v != null ? [Number(v)] : [];
+      });
+      this.placements = layout(this.lines, y, height, reserved);
+      for (const {line, y} of [...this.placements].reverse()) {
+        ctx.beginPath();
+        ctx.globalAlpha = (line.secondary ? .52 : .85) * (line.muted ? .55 : 1);
+        ctx.strokeStyle = line.color;
+        ctx.lineWidth = line.secondary ? 1 : 1.65;
+        ctx.setLineDash(line.dashed ? [6, 5] : []);
+        ctx.moveTo(0, y);
+        ctx.lineTo(width, y);
+        ctx.stroke();
+      }
+    }),
+  };
+
+  private badges: IPrimitivePaneRenderer = {
+    draw: target => target.useMediaCoordinateSpace(({context: ctx, mediaSize: {width, height}}) => {
+      this.labels.clear();
+      const right = width-13;
+      ctx.textBaseline = "middle";
+      ctx.font = "600 11px Segoe UI, sans-serif";
+      for (const {line, y, labelY} of this.placements) {
+        if (labelY === null) continue;
+        const text = line.label + "   " + price(line.price);
+        const left = right-ctx.measureText(text).width-16;
+        this.labels.set(line, left);
+        ctx.globalAlpha = line.secondary || line.muted ? .84 : .98;
+        ctx.beginPath();
+        ctx.moveTo(right-2, labelY);
+        ctx.lineTo(width, y);
+        ctx.strokeStyle = line.color;
+        ctx.lineWidth = 1;
+        ctx.stroke();
+        ctx.fillStyle = "#101920";
+        ctx.beginPath();
+        ctx.roundRect(left, labelY-9, right-left, 18, 4);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = line.color;
+        ctx.fillText(text, left+8, labelY+.5);
+      }
+      const hovered = this.placements.find(p => p.line === this.hover);
+      if (!hovered) return;
+      const {line, y} = hovered;
+      const rows = [line.label+"   "+price(line.price), ...line.detail,
+        "Public.com  ·  quote age " + age(Date.now()/1000+line.clockOffset-line.quoted)];
+      const x = 12;
+      const top = y > height/2 ? 28 : height-110;
+      const w = Math.min(width-x-6, 278);
+      ctx.globalAlpha = .98;
+      ctx.fillStyle = "#0b141c";
+      ctx.strokeStyle = line.color;
+      ctx.beginPath();
+      ctx.roundRect(x, top, w, 100, 7);
+      ctx.fill();
+      ctx.stroke();
+      rows.forEach((row, i) => {
+        ctx.fillStyle = i === 0 ? line.color : "#e2e8f0";
+        ctx.font = i === 0 ? "bold 12px Segoe UI" : "12px Segoe UI";
+        ctx.fillText(row, x+11, top+15+18*i, w-22);
+      });
+    }),
+  };
+  private views: IPrimitivePaneView[] = [
+    { zOrder: () => "bottom", renderer: () => this.strokes },
+    { zOrder: () => "top", renderer: () => this.badges },
+  ];
+  paneViews() { return this.views; }
+}

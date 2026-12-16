@@ -1,0 +1,259 @@
+"""One production API lifespan task, independent of bot, accounts and browsers."""
+import asyncio
+from contextlib import closing
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import time
+import zlib
+
+from cryptography.fernet import Fernet
+
+from .nasdaq_gex_import import timestamp
+from .probabilistic_shadow import cache_root
+from .public_qqq import FeedError, PublicQQQ
+from .qqq_levels import (
+    Basis, CONTRACT, MODEL, Quote, TRADING_TZ, calculate, expirations,
+    number, session, trading,
+)
+
+MAX_BYTES = 4 * 1024**3
+INTERVAL = 10
+
+
+class PairUnavailable(Exception):
+    pass
+
+
+def credential(status):
+    # Provisioned separately under the protected runtime ACL. The encrypted
+    # binding prevents routing one person's market data to another recorder.
+    path = status.parent.parent / "public-qqq.fernet"
+    cipher = Fernet(os.environ["CREDENTIALS_ENCRYPTION_KEY"].encode("ascii"))
+    config = json.loads(cipher.decrypt(path.read_bytes()))
+    if (config["purpose"] != "public-qqq-v1" or not re.fullmatch("[a-f0-9]{64}", config["owner"])
+            or not isinstance(config["secret"], str) or not config["secret"].strip()):
+        raise ValueError("Invalid Public configuration")
+    return config["owner"], config["secret"]
+
+
+def recorder(status, root, owner, at):
+    def read(path):
+        with path.open("rb") as stream:
+            return json.loads(stream.read(256*1024))
+
+    h = read(root/"depth-recordings-v1/recording-health.json")
+    s = read(status)
+    contract = s["contract_id"]
+    recording = s["recording"]
+    sample = recording["contract_totals"]["latest"]
+    if (h["owner_hash"] != owner or s["data_live"] is not False
+            or not CONTRACT.fullmatch(contract) or ".MNQ." not in contract
+            or not s["pid"] or s["pid"] != h["pid"] or s["started_at"] != h["started_at"]
+            or any(r["state"] != "recording" or not 0 <= at-timestamp(r["at"]) <= 8 for r in (s, h))
+            or not recording["run_id"] or sample["source_capture_id"] != recording["run_id"]
+            or sample["quality_flags"]):
+        raise ValueError("Recorder unavailable")
+    bid, ask = number(sample["best_bid"], 1e7), number(sample["best_ask"], 1e7)
+    ages = [number(sample["provider_age_ms"][side], 2000, zero=True) for side in ("bid", "ask")]
+    received = timestamp(sample["received_at"])
+    if not 0 < ask-bid <= 2 or not 0 <= at-received <= 7:
+        raise ValueError("Invalid futures midpoint")
+    return contract, Quote((bid+ask)/2, received-max(ages)/1000)
+
+
+def build(days, chains, spot, contract, future, ratio, at):
+    if not trading(at):
+        raise ValueError("Session ended")
+    scopes = expirations(days, at)
+    by_dates, results = {}, {}
+    for scope, dates in scopes.items():
+        if not dates or any(day not in chains for day in dates):
+            continue
+        key = tuple(dates)
+        if key not in by_dates:
+            try:
+                by_dates[key] = calculate(chains, dates, spot.price, ratio, at)
+            except ValueError:
+                continue
+        results[scope] = by_dates[key]
+    if not results:
+        raise FeedError("No fresh two-sided QQQ coverage")
+    return dict(model=MODEL, contract=contract, qqq=spot.price, qqq_at=spot.at,
+                future=future.price, future_at=future.at, ratio=ratio, valued=at,
+                available_expirations=len(scopes["all"]), has_today=bool(scopes["today"]),
+                scopes=results)
+
+
+def archive(path, snapshot):
+    # No contracts, quotes history, identities or API payloads. Compact derived
+    # levels include the two input midpoints and clocks for point-in-time research.
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if shutil.disk_usage(path.parent).free < 10 * 1024**3:
+        raise OSError("Capacity floor")
+    payload = zlib.compress(json.dumps(snapshot, separators=(",", ":"), allow_nan=False).encode())
+    with closing(sqlite3.connect(path, timeout=1)) as db, db:
+        size = db.execute("PRAGMA page_size").fetchone()[0]
+        db.execute(f"PRAGMA max_page_count={MAX_BYTES//size}")
+        db.execute("CREATE TABLE IF NOT EXISTS levels(available REAL PRIMARY KEY, payload BLOB NOT NULL)")
+        db.execute("INSERT INTO levels VALUES (?,?)", (snapshot["available"], payload))
+
+
+def as_of(path, cutoff):
+    if not path.exists():
+        return None
+    with closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro", uri=True, timeout=1)) as db:
+        row = db.execute("SELECT payload FROM levels WHERE available<=? ORDER BY available DESC LIMIT 1",
+                         (cutoff,)).fetchone()
+    if row:
+        data = json.loads(zlib.decompress(row[0]))
+        if data["model"] == MODEL:
+            return data
+    return None
+
+
+class Collector:
+    def __init__(self):
+        self.owner = None
+        self.latest = {}
+        self.problem = "Public feed unavailable"
+        self.storage_warning = False
+        self.basis = Basis()
+        self.delivery = None
+        self.fresh_scopes = set()
+
+    def publish(self, data):
+        if self.delivery != data["contract"]:
+            self.latest.clear()
+        self.delivery = data["contract"]
+        self.problem = None
+        self.fresh_scopes = set(data["scopes"])
+        for key in data["scopes"]:
+            self.latest[key] = data
+        if not data["has_today"]:
+            self.latest.pop("today", None)
+
+    def view(self, owner, contract, scope, now):
+        empty = dict(status="unavailable", server_time=now, scope=scope, snapshot=None)
+        if owner != self.owner:
+            return dict(empty, reason="No Public feed for this user")
+        if self.delivery and CONTRACT.fullmatch(self.delivery)[1] != CONTRACT.fullmatch(contract)[1]:
+            return dict(empty, reason="Recorder is on "+self.delivery.split(".")[-1]+" delivery")
+        if scope == "auto":
+            scope = "today" if "today" in self.latest else "nearest"
+        data = self.latest.get(scope)
+        if data is None:
+            return dict(empty, reason=self.problem or "No coverage for this expiration filter")
+        result = data["scopes"][scope]
+        close = session(datetime.fromtimestamp(data["valued"], TRADING_TZ).date())[1]
+        expires = min(data["qqq_at"]+20, data["future_at"]+20, result["oldest"]+30, close)
+        reason = self.problem
+        if not reason and scope not in self.fresh_scopes:
+            reason = "Incomplete refresh for this expiration filter"
+        if not trading(now):
+            status, reason = "closed", None
+        elif reason or now >= expires or data["available"] > now:
+            status = "stale"
+            reason = reason or "Waiting for a fresh, synchronized chain"
+        else:
+            status = "live"
+        snapshot = {k: v for k, v in data.items() if k != "scopes"}
+        return dict(scope=scope, status=status, reason=reason, server_time=now, expires=expires,
+                    close=close, storage_warning=self.storage_warning, snapshot={**snapshot, **result})
+
+    async def paired(self, status, root, client):
+        # Schedule near a recorder publication during the sweep. Account for
+        # Public's second-resolution clock and a short queue at the pacer.
+        def publication():
+            return timestamp(json.loads(status.read_bytes())["at"])
+        try:
+            last = await asyncio.to_thread(publication)
+            now = time.time()
+            if not 0 <= now-last <= 8:
+                raise ValueError("Stalled recorder")
+            delay = 3.5 + (last+.6-now-3.5) % 5
+            await asyncio.sleep(delay)
+            spot = await client.spot()
+            now = time.time()
+            contract, future = await asyncio.to_thread(recorder, status, root, self.owner, now)
+            if self.delivery and self.delivery != contract:
+                self.latest.clear()
+            self.delivery = contract
+            ratio = self.basis.update(contract, spot, future, now)
+            return spot, contract, future, ratio
+        except (ValueError, KeyError, OSError, TypeError):
+            raise PairUnavailable from None
+
+    async def cycle(self, client, status, root, path):
+        start = time.monotonic()
+        days = await client.active()
+        chains, pair = await asyncio.gather(client.chains(days), self.paired(status, root, client),
+                                            return_exceptions=True)
+        for result in (chains, pair):
+            if isinstance(result, BaseException):
+                raise result
+        spot, contract, future, ratio = pair
+        if time.time()-min(spot.at, future.at) > 7:
+            raise PairUnavailable
+        data = await asyncio.to_thread(build, days, chains, spot, contract, future, ratio, time.time())
+        data.update(available=time.time(), duration=round(time.monotonic()-start, 3))
+        self.publish(data)
+        try:
+            await asyncio.to_thread(archive, path, data)
+            self.storage_warning = False
+        except (OSError, sqlite3.Error, ValueError):
+            self.storage_warning = True
+
+    async def run(self):
+        raw = os.getenv("TOPSIGNAL_DEPTH_RECORDER_STATUS")
+        if not raw or not Path(raw).is_absolute():
+            return
+        status, root = Path(raw), cache_root()
+        while True:
+            try:
+                owner, secret = await asyncio.to_thread(credential, status)
+                self.owner = owner
+                break
+            except Exception:
+                self.problem = "Public credential unavailable"
+                await asyncio.sleep(60)
+        path = root/"qqq-levels-v1"/owner/"levels.sqlite3"
+        try:
+            saved = await asyncio.to_thread(as_of, path, time.time())
+            if saved:
+                self.publish(saved)
+                self.problem = "Waiting for the first Public refresh"
+        except Exception:
+            self.storage_warning = True
+        client, failures = PublicQQQ(secret), 0
+        while True:
+            if not trading(time.time()):
+                await asyncio.sleep(5)
+                continue
+            start, retry = time.monotonic(), 0
+            try:
+                await self.cycle(client, status, root, path)
+                failures = 0
+            except PairUnavailable:
+                # A missed time match needs another scheduled pair, not a
+                # progressively longer API outage backoff.
+                self.problem, failures = "Waiting for synchronized QQQ and MNQ quotes", 0
+            except FeedError as exc:
+                self.problem, retry = str(exc), exc.retry
+                failures += 1
+            except Exception:
+                # Keep the optional feed isolated. No request/credential-bearing
+                # exceptions are passed to a logger or the task supervisor.
+                self.problem = "Invalid or unavailable market data"
+                failures += 1
+            delay = INTERVAL - (time.monotonic()-start)
+            if failures:
+                delay = max(delay, retry, min(120, 5*2**min(failures-1, 5)))
+            await asyncio.sleep(max(.1, delay))
+
+
+collector = Collector()
