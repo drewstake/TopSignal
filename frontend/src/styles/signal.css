@@ -788,6 +788,15 @@ html {
   background-color: rgb(var(--theme-surface) / 0.96);
 }
 
+.app-workspace .xfa-consistency-table :is(th, td) {
+  padding-inline: 5px;
+}
+
+:root .app-workspace .xfa-consistency-table thead th {
+  font-size: 0.875rem;
+  letter-spacing: normal;
+}
+
 .app-workspace tbody tr {
   transition: background-color 0.18s;
 }
