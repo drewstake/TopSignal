@@ -17,6 +17,8 @@ LEGACY_MODEL = "qqq-public-gamma-ratio-v1"
 MODEL = "qqq-public-gamma-ratio-v2"
 YEAR = 365.25 * 86400
 MULTIPLIER = 100
+# QQQ options close 15 minutes after the equity benchmark, including early closes.
+EQUITY_CLOSE_LEAD = 15 * 60
 CONTRACT = re.compile(r"CON\.F\.US\.[EM]?NQ\.([HMUZ]\d{2})")
 OSI = re.compile(r"QQQ(\d{6})([CP])(\d{8})")
 MAX_WALLS = 5
@@ -206,7 +208,7 @@ def parse_chain(chain, day):
 
 def flip_level(rows, spot, at, gross, net):
     """Require the fixed-IV approximation to reproduce the current chain before scanning."""
-    kernels = [(r.strike, r.iv, session(r.day)[1]-900-at, r.oi if r.side == "C" else -r.oi, r.gamma)
+    kernels = [(r.strike, r.iv, session(r.day)[1]-EQUITY_CLOSE_LEAD-at, r.oi if r.side == "C" else -r.oi, r.gamma)
                for r in rows if r.oi and r.iv and r.gamma is not None]
     if not kernels or not gross:
         return None

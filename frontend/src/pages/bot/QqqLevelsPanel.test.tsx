@@ -120,7 +120,8 @@ it("expires a live label even when a request hangs and retains identified closed
 it("keeps intelligence collapsed and requires explicit choices for extra overlays", async () => {
   const onLines = vi.fn();
   const reading: QqqSnapshot = {...snapshot, regime: "pinning", confidence: "high", received_expirations: 31,
-    model_check: {checked: 3, coverage: .99, gamma_error: .04, move: 3.25, atm_iv: .34},
+    model_check: {checked: 3, coverage: .99, gamma_error: .04, move: 3.25, atm_iv: .34,
+      options_close: {gamma_error: .012, delta_mae: .0023}},
     clusters: [{strike: 630, price: 26145, low: 629, high: 631, exposure: 500000, share: .25}],
     trends: [{minutes: 1, seconds: 60, net: 2000, C: {shift: 1, change: .1}, P: {shift: 0, change: null}, flip_shift: null}],
     flow: {seconds: 10, contracts: 20, premium: null, buys: null, sells: null, priced: 0, signed: 0, gamma: 750,
@@ -135,7 +136,10 @@ it("keeps intelligence collapsed and requires explicit choices for extra overlay
   expect(screen.queryByText(/pinning/)).toBeNull();
   fireEvent.click(screen.getByText("Options Intelligence"));
   expect(screen.getByText(/pinning · high confidence/)).toBeTruthy();
-  expect(screen.getByText(/Gamma error 4.0%/)).toBeTruthy();
+  const clockCheck = screen.getByText(/Equity close.*Gamma error 4.0%/);
+  expect(clockCheck.closest("details")?.open).toBe(false);
+  fireEvent.click(clockCheck);
+  expect(screen.getByText(/Options close.*Gamma error 1.2%.*Delta MAE 0.0023/)).toBeTruthy();
   expect(screen.getByText(/Archive failures since start 2/)).toBeTruthy();
   expect(screen.getByText(/20 contracts · — premium/)).toBeTruthy();
   fireEvent.click(screen.getByText(/Webull comparison/));
@@ -153,4 +157,14 @@ it("keeps intelligence collapsed and requires explicit choices for extra overlay
     expect.arrayContaining(["PUT WALL + CLUSTER","+1σ","−1σ"]));
   fireEvent.click(screen.getByText("Options Intelligence"));
   expect(screen.queryByText(/pinning/)).toBeNull();
+});
+
+it("keeps the equity check for archived observations without the later comparison", async () => {
+  const model_check = {checked: 2, coverage: .98, gamma_error: .09};
+  vi.mocked(api.requestJson).mockResolvedValue({...feed, snapshot: {...snapshot, model_check}});
+  render(<QqqLevelsPanel contract={contract} owner="test" onLines={vi.fn()}/>);
+  await act(async () => {});
+  fireEvent.click(screen.getByText("Options Intelligence"));
+  expect(screen.getByText(/Equity close.*Gamma error 9.0%.*Delta MAE —/)).toBeTruthy();
+  expect(screen.queryByText(/Options close/)).toBeNull();
 });

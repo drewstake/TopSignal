@@ -6,7 +6,7 @@ from datetime import datetime
 import numpy as np
 from scipy.special import ndtr
 
-from .qqq_levels import MULTIPLIER, SQRT_2PI, TRADING_TZ, YEAR, mapped, session
+from .qqq_levels import EQUITY_CLOSE_LEAD, MULTIPLIER, SQRT_2PI, TRADING_TZ, YEAR, mapped, session
 
 
 def series(row):
@@ -28,20 +28,26 @@ def greeks(spot, strikes, iv, seconds, calls):
 
 
 def model(rows, spot, gross, at, nearest):
-    eligible = [r for r in rows if r.iv and session(r.day)[1]-900 > at]
+    eligible = [r for r in rows if r.iv and session(r.day)[1]-EQUITY_CLOSE_LEAD > at]
     if not eligible:
         return dict(checked=0, coverage=0.)
     k, iv, seconds, calls, oi, gamma, delta = np.array([
-        (r.strike, r.iv, session(r.day)[1]-900-at, r.side == "C", r.oi, r.gamma,
+        (r.strike, r.iv, session(r.day)[1]-EQUITY_CLOSE_LEAD-at, r.side == "C", r.oi, r.gamma,
          r.delta if r.delta is not None else np.nan) for r in eligible
     ]).T
     d, g, vanna, charm = greeks(spot, k, iv, seconds, calls)
     weights = oi*MULTIPLIER*np.where(calls, 1, -1)
     covered = (gamma*oi).sum()*spot**2
     good = np.isfinite(delta)
+
+    def agreement(estimated_delta, estimated_gamma):
+        return dict(gamma_error=float((abs(estimated_gamma-gamma)*oi).sum()*spot**2/covered) if covered else None,
+                    delta_mae=float(abs(estimated_delta[good]-delta[good]).mean()) if good.any() else None)
+
+    # Change only time to expiry for this diagnostic. Never choose the better fit for the model.
+    late_delta, late_gamma, _, _ = greeks(spot, k, iv, seconds+EQUITY_CLOSE_LEAD, calls)
     result = dict(checked=len(k), delta_checked=int(good.sum()), coverage=float(covered/gross),
-                  gamma_error=float((abs(g-gamma)*oi).sum()*spot**2/covered) if covered else None,
-                  delta_mae=float(abs(d[good]-delta[good]).mean()) if good.any() else None,
+                  **agreement(d, g), options_close=agreement(late_delta, late_gamma),
                   delta_shares=float((d*weights).sum()), vanna_shares=float((vanna*weights).sum()),
                   charm_shares=float((charm*weights).sum()))
     # Require a matched near-ATM pair and comparable OTM 25-delta wings.
@@ -72,7 +78,7 @@ def explain(previous, rows, spot, at, net):
     inputs = []
     for r in rows:
         p = old.get(series(r))
-        expiry = session(r.day)[1]-900
+        expiry = session(r.day)[1]-EQUITY_CLOSE_LEAD
         if p and p.iv and r.iv and expiry > at and (p.oi or r.oi):
             inputs.append((r.strike, expiry, p.iv, r.iv, p.oi, r.oi, 1 if r.side == "C" else -1))
     if not inputs:

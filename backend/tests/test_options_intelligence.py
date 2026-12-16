@@ -52,12 +52,44 @@ def test_validation_coverage_expected_move_skew_and_bad_provider():
     check = model(rows, 630, sum(r.gamma*r.oi*630**2 for r in rows), AT, DAY)
     assert check["coverage"] == pytest.approx(1.)
     assert check["gamma_error"] < .0001 and check["delta_mae"] < .0001
+    assert check["options_close"]["gamma_error"] > check["gamma_error"]
     assert check["skew"] == pytest.approx(.06)
     assert check["move"] == pytest.approx(630*.3*math.sqrt((session(DAY)[1]-900-AT)/YEAR))
     rows[0] = replace(rows[0], gamma=3., delta=None)
     check = model(rows, 630, 1e9, AT, DAY)
     assert check["gamma_error"] > .8 and check["delta_checked"] == 3
     assert model(rows, 630, 1e9, session(DAY)[1]-899, DAY) == {"checked": 0, "coverage": 0.}
+
+
+@pytest.mark.parametrize("day, hour_utc", [(DAY, 21), (DAY.replace(day=24), 18)])
+def test_options_close_comparison_archives_same_series_without_relaxing_checks(cache, day, hour_utc):
+    equity = datetime(2026, 12, day.day, hour_utc, tzinfo=timezone.utc).timestamp()
+    at = equity-300
+    rows = []
+    for side in ("C", "P"):
+        d, g, _, _ = greeks(630, 630, .3, 1200, side == "C")
+        rows.append(replace(option(side, at=at), day=day, gamma=float(g),
+                            delta=float(d) if side == "C" else None))
+    data = feed.build([day], {day:(rows, Counter(C=1, P=1))}, Quote(630, at), CONTRACT,
+                      Quote(26145, at), 41.5, at, Intelligence())
+    result = data["scopes"]["today"]
+    check = result["model_check"]
+    assert check["checked"] == 2 and check["delta_checked"] == 1
+    assert check["options_close"] == pytest.approx(dict(gamma_error=0., delta_mae=0.))
+    assert check["gamma_error"] > .9 and check["delta_mae"] > 0
+    assert check["move"] == pytest.approx(630*.3*math.sqrt(300/YEAR))
+    assert result["confidence"] == "low" and result["regime"] == "uncertain" and result["flip"] is None
+    feed.archive(cache, dict(data, available=at+1, duration=5))
+    assert feed.as_of(cache, at+1)["scopes"]["today"]["model_check"] == check
+    assert model(rows, 630, 1e9, equity, day) == {"checked": 0, "coverage": 0.}
+
+
+def test_close_checks_do_not_fill_missing_provider_inputs():
+    rows = [replace(option(), gamma=0., delta=None), replace(option("P"), iv=None)]
+    check = model(rows, 630, 1e9, AT, DAY)
+    assert check["checked"] == 1 and check["delta_checked"] == 0
+    assert check["gamma_error"] is None and check["delta_mae"] is None
+    assert check["options_close"] == dict(gamma_error=None, delta_mae=None)
 
 
 def test_missing_volume_crossed_quotes_and_no_open_interest_proxy():

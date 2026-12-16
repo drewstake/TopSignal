@@ -16,6 +16,8 @@ export function OptionsIntelligence({data, feed, now}: {data: QqqSnapshot; feed:
   if (data.analysis_unavailable) return <p className="mt-2">Extended analytics unavailable for this sweep.</p>;
   if (!model) return <p className="mt-2">This publication predates the options study.</p>;
   const front = data.expirations[0];
+  const check = <>Equity close · {model.checked.toLocaleString()} series · {pct(model.coverage)} of gross
+    {" "}· Gamma error {pct(model.gamma_error)} · Delta MAE {model.delta_mae?.toFixed(4) ?? "—"}</>;
   return <div className="mt-2 space-y-2 border-t border-app-border pt-2 tabular-nums">
     <div className="flex flex-wrap items-center gap-x-5 gap-y-1">
       <strong className="capitalize text-app-text">{data.regime} · {data.confidence} confidence</strong>
@@ -44,7 +46,12 @@ export function OptionsIntelligence({data, feed, now}: {data: QqqSnapshot; feed:
         <p className="text-app-text">{front} · ATM IV {pct(model.atm_iv)} · 25Δ put − call {pct(model.skew)}
           {" "}· 1σ move {model.move == null ? "—" : "±"+price(model.move*data.ratio)+" pts"}</p>
         <p>Modeled shares · Delta {compact(model.delta_shares)} · Vanna {compact(model.vanna_shares)} / IV point · Charm {compact(model.charm_shares)} / day</p>
-        <p>Independent check · {model.checked.toLocaleString()} series · {pct(model.coverage)} of gross · Gamma error {pct(model.gamma_error)} · Delta MAE {model.delta_mae?.toFixed(4) ?? "—"}</p>
+        {model.options_close ? <details>
+          <summary className="cursor-pointer text-app-text">Independent check · {check}</summary>
+          <p>Options close (+15 min) · Gamma error {pct(model.options_close.gamma_error)}
+            {" "}· Delta MAE {model.options_close.delta_mae?.toFixed(4) ?? "—"}</p>
+          <p>Both checks use the same contracts and IV. Only the equity close check affects confidence.</p>
+        </details> : <p>Independent check · {check}</p>}
         <p>{data.received_expirations}/{data.available_expirations} chains received · {data.repairs ?? 0} repaired · {data.duration.toFixed(1)}s sweep
           {feed.attempts ? " · "+feed.complete+"/"+feed.attempts+" complete since start" : ""}
           {!!feed.archive_failures && <span className="text-app-warning"> · Archive failures since start {feed.archive_failures}</span>}</p>

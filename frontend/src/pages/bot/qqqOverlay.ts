@@ -22,6 +22,7 @@ export interface QqqSnapshot {
   clusters?: {strike: number; price: number; low: number; high: number; exposure: number; share: number}[];
   zero?: {net: number; share: number}|null;
   model_check?: {checked: number; delta_checked?: number; coverage: number; gamma_error?: number|null;
+    options_close?: {gamma_error: number|null; delta_mae: number|null};
     delta_mae?: number|null; delta_shares?: number; vanna_shares?: number; charm_shares?: number;
     atm_iv?: number; move?: number; skew?: number};
   attribution?: {seconds: number; matched: number; price: number; volatility: number; time: number;
