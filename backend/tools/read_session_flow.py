@@ -32,14 +32,15 @@ FIELDS = ('buy', 'sell', 'unknown', 'trades', 'invalid', 'bad_time')
 _inventory = None
 
 
-def inventory(root, owner, deadline):
+def inventory(root, owner, deadline, start):
     # One configured root in the long-running API; callers serialize reads.
     # Interrupted cold scans retain verified progress, then resume on retry.
     global _inventory
     if _inventory is None or _inventory.root != root:
         _inventory = Inventory(root)
     try:
-        entries = _inventory.scan(should_stop=lambda: time.monotonic() >= deadline)
+        entries = _inventory.scan(since_ms=int(start.timestamp() * 1000),
+                                  should_stop=lambda: time.monotonic() >= deadline)
     except InventoryPaused as exc:
         raise RuntimeError('Session order-flow history is preparing. Retry shortly.') from exc
     return [(timestamp(e['manifest']['first_received_at']), timestamp(e['manifest']['last_received_at']),
@@ -133,7 +134,7 @@ def read_session_flow(root, query, *, now=None, max_read_bytes=MAX_READ_BYTES, m
     now = now or datetime.now(timezone.utc)
     start, end = session_bounds(now)
     end = end.replace(second=0, microsecond=0)
-    manifests, errors = inventory(root, owner, deadline)
+    manifests, errors = inventory(root, owner, deadline, start)
     manifests.sort(key=lambda v: (v[0], v[3]['capture_id'], v[3]['first_index']))
     selected = [entry for entry in manifests if entry[1] >= start and entry[0] < end+timedelta(seconds=2)
                 and entry[3]['data_live'] is live]

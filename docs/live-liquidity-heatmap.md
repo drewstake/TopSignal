@@ -86,9 +86,17 @@ the 4 GiB bound. No Supabase table, migration or cloud write is involved.
 
 Out-of-range or otherwise unexpected records mark that segment unreadable (an
 explicit gap; the book is rebuilt afterwards) instead of crashing the deriver,
-and any deriver error is recorded in its status. The inventory reads only newly
-sealed manifests, so a capture running for days is not reparsed per segment, and
-a retried segment replaces its earlier rows.
+and any deriver error is recorded in its status. A retried segment replaces its
+earlier rows.
+
+The heatmap and session order flow readers share a windowed inventory. The
+heatmap includes its pre-roll. The readers seek by the last receipt time in
+each numbered capture, including segments that straddle the cutoff even when
+the capture began on an earlier day. A recent file timestamp triggers an extra
+check for clock corrections. An unreadable boundary triggers a scan of that
+capture. Unchanged directories are cached, interrupted scans resume, and old
+receipts leave memory as the window advances. Crossing 50,000 archived
+manifests no longer stops live derivation. All raw files stay in place.
 
 The derived cache is rebuilt from the raw segments, which the existing archive
 backup already covers, so `backup_market_cache.py` now skips `depth-heatmap-v1`

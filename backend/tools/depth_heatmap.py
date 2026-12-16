@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 from array import array
 import base64
+from bisect import bisect_left
 from collections import OrderedDict
 from datetime import datetime, time as dtime, timedelta, timezone
 from decimal import Decimal
@@ -616,16 +617,88 @@ class InventoryPaused(Exception):
 
 
 class Inventory:
-    """Directory-mtime cached scan; unchanged run directories are not relisted."""
+    """Cache only receipts in the requested window. Capture folders can span many sessions."""
 
     def __init__(self, root: Path):
         self.root = Path(root)
-        # run -> (mtime, {marker name: entry, or None when invalid or before the window})
         self.runs = {}
         self.errors = 0
+        self.since_ms = None
+
+    def _read(self, run, marker, info):
+        m = read_manifest(marker, self.root, validated_parent=run, file_info=info)
+        owner = m.get('owner_hash', '')
+        if (not OWNER_RE.fullmatch(owner) or m['schema'] != 'mnq-depth-segment-v1' or m['synthetic'] is not False
+                or m['source'] != 'projectx' or m['capture_id'] != run.name):
+            raise ValueError('Invalid segment scope')
+        first, last = iso_ms(m['first_received_at']), iso_ms(m['last_received_at'])
+        if first > last or not 0 < m['uncompressed_bytes'] <= 16 * 1024**2 + 70000:
+            raise ValueError('Invalid segment bounds')
+        return dict(owner=owner, capture=run.name, first_index=m['first_index'],
+                    last_index=m['last_index'], first_ms=first, last_ms=last,
+                    data_live=m['data_live'], marker=marker, manifest=m,
+                    key=f"{run.name}:{m['first_index']}:{m['sha256']}")
+
+    def _refresh(self, run, known, since_ms, checkpoint):
+        safe_path(run, self.root)
+        markers = []
+        with os.scandir(run) as entries:
+            for entry in entries:
+                checkpoint()
+                if entry.name.endswith('.segment.json'):
+                    markers.append(entry)
+        markers.sort(key=lambda e: e.name)
+        present = {entry.name for entry in markers}
+        for name in known.keys() - present:
+            del known[name]
+
+        def receipt(entry):
+            checkpoint()
+            if entry.name not in known:
+                try:
+                    value = self._read(run, Path(entry.path), entry.stat(follow_symlinks=False))
+                    # During a fallback scan or pause keep only the probe time
+                    # for expired seals. The completed scan drops those too.
+                    if since_ms is not None and value['last_ms'] < since_ms:
+                        value = dict(last_ms=value['last_ms'])
+                    known[entry.name] = value
+                except (ValueError, KeyError, OSError, TypeError, OverflowError):
+                    self.errors += 1
+                    known[entry.name] = None
+            return known[entry.name]
+
+        # SegmentRecorder seals sequentially numbered receipts in capture order.
+        # As in mnq_coverage, seek by the *last* receipt time, including a
+        # segment straddling the cutoff. Never infer coverage from the folder date.
+        def last(entry):
+            value = receipt(entry)
+            if value is None:
+                raise ValueError('Unreadable boundary')
+            return value['last_ms']
+
+        start = 0
+        if since_ms is not None and markers:
+            try:
+                if last(markers[-1]) < since_ms:
+                    start = len(markers)
+                elif last(markers[0]) < since_ms:
+                    start = bisect_left(markers, since_ms, key=last)
+            except ValueError:
+                # A damaged boundary must not hide its readable neighbours.
+                start = 0
+        for i, entry in enumerate(markers):
+            checkpoint()
+            # A clock correction can put a recent seal before the seek point.
+            # A recent file timestamp only forces inspection, never acceptance.
+            if i < start:
+                try:
+                    if entry.stat(follow_symlinks=False).st_mtime_ns < since_ms * 1_000_000:
+                        continue
+                except OSError:
+                    pass  # Let receipt() report a missing or unreadable file.
+            receipt(entry)
 
     def scan(self, *, since_ms: int | None = None, should_stop=None):
-        examined = sum(len(known) for _, known in self.runs.values())
         def checkpoint():
             if should_stop is not None and should_stop():
                 raise InventoryPaused()
@@ -636,6 +709,9 @@ class Inventory:
         if not root.exists():
             return found
         safe_path(root, root)
+        if self.since_ms is not None and (since_ms is None or since_ms < self.since_ms):
+            self.runs.clear()  # Earlier windows must rediscover any previously expired entries.
+        self.since_ms = since_ms
         live_runs = set()
         for day, _ in directories(root, r'\d{4}-\d{2}-\d{2}', checkpoint=checkpoint):
             for run, metadata in directories(day, '[a-f0-9]{32}', checkpoint=checkpoint):
@@ -645,47 +721,17 @@ class Inventory:
                 cached = self.runs.get(run)
                 known = cached[1] if cached else {}
                 if cached is None or cached[0] != stamp:
-                    safe_path(run, root)
-                    # Only markers not seen before are read; a long capture is not reparsed per segment.
-                    # Preserve parsed members across a paused first scan, but
-                    # do not accept the directory stamp until it finishes.
-                    self.runs[run] = (cached[0] if cached else None, known)
-                    def markers():
-                        with os.scandir(run) as entries:
-                            for entry in entries:
-                                checkpoint()
-                                if entry.name.endswith('.segment.json') and entry.name not in known:
-                                    yield Path(entry.path), entry.stat(follow_symlinks=False)
-                    for marker, info in markers():
-                        checkpoint()
-                        examined += 1
-                        if examined > 50000:
-                            raise ValueError('Recording inventory exceeds 50,000 manifests; storage review required')
-                        known[marker.name] = None
-                        try:
-                            m = read_manifest(marker, root, validated_parent=run, file_info=info)
-                            owner = m.get('owner_hash', '')
-                            if (not OWNER_RE.fullmatch(owner) or m['schema'] != 'mnq-depth-segment-v1' or m['synthetic'] is not False
-                                    or m['source'] != 'projectx' or m['capture_id'] != run.name):
-                                raise ValueError('Invalid segment scope')
-                            first, last = iso_ms(m['first_received_at']), iso_ms(m['last_received_at'])
-                            if first > last or not 0 < m['uncompressed_bytes'] <= 16 * 1024**2 + 70000:
-                                raise ValueError('Invalid segment bounds')
-                            if since_ms is not None and last < since_ms:
-                                continue  # Before the window; the window only moves forward.
-                            known[marker.name] = dict(owner=owner, capture=run.name, first_index=m['first_index'],
-                                                      last_index=m['last_index'], first_ms=first, last_ms=last,
-                                                      data_live=m['data_live'], marker=marker, manifest=m,
-                                                      key=f"{run.name}:{m['first_index']}:{m['sha256']}")
-                        except (ValueError, KeyError, OSError, TypeError):
-                            self.errors += 1
+                    # Save progress across a pressure pause, but only publish
+                    # the new directory stamp after the complete scan.
+                    self.runs[run] = (None, known)
+                    self._refresh(run, known, since_ms, checkpoint)
                     self.runs[run] = (stamp, known)
                 for name, entry in list(known.items()):
                     checkpoint()
                     if entry is None:
                         continue
                     if since_ms is not None and entry['last_ms'] < since_ms:
-                        known[name] = None  # Dropped from memory once the session window passes it.
+                        del known[name]
                         continue
                     found.append(entry)
         for stale in set(self.runs) - live_runs:

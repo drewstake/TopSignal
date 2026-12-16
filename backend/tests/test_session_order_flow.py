@@ -204,6 +204,15 @@ def test_cold_inventory_deadline_preserves_progress_and_warm_refresh_skips_old_s
     assert read(tmp_path)['coverage']['pending_segments'] == 0
 
 
+def test_flow_inventory_expires_previous_session_but_includes_crossing_segment(tmp_path, monkeypatch):
+    import tools.read_session_flow as reader
+    monkeypatch.setattr(reader, '_inventory', None)
+    write(tmp_path, [(-2, 'trade', dict(type=0, price=100, volume=500))])
+    write(tmp_path, [(-1, 'quote', {}), (1, 'trade', dict(type=0, price=100, volume=10)), (30.1, 'quote', {})])
+    assert read(tmp_path)['session']['buy'] == 10
+    assert sum(len(entries) for _, entries in reader._inventory.runs.values()) == 1
+
+
 def test_cached_inventory_rechecks_selected_owner_and_child_integrity(tmp_path):
     write(tmp_path, [(1, 'trade', dict(type=0, price=100, volume=10)), (30.1, 'quote', {})])
     assert read(tmp_path)['session']['buy'] == 10

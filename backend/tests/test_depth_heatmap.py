@@ -476,6 +476,60 @@ def test_inventory_reads_only_new_manifests(tmp_path, monkeypatch):
     assert len(inventory.scan(since_ms=BASE_MS + 4_500)) == 1  # Out-of-window entries leave memory.
 
 
+def test_inventory_seeks_past_50000_expired_seals_in_one_long_capture(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    run = tmp_path / '2026-10-01' / ('b' * 32)
+    run.mkdir(parents=True)
+    inventory = heatmap.Inventory(tmp_path)
+    scandir, reads = os.scandir, []
+    info = SimpleNamespace(st_mtime_ns=(BASE_MS - 5000) * 1_000_000)
+
+    def seals():
+        # Enumeration order and the capture's creation date are not session bounds.
+        for i in reversed(range(50_003)):
+            name = f'{i:08d}.segment.json'
+            yield SimpleNamespace(name=name, path=str(run / name), stat=lambda **kw: info)
+
+    def manifest(marker, root, **kw):
+        i = int(marker.name[:8])
+        reads.append(i)
+        seconds = i - 50_000
+        return dict(owner_hash=OWNER, capture_id=run.name, source='projectx', schema='mnq-depth-segment-v1',
+                    synthetic=False, data_live=False, first_index=i + 1, last_index=i + 1,
+                    first_received_at=at(seconds - 1).isoformat(), last_received_at=at(seconds).isoformat(),
+                    uncompressed_bytes=1024, sha256='a' * 64)
+
+    monkeypatch.setattr(heatmap.os, 'scandir', lambda p: nullcontext(seals()) if p == run else scandir(p))
+    monkeypatch.setattr(heatmap, 'read_manifest', manifest)
+    with pytest.raises(heatmap.InventoryPaused):
+        inventory.scan(since_ms=BASE_MS, should_stop=lambda: len(reads) >= 4)
+    assert sorted(e['first_index'] for e in inventory.scan(since_ms=BASE_MS)) == [50001, 50002, 50003]
+    assert len(inventory.runs[run][1]) == 3
+    assert len(reads) == len(set(reads)) < 25
+    reads.clear()
+    assert len(inventory.scan(since_ms=BASE_MS + 1000)) == 2
+    assert not reads
+    assert len(inventory.scan(since_ms=BASE_MS - 1000)) == 4
+
+
+def test_inventory_damaged_boundary_does_not_hide_sealed_segments(tmp_path):
+    recorder = write(tmp_path, [(0, 'quote', {}), (1, 'SEAL', {}), (2, 'quote', {}), (3, 'SEAL', {}),
+                                (4, 'quote', {})])
+    sorted(recorder.path.glob('*.segment.json'))[-1].write_text('{}')
+    inventory = heatmap.Inventory(tmp_path / 'depth-recordings-v1')
+    assert [s['last_ms'] for s in inventory.scan(since_ms=BASE_MS + 1)] == [BASE_MS + 2000]
+    assert inventory.errors == 1
+
+
+def test_inventory_recent_seal_survives_receipt_clock_rollback(tmp_path):
+    recorder = write(tmp_path, [(0, 'quote', {}), (1, 'SEAL', {}), (4, 'quote', {}), (5, 'SEAL', {}),
+                                (2, 'quote', {})])
+    middle = sorted(recorder.path.glob('*.segment.json'))[1]
+    os.utime(middle, (at(4).timestamp(), at(4).timestamp()))
+    inventory = heatmap.Inventory(tmp_path / 'depth-recordings-v1')
+    assert [s['last_ms'] for s in inventory.scan(since_ms=BASE_MS + 3000)] == [BASE_MS + 4000]
+
+
 def test_cached_responses_carry_a_fresh_server_time(tmp_path, monkeypatch):
     monkeypatch.setattr(service, 'history_source_path', lambda: tmp_path / 'absent.json')
     monkeypatch.setattr(service, 'read_heatmap', lambda cache, query, **kw: dict(schema='x', server_time_ms=1))
