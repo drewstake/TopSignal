@@ -21,13 +21,18 @@ HOST = "api.webull.com"
 PATH = "/market-data/options/snapshots/list"
 
 
-def headers(config, query, stamp, nonce):
+def headers(config, query, stamp, nonce, *, path=PATH, body=None):
     signed = {"host": HOST, "x-app-key": config["app_key"], "x-signature-algorithm": "HMAC-SHA256",
               "x-signature-version": "1.0", "x-timestamp": stamp, "x-signature-nonce": nonce}
     ordered = "&".join(f"{k}={v}" for k, v in sorted({**query, **signed}.items()))
-    digest = hmac.new((config["app_secret"]+"&").encode(), quote(PATH+"&"+ordered, safe="").encode(),
+    message = path+"&"+ordered
+    if body is not None:
+        message += "&"+hashlib.sha256(body).hexdigest().upper()
+    digest = hmac.new((config["app_secret"]+"&").encode(), quote(message, safe="").encode(),
                       hashlib.sha256)
-    return {**signed, "x-version": "v3", "x-access-token": config["access_token"],
+    if config.get("access_token"):
+        signed["x-access-token"] = config["access_token"]
+    return {**signed, "x-version": "v3",
             "x-signature": b64encode(digest.digest()).decode()}
 
 
