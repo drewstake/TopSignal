@@ -9,9 +9,67 @@ interface Tape { coverage: string; bid: number|null; ask: number|null; bid_size:
   volume: number|null; delta: number|null; unknown_volume: number|null; }
 type Basis = {at: string; price: number};
 const fmt = (n: number|null) => n?.toLocaleString("en-US",{maximumFractionDigits:2}) ?? "unavailable";
+type Fill = ExecutionEvidence["fills"][number];
+const et = new Intl.DateTimeFormat("en-US", {timeZone:"America/New_York", month:"short", day:"numeric",
+  hour:"2-digit", minute:"2-digit", second:"2-digit", hour12:false});
 
-export function TradeGexReview({contract,entry,fills,timeline}: {
-  contract:string; entry:Basis; fills:ExecutionEvidence["fills"]; timeline:ProgressTimeline|null;
+function FillContext({contract,fill,entry}: {contract:string; fill:Fill; entry?:OptionsContext|null}) {
+  const [view,setView] = useState<OptionsContext|null>();
+  const [failed,setFailed] = useState(false);
+  useEffect(()=>{
+    const controller = new AbortController();
+    // Broker timestamps have six fractional digits. A Date alone would truncate to milliseconds.
+    const micros = Math.round(fill.ts*1e6);
+    const as_of = new Date(Math.floor(micros/1e6)*1000).toISOString().slice(0,19)
+      +"."+String(micros%1e6).padStart(6,"0")+"Z";
+    requestJson<{snapshot: OptionsContext|null}>("/api/market-data/nasdaq-gex/qqq/at",
+      {signal:controller.signal,query:{contract,as_of}})
+      .then(({snapshot})=>{
+        if (!controller.signal.aborted) setView(snapshot && snapshot.available<=fill.ts ? snapshot : null);
+      })
+      .catch(()=>{if (!controller.signal.aborted) setFailed(true);});
+    return ()=>controller.abort();
+  },[contract,fill.ts]);
+  if (failed) return <p>Options history unavailable for this fill.</p>;
+  if (!view) return <p>{view===null ? "No fresh QQQ publication at this fill." : "Reading QQQ history…"}</p>;
+  const prior = entry && entry.contract===view.contract && entry.expiration===view.expiration &&
+    entry.available<=view.available ? entry : null;
+  return <div className="flex flex-wrap gap-x-4 gap-y-1" aria-live="polite">
+    <span>{view.expiration} · published {(fill.ts-view.available).toFixed(2)}s before fill</span>
+    {view.walls.map(w=><span key={w.side} className={w.side==="C" ? "text-[#ff858b]" : "text-[#51d5ab]"}>
+      {w.side==="C" ? "Call" : "Put"} {price(w.price)} · {(w.price-fill.price).toFixed(2)} pts from fill</span>)}
+    {view.flip && <span>Flip {price(view.flip.price)}</span>}
+    <span>Net GEX {usd(view.net)}{prior && (prior.available===view.available ? " · same publication as entry" :
+      " · change since entry "+usd(view.net-prior.net))}</span>
+    <span>{view.regime ?? "Earlier model"}{view.confidence && " · "+view.confidence+" confidence"}</span>
+  </div>;
+}
+
+export function FillOptions({contract,fills,entry,truncated}: {
+  contract:string; fills:Fill[]; entry?:OptionsContext|null; truncated?:boolean;
+}) {
+  const [open,setOpen] = useState(false);
+  const [index,setIndex] = useState<number>();
+  const selected = index!=null && fills[index] ? index : fills.length-1;
+  const fill = fills[selected];
+  if (!fill) return null;
+  return <details className="my-2 text-xs text-app-muted" onToggle={e=>setOpen(e.currentTarget.open)}>
+    <summary className="cursor-pointer text-app-text">QQQ at broker fills · {fills.length}{truncated && " shown · history truncated"}</summary>
+    {open && <>
+      <select aria-label="Broker fill for QQQ history" value={selected} onChange={e=>setIndex(Number(e.target.value))}
+        className="my-2 max-w-full rounded border border-app-border bg-slate-950 px-2 py-1 text-app-text">
+        {fills.map((f,i)=><option key={f.trade_id} value={i}>
+          {i+1} · {et.format(f.ts*1000)} ET · {f.realized_dollars===undefined ? "Fill" : f.realized_dollars===null ? "Opening" : "Closing"}
+          {" "}{f.side} {f.quantity} @ {price(f.price)}
+        </option>)}
+      </select>
+      <FillContext key={contract+"-"+fill.trade_id+"-"+fill.ts} contract={contract} fill={fill} entry={entry}/>
+    </>}
+  </details>;
+}
+
+export function TradeGexReview({contract,entry,fills,timeline,truncated}: {
+  contract:string; entry:Basis; fills:ExecutionEvidence["fills"]; timeline:ProgressTimeline|null; truncated?:boolean;
 }) {
   const [lines,setLines] = useState<GexLine[]>([]);
   const [tape,setTape] = useState<Tape|null>(null);
@@ -66,6 +124,7 @@ export function TradeGexReview({contract,entry,fills,timeline}: {
       <text x="65" y="148" fill="#adb9c9" fontSize="10">Entry · broker fills and observed marks</text>
       <text x="680" y="148" textAnchor="end" fill="#adb9c9" fontSize="10">+{Math.round(end-first)} s</text>
     </svg>}
+    <FillOptions contract={contract} fills={fills} entry={options} truncated={truncated}/>
     {micro && <p className="text-xs text-app-muted">{tape ? <>Recorded 30 s before entry · {tape.coverage} · bid {fmt(tape.bid)} / ask {fmt(tape.ask)} · displayed depth {fmt(tape.bid_size)} bid / {fmt(tape.ask_size)} ask contracts · print volume {fmt(tape.volume)} · provider buy−sell delta {fmt(tape.delta)} · unclassified volume {fmt(tape.unknown_volume)}</> :
       error ? "Recorded pre-entry depth and volume unavailable." : "Reading recorded pre-entry depth and volume…"}</p>}
   </div>;

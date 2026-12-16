@@ -3,7 +3,7 @@ import { requestJson } from "../../lib/api";
 import { Button } from "../../components/ui/Button";
 import type { AccountTrade } from "../../lib/types";
 import { chartSegments, SAMPLE_INTERVAL_SECONDS } from "./tradeProgressModel";
-import { TradeGexReview } from "./TradeGexReview";
+import { FillOptions, TradeGexReview } from "./TradeGexReview";
 
 import { RecordingPlanForm, TradeExecutionEvidence, type RecordingPlan, type ExecutionEvidence } from "./TradeRecordingEvidence";
 
@@ -220,8 +220,10 @@ export function TradeProgressReview({ trade, onClose }: { trade: AccountTrade; o
     {matches?.evidence && <TradeExecutionEvidence evidence={matches.evidence}/>}
     {/^CON\.F\.US\.[EM]?NQ\.[HMUZ]\d{2}$/.test(trade.contract_id) && matches && (matches.entry_basis ?
       <TradeGexReview key={trade.id+"-"+matches.entry_basis.at} contract={trade.contract_id}
-        entry={matches.entry_basis} fills={matches.evidence?.fills ?? []} timeline={data}/> :
-      <p className="text-xs text-app-muted">Entry-time gamma levels require an identified opening fill.</p>)}
+        entry={matches.entry_basis} fills={matches.evidence?.fills ?? []} timeline={data} truncated={matches.evidence?.truncated}/> :
+      <><p className="text-xs text-app-muted">Entry-time gamma levels require an identified opening fill.</p>
+        <FillOptions key={trade.id} contract={trade.contract_id} fills={matches.evidence?.fills ?? []}
+          truncated={matches.evidence?.truncated}/></>)}
     {matches?.linked_timeline && <p className="mb-3 text-sm text-cyan-200">{matches.matches.length>1 ? "Both path fragments are linked" : "This path is linked"} to the broker entry and exit. Gaps remain marked.</p>}
     {!matches?.linked_timeline && (matches?.matches.length ?? 0)>1 && <div className="mb-4 text-sm"><p className="mb-2 text-amber-200">Several positions overlap this trade. Choose a recording to inspect; no automatic match was made.</p>{matches!.matches.map(m => <button className="mr-2 rounded-lg border border-slate-700 p-2" key={m.id} onClick={() => { setPositionId(m.id); setData(null); setCursor(0); setLoading(true); setError(null); }}>{m.direction} · {time(m.opened)} ET</button>)}</div>}
     {data && <TradeProgressChart data={data}/>}

@@ -9,7 +9,8 @@ export interface RecordingPlan {
 }
 type Quote = { bid: number; ask: number; timestamp: number };
 export interface ExecutionEvidence {
-  fills: { trade_id: string; order_id: string; side: string; quantity: number; price: number; ts: number; bbo?: Quote }[];
+  fills: { trade_id: string; order_id: string; side: string; quantity: number; price: number; ts: number;
+    realized_dollars?: number|null; bbo?: Quote }[];
   orders: { ts: number; source: string; fields: { id: string | number; status?: number; type?: number; size?: number; creationTimestamp?: string; stopPrice?: number; limitPrice?: number; filledPrice?: number }; bbo?: Quote; submission_bbo?: Quote }[];
   broker_decisions?: {decision_id: string; role: string; order_id: string; leader_account: number; leader_order: string}[];
   plans: RecordingPlan[]; live_checked: boolean; missing_live_fill_ids: string[]; truncated: boolean;

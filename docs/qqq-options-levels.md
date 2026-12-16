@@ -4,6 +4,8 @@ In **Bot → Signal Chart**, open **Options Intelligence** beside QQQ Options Le
 
 Red and green lines show the largest call and put concentrations. Dashed secondary lines carry a rank. Hover a line or label for the original QQQ strike, mapped price, estimated exposure, contributing daily open interest, expiry and oldest contributing quote age. The purple dashed line is a modeled crossing. Prices outside the visible range stay in the ranked list. Panning to old candles still shows the latest context, so use the availability history for historical research.
 
+See [QQQ at broker fills](options-fill-review.md) for historical context at each execution and the separate checks against verified TopBot trades.
+
 ## Inputs and ranking
 
 Public's [expiration list](https://public.com/api/docs/resources/market-data/get-option-expirations) refreshes every five minutes. The [chain](https://public.com/api/docs/resources/market-data/get-option-chain) supplies Greeks per expiry. Only the underlying uses [quotes](https://public.com/api/docs/resources/market-data/get-quotes). The collector uses New York calendar dates. Automatic selects 0DTE when listed, otherwise the first active expiration. The strict same-day filter never substitutes another date. Next seven days includes today through the same weekday next week, inclusive. All covers the active dates returned by Public.

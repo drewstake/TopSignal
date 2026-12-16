@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { ProgressRecorderStatus, TradeProgressChart, TradeProgressReview, type ProgressSample, type ProgressTimeline } from "./TradeProgress";
 import { chartSegments } from "./tradeProgressModel";
+import { FillOptions } from "./TradeGexReview";
 import type { AccountTrade } from "../../lib/types";
 import { requestJson } from "../../lib/api";
 
@@ -17,6 +18,46 @@ const timeline = (samples: ProgressSample[]): ProgressTimeline => ({ source: "li
     reasons: ["market_disconnected"], best: sample(15,{ kind:"best", points:9 }), worst: sample(35,{ kind:"worst", points:-2 }) }, samples, fills: [], fills_truncated: false });
 
 describe("trade progress", () => {
+  it("looks up only the selected broker fill at microsecond resolution and keeps stale results out", async () => {
+    const contract="CON.F.US.MNQ.Z26";
+    const second=Date.parse("2026-12-08T14:50:40Z")/1000;
+    const fills=[
+      {trade_id:"a", order_id:"A", side:"BUY", quantity:2, price:26003, ts:second+.130961, realized_dollars:null},
+      {trade_id:"b", order_id:"B", side:"SELL", quantity:2, price:26005, ts:second+43.830216, realized_dollars:0},
+    ];
+    const entry={contract, expiration:"2026-12-08", walls:[], available:second-1, net:1000, flip:null};
+    vi.mocked(requestJson).mockResolvedValueOnce({snapshot:{...entry,available:second+41, net:8000,
+      regime:"balanced",confidence:"high",walls:[{side:"C",price:26007}]}})
+      .mockResolvedValueOnce({snapshot:{...entry,available:second+.130962}});
+    render(<FillOptions contract={contract} fills={fills} entry={entry} truncated/>);
+    expect(requestJson).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByText(/QQQ at broker fills · 2 shown · history truncated/));
+    const select=await screen.findByRole("combobox");
+    expect(screen.getByRole("option",{name:/Closing SELL/})).toBeTruthy();
+    expect(await screen.findByText(/change since entry \$7K/)).toBeTruthy();
+    expect(screen.getByText(/2.00 pts from fill/)).toBeTruthy();
+    expect(requestJson).toHaveBeenCalledWith(expect.stringContaining("/qqq/at"),
+      expect.objectContaining({query:{contract,as_of:"2026-12-08T14:51:23.830216Z"}}));
+    fireEvent.change(select,{target:{value:"0"}});
+    expect(await screen.findByText(/No fresh QQQ publication at this fill/)).toBeTruthy();
+    expect(screen.queryByText(/change since entry/)).toBeNull();
+    expect(requestJson).toHaveBeenLastCalledWith(expect.stringContaining("/qqq/at"),
+      expect.objectContaining({query:{contract,as_of:"2026-12-08T14:50:40.130961Z"}}));
+  });
+  it("aborts hidden history reads and handles unavailable fill context without an entry", async () => {
+    const fill={trade_id:"a",order_id:"1",side:"BUY",quantity:1,price:100,ts:1797435501};
+    vi.mocked(requestJson).mockImplementationOnce(()=>new Promise(()=>{}))
+      .mockRejectedValueOnce(new Error("temporarily offline"));
+    render(<FillOptions contract="CON.F.US.ENQ.H27" fills={[fill]}/>);
+    const toggle=screen.getByText(/QQQ at broker fills/);
+    fireEvent.click(toggle);
+    expect(await screen.findByText(/Reading QQQ history/)).toBeTruthy();
+    const signal=vi.mocked(requestJson).mock.calls[0][1]?.signal;
+    fireEvent.click(toggle);
+    await waitFor(()=>expect(signal?.aborted).toBe(true));
+    fireEvent.click(toggle);
+    expect(await screen.findByText(/Options history unavailable for this fill/)).toBeTruthy();
+  });
   it("loads GEX and market context at the first broker fill with strictly observed revisions by default", async () => {
     HTMLDialogElement.prototype.showModal=function(){this.open=true;};
     const at="2026-12-08T14:50:40.130961+00:00", contract="CON.F.US.MNQ.Z26";
