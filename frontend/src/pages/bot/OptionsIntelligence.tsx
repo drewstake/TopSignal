@@ -46,7 +46,8 @@ export function OptionsIntelligence({data, feed, now}: {data: QqqSnapshot; feed:
         <p>Modeled shares · Delta {compact(model.delta_shares)} · Vanna {compact(model.vanna_shares)} / IV point · Charm {compact(model.charm_shares)} / day</p>
         <p>Independent check · {model.checked.toLocaleString()} series · {pct(model.coverage)} of gross · Gamma error {pct(model.gamma_error)} · Delta MAE {model.delta_mae?.toFixed(4) ?? "—"}</p>
         <p>{data.received_expirations}/{data.available_expirations} chains received · {data.repairs ?? 0} repaired · {data.duration.toFixed(1)}s sweep
-          {feed.attempts ? " · "+feed.complete+"/"+feed.attempts+" complete since start" : ""}</p>
+          {feed.attempts ? " · "+feed.complete+"/"+feed.attempts+" complete since start" : ""}
+          {!!feed.archive_failures && <span className="text-app-warning"> · Archive failures since start {feed.archive_failures}</span>}</p>
         <p>Long calls and short puts assumed. Confidence measures input quality. Regimes are research hypotheses.</p>
       </div>
     </div>

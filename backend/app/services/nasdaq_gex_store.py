@@ -13,7 +13,7 @@ from time import time
 import zlib
 
 from .nasdaq_gex_import import CHART, timestamp
-from .nasdaq_gex_model import ASSUMPTION, MODEL, QUOTE_MAX_AGE, UNIT, levels
+from .nasdaq_gex_model import ASSUMPTION, MAX_AGE, MODEL, QUOTE_MAX_AGE, UNIT, levels
 from .probabilistic_shadow import cache_root
 
 MAX_DB = 1024**3
@@ -123,6 +123,67 @@ def attest(path, receipt, evidence, *, clock=time):
                    (p["id"], available, reference, receipt, evidence, clock()))
 
 
+def _revision(db, kind, cutoff, reconstruct=False, *, with_chain=True):
+    # Only a reviewed original-availability receipt can admit a late import.
+    return db.execute("""
+        SELECT s.id,CASE WHEN ? THEN s.chain END AS chain,s.kind,s.received,s.published,p.reference,p.available
+        FROM snapshots s LEFT JOIN proofs p USING(id)
+        WHERE s.kind=? AND (s.received<=? OR (? AND p.available<=?))
+        AND (s.published IS NULL OR s.published<=?)
+        ORDER BY s.trade_date DESC,
+        CASE WHEN s.kind='daily' THEN CASE s.stage WHEN 'final' THEN 2
+            WHEN 'preliminary' THEN 1 ELSE 0 END ELSE 0 END DESC,
+        coalesce(s.published,CASE WHEN ? THEN p.available END,s.received) DESC,
+        s.received DESC,s.id DESC LIMIT 1""",
+        (with_chain, kind, cutoff, reconstruct, cutoff, cutoff, reconstruct)).fetchone()
+
+
+def _mark(db, contract, cutoff):
+    return db.execute("SELECT * FROM marks WHERE contract=? AND received<=? AND market_at>=? "
+                      "ORDER BY received DESC LIMIT 1", (contract, cutoff, cutoff-MARK_TTL)).fetchone()
+
+
+class DailyWalls:
+    """One owner, one replay or study. Only the last decoded revision stays in memory."""
+
+    def __init__(self, path):
+        self.path = path
+        self.chain = None
+
+    def at(self, contract, cutoff):
+        match = CHART.fullmatch(contract)
+        if not match or not self.path.is_file():
+            return None
+        with closing(reader(self.path)) as db:
+            row = _revision(db, "daily", cutoff, with_chain=False)
+            if not row or cutoff-row["received"] > MAX_AGE:
+                return None
+            mark = _mark(db, contract, cutoff)
+            if not mark or not cutoff-MARK_TTL <= mark["market_at"] <= mark["received"] <= cutoff:
+                return None
+            if not self.chain or self.chain["id"] != row["id"]:
+                raw = db.execute("SELECT chain FROM snapshots WHERE id=?", (row["id"],)).fetchone()
+                chain = json.loads(zlib.decompress(raw[0]))
+                if chain["id"] != row["id"] or chain["kind"] != "daily":
+                    raise ValueError("Native daily revision mismatch")
+                self.chain = chain
+        delivery = "NQ"+match[1]
+        reference = self.chain.get("micro_forwards", {}).get(delivery) or self.chain["forwards"].get(delivery)
+        if not reference or not cutoff-MAX_AGE <= reference[1] <= mark["market_at"]:
+            return None
+        result = levels(self.chain, delivery, cutoff, "today", mark, primary_only=True)
+        if result:
+            return dict(result, trade_date=self.chain["trade_date"], received=row["received"],
+                        mark_at=mark["received"], mark_age=round(cutoff-mark["market_at"], 3))
+
+    def optional(self, contract, cutoff):
+        # A missing or unreadable optional archive cannot suppress an existing replay.
+        try:
+            return self.at(contract, cutoff)
+        except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, IndexError, ArithmeticError, zlib.error):
+            return None
+
+
 def snapshot(path, contract, cutoff, scope="all", mode="auto", reconstruct=False, inspect_price=None):
     match = CHART.fullmatch(contract)
     if not match or scope not in {"all","today"} or mode not in {"auto","daily","intraday","live"}:
@@ -132,28 +193,15 @@ def snapshot(path, contract, cutoff, scope="all", mode="auto", reconstruct=False
     row = mark = None
     if path.exists():
         with closing(reader(path)) as db:
-            # Only a reviewed original-availability receipt can admit a late import.
-            eligible = """ FROM snapshots s LEFT JOIN proofs p USING(id)
-                WHERE s.kind=? AND (s.received<=? OR (? AND p.available<=?))
-                AND (s.published IS NULL OR s.published<=?) """
-            ordering = """ ORDER BY s.trade_date DESC,
-                CASE WHEN s.kind='daily' THEN CASE s.stage WHEN 'final' THEN 2
-                    WHEN 'preliminary' THEN 1 ELSE 0 END ELSE 0 END DESC,
-                coalesce(s.published,CASE WHEN ? THEN p.available END,s.received) DESC,
-                s.received DESC,s.id DESC LIMIT 1"""
-            def pick(kind):
-                return db.execute("SELECT s.id,s.chain,s.kind,s.received,s.published,p.reference,p.available"+eligible+ordering,
-                                  (kind, cutoff, reconstruct, cutoff, cutoff, reconstruct)).fetchone()
             if mode in {"auto","live"}:
-                candidate = pick("quotes")
+                candidate = _revision(db, "quotes", cutoff, reconstruct)
                 if candidate and 0 <= cutoff - (candidate["published"] or
                         (candidate["available"] if reconstruct else None) or candidate["received"]) <= QUOTE_MAX_AGE:
                     row = candidate
             if not row and mode != "live":
-                row = pick("daily")
+                row = _revision(db, "daily", cutoff, reconstruct)
             if row and mode in {"auto","intraday"} and row["kind"] != "quotes":
-                mark = db.execute("SELECT * FROM marks WHERE contract=? AND received<=? AND market_at>=? "
-                                  "ORDER BY received DESC LIMIT 1", (contract, cutoff, cutoff-MARK_TTL)).fetchone()
+                mark = _mark(db, contract, cutoff)
     if row is None:
         reason = ("No fresh, entitled options quote revision at this time." if mode == "live" else
                   "No NQ option chain with verified availability at this time.")

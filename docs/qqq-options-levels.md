@@ -26,6 +26,8 @@ The single production API worker targets one sweep every 10 seconds with four co
 
 The UI polls the in-memory view every three seconds. Activity leaders change with the publication and stay out of the archive. A failed scope retains its prior snapshot with a stale label. Expire live status after 20 seconds on either underlying or 30 seconds on the oldest included option quote, whichever comes first. The UI enforces expiry during lost connections. Outside market hours, keep the most recent observation, timestamp and closed labels.
 
+If the local SQLite archive is busy or locked, the collector retries the same publication once in a new transaction. Both attempts use the original timestamp and identical bytes. Other errors fail immediately. The panel warns during an interruption and shows the count of failed publications since process startup after recovery. No later snapshot fills a gap.
+
 ## Host and research
 
 Each filter keeps its own most recent successful observation across restarts. If a late sweep misses even one requested expiration, that filter keeps its previous timestamp. After a delivery change, no filter inherits levels from the previous delivery.

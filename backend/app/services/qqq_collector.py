@@ -111,7 +111,20 @@ def archive(path, snapshot):
     # levels include the two input midpoints and clocks for point-in-time research.
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = zlib.compress(json.dumps(snapshot, separators=(",", ":"), allow_nan=False).encode())
-    with closing(sqlite3.connect(path, timeout=1)) as db, db:
+    try:
+        _insert(path, snapshot, payload)
+    except sqlite3.OperationalError as exc:
+        # A transient lock can outlive the first busy timeout. Retry only this
+        # publication, using the original clock and a new transaction.
+        code = getattr(exc, "sqlite_errorcode", 0) & 255
+        if code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            raise
+        time.sleep(.05)
+        _insert(path, snapshot, payload)
+
+
+def _insert(path, snapshot, payload):
+    with closing(sqlite3.connect(path, timeout=.8)) as db, db:
         prepare(db, path)
         # A late partial sweep must not erase the last successful close for
         # other filters. Only these four pointers change. History stays immutable.
@@ -150,6 +163,7 @@ class Collector:
         self.latest = {}
         self.problem = "Public feed unavailable"
         self.storage_warning = False
+        self.archive_failures = 0
         self.basis = Basis()
         self.intelligence = Intelligence()
         self.published_leaders = {}
@@ -204,6 +218,7 @@ class Collector:
             clock, leaders = self.published_leaders.get(key, (None, []))
             result = dict(result, flow=dict(result["flow"], leaders=leaders if clock == data["valued"] else []))
         return dict(scope=scope, status=status, reason=reason, server_time=now, expires=expires,
+                    archive_failures=self.archive_failures,
                     observation_warning=self.observation_warning, attempts=self.attempts, complete=self.complete,
                     webull=dict(self.comparison.latest, attempts=self.comparison.attempts,
                                 matches=self.comparison.success),
@@ -255,6 +270,7 @@ class Collector:
             self.storage_warning = False
         except (OSError, sqlite3.Error, ValueError):
             self.storage_warning = True
+            self.archive_failures += 1
 
     async def run(self):
         raw = os.getenv("TOPSIGNAL_DEPTH_RECORDER_STATUS")

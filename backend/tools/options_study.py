@@ -2,10 +2,10 @@
 import argparse
 from collections import Counter, defaultdict
 from contextlib import closing
-from datetime import datetime
+from datetime import date, datetime, time as wall_time, timedelta
 import json
 from pathlib import Path
-from statistics import mean
+from statistics import mean, median
 import sys
 import time
 
@@ -14,8 +14,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import numpy as np
 
 from app.services.qqq_history import context, location, readonly
-from app.services.qqq_levels import TRADING_TZ
-from app.services.recorded_signals import POINT_VALUE, ROUND_TURN
+from app.services.qqq_levels import TRADING_TZ, session
+from app.services.nasdaq_gex_store import DailyWalls, store_path
+from app.services.recorded_signals import POINT_VALUE, ROUND_TURN, TICK
 
 START = datetime(2026, 12, 16, tzinfo=TRADING_TZ).timestamp()
 PILOT = datetime(2026, 12, 16, 11, 25, tzinfo=TRADING_TZ).timestamp()
@@ -64,21 +65,31 @@ def report(rows, counts, holdout):
     return result
 
 
-def dom(db, study, source, start, end):
+def dom(db, study, source, start, end, *, native=None):
     """Follow the heavy side on the existing 10%/30s rule. Spread plus existing replay fee."""
     rows, counts = [], Counter()
+    groups = {key: dict(eligible=0, scored=0, missing_30s=Counter(), missing_120s=Counter())
+              for key in ("near", "other")}
+    mark_ages = []
     next_at = start
     for ident, at, contract, side, bid, ask in study.execute("""
             SELECT id,at,contract,side,bid,ask FROM anchors
             WHERE source=? AND rule='0.1/30' AND side IN (-1,1) AND at>=? AND at<?
             AND contract LIKE 'CON.F.US.MNQ.%' ORDER BY at,id""", (source, start, end)).fetchall():
-        if at+122 > end:
+        deadline = end
+        if native is not None:
+            hours = session(datetime.fromtimestamp(at, TRADING_TZ).date())
+            if not hours or not hours[0] <= at < hours[1]-900:
+                counts["outside_session"] += 1
+                continue
+            deadline = min(end, hours[1]-900)
+        if at+122 > deadline:
             counts["immature"] += 1
             continue
         if at < next_at:
             counts["overlap"] += 1
             continue
-        view = context(db, contract, at)
+        view = native.at(contract, at) if native is not None else context(db, contract, at)
         if not view or not (bid and ask and ask > bid):
             counts["missing_context_or_book"] += 1
             continue
@@ -88,20 +99,63 @@ def dom(db, study, source, start, end):
         entry = ask if sign == 1 else bid
         distances = [sign*(w["price"]-entry) for w in view["walls"]]
         ahead = [distance for distance in distances if 0 <= distance <= 10]
-        marks = {seconds: (b if sign == 1 else a) for seconds, b, a, reason in study.execute(
-            "SELECT seconds,bid,ask,reason FROM marks WHERE anchor=?", (ident,))
+        group = groups["near" if ahead else "other"]
+        group["eligible"] += 1
+        if native is not None:
+            mark_ages.append(view["mark_age"])
+        observed = {seconds: (b, a, reason) for seconds, b, a, reason in study.execute(
+            "SELECT seconds,bid,ask,reason FROM marks WHERE anchor=?", (ident,))}
+        marks = {h: (b if sign == 1 else a) for h, (b, a, reason) in observed.items()
                  if not reason and b and a and a > b}
         if not {30, 120} <= marks.keys():
             counts["missing_outcome"] += 1
+            # Count the first missing horizon once, with its original exclusion.
+            h = 30 if 30 not in marks else 120
+            reason = (observed[h][2] or "invalid book") if h in observed else "unrecorded"
+            group[f"missing_{h}s"][reason] += 1
             continue
+        group["scored"] += 1
         baseline, early = [sign*(marks[h]-entry)*POINT_VALUE-ROUND_TURN for h in (120, 30)]
         reaction = None
         if ahead:
             beyond = sign*(marks[120]-entry)-min(ahead)
             reaction = "breakout" if beyond >= 5 else "retreat" if beyond <= -5 else "near"
         rows.append((day(at), bool(ahead), baseline, 0 if ahead else baseline,
-                     early if ahead else baseline, reaction, view["regime"] or "legacy"))
-    return report(rows, counts, start == TEST)
+                     early if ahead else baseline, reaction, view.get("regime") or "legacy"))
+    result = report(rows, counts, native is None and start == TEST)
+    result["coverage_by_distance"] = groups
+    if rows:
+        # One extra adverse tick at each end. Only the skipped trade avoids this cost.
+        result["skip_incremental_with_slippage_usd"] = round(mean(
+            r[3]-r[2]+(2*TICK*POINT_VALUE if r[1] else 0.) for r in rows), 3)
+    if native is not None:
+        result.pop("by_regime", None)
+        result["by_session"] = dict(Counter(r[0] for r in rows))
+        result["affected_by_session"] = dict(Counter(r[0] for r in rows if r[1]))
+        result["mark_age_median_seconds"] = median(mark_ages) if mark_ages else None
+        result["mark_age_max_seconds"] = max(mark_ages, default=None)
+    return result
+
+
+def native_check(root, owner_hash, account, first, last, now):
+    """Exploratory transfer test on completed ET dates, separate from the sealed QQQ study."""
+    if last >= datetime.fromtimestamp(now, TRADING_TZ).date() or first > last:
+        raise ValueError("Select completed dates in chronological order")
+    start = datetime.combine(first, wall_time.min, TRADING_TZ).timestamp()
+    end = datetime.combine(last+timedelta(days=1), wall_time.min, TRADING_TZ).timestamp()
+    if start < END and end > TEST and now < END:
+        raise ValueError("The reserved test period remains sealed until 2027-02-13 ET")
+    evidence = root/"imbalance-study-v1"/owner_hash/str(account)/"study.sqlite3"
+    path = store_path(owner_hash, root)
+    result = dict(protocol="daily-nq-dom-v1", observation_only=True, first=first.isoformat(),
+                  last=last.isoformat(), inputs="Daily NQ options repriced with recorded MNQ marks")
+    if not path.is_file() or not evidence.is_file():
+        return dict(result, status="Native options history or DOM study unavailable")
+    native = DailyWalls(path)
+    with closing(readonly(evidence)) as study:
+        for source in ("Independent", "Worker"):
+            result[source] = dom(None, study, source, start, end, native=native)
+    return result
 
 
 def wall_study(db, start, end):
@@ -205,8 +259,17 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--account", type=int, required=True)
+    parser.add_argument("--native-window", type=date.fromisoformat, nargs=2, metavar=("FIRST", "LAST"),
+                        help="Check native daily NQ options on completed ET dates, inclusive")
     args = parser.parse_args()
     if not args.root.is_absolute() or args.account <= 0:
         parser.error("Absolute cache path and positive account required")
     owner = json.loads((args.root/"depth-recordings-v1/recording-health.json").read_bytes())["owner_hash"]
-    print(json.dumps(run(args.root, owner, args.account, time.time()), indent=2, allow_nan=False))
+    if args.native_window:
+        try:
+            result = native_check(args.root, owner, args.account, *args.native_window, time.time())
+        except ValueError as exc:
+            parser.error(str(exc))
+    else:
+        result = run(args.root, owner, args.account, time.time())
+    print(json.dumps(result, indent=2, allow_nan=False))

@@ -142,8 +142,11 @@ it("opens an old bookmark, compares prior-day signals and preserves the selected
       const id = Number(replay[1]); calls.push(id);
       expect(options?.method ?? "GET").toBe("GET");
       expect(query).toMatchObject({ stop_a: "25", target_a: "25", stop_b: "8", target_b: "10", quantity: 1 });
-      return { account_id: 2, id, entry: 100, side: "Long", quantity: 1, exits: {
-        a: { net: 48.78, reason: "Target", price: 125 }, b: { net: 18.78, reason: "Target", price: 110 },
+      const native = id === 6 ? {trade_date: "2026-11-16", expiration: "2026-11-17", mark_at: 100,
+        received: 80, mark_age: 12.3, unknown_oi_age: 2, walls: [{side: "C", price: 120, exposure: 4000},
+          {side: "P", price: 95, exposure: 5000}]} : null;
+      return { account_id: 2, id, entry: 100, side: "Long", quantity: 1, native, entry_native: native, exits: {
+        a: { net: 48.78, reason: "Target", price: 125, native }, b: { net: 18.78, reason: "Target", price: 110 },
       }, coverage: null };
     }
     return new Promise(() => {});
@@ -167,6 +170,11 @@ it("opens an old bookmark, compares prior-day signals and preserves the selected
   fireEvent.change(bracket.getByLabelText("Target (pts)"), { target: { value: "10" } });
   fireEvent.click(screen.getByRole("button", { name: "Compare brackets (2)" }));
   expect(await screen.findByText(/A \$97.56 · B \$37.56/)).toBeTruthy();
+  const contexts = screen.getAllByText(/NQ daily · C 120.00 · P 95.00/);
+  expect(contexts).toHaveLength(2);
+  fireEvent.click(contexts[0]);
+  expect(screen.getAllByText("Chain 2026-11-16 · Expiry 2026-11-17")).toHaveLength(2);
+  expect(screen.getAllByText(/OI timestamp unavailable on 2 series/)).toHaveLength(2);
   expect(calls).toEqual([6, 9]);
   expect(vi.mocked(requestJson).mock.calls.every(([, opt]) => (opt?.method ?? "GET") === "GET")).toBe(true);
   fireEvent.click(screen.getByRole("button", { name: "Research & comparisons" }));

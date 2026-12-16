@@ -101,7 +101,7 @@ def _crossings(price, strikes, basis, widths, weights):
     return roots, [lo, hi]
 
 
-def levels(chain, delivery, cutoff, scope, mark=None, inspect_price=None):
+def levels(chain, delivery, cutoff, scope, mark=None, inspect_price=None, *, primary_only=False):
     """Rank gross concentrations using only one selected revision and one recorded mark."""
     if chain["model"] != MODEL:
         raise ValueError("Unsupported archived model version")
@@ -117,9 +117,9 @@ def levels(chain, delivery, cutoff, scope, mark=None, inspect_price=None):
     price = mark["price"] if mark else reference[0] if reference else None
     # Daily input rows carry dated marks. The display clock can move past an expiry.
     for raw in chain["rows"]:
-        row = Series(**raw)
-        if scope == "today" and row.expiry_day != session:
+        if scope == "today" and raw["expiry_day"] != session:
             continue
+        row = Series(**raw)
         in_scope += 1
         forward = chain["forwards"].get(row.delivery)
         issue = row.issue
@@ -166,6 +166,17 @@ def levels(chain, delivery, cutoff, scope, mark=None, inspect_price=None):
             group["expirations"][row.expiry] += dollars
             expiry_totals[row.expiry][0 if row.right=="C" else 1] += dollars
             group["strikes"].add((row.delivery, row.strike))
+    if primary_only:
+        # Side peaks can lie outside the chart's top ten gross concentrations.
+        # Use the entire included universe and avoid a flip scan per replay fill.
+        walls = []
+        for side, field in (("C", "call"), ("P", "put")):
+            candidates = [strike for strike, g in groups.items() if g[field] > 0]
+            if not candidates:
+                return None
+            strike = min(candidates, key=lambda k: (-groups[k][field], abs(k-price), k))
+            walls.append(dict(side=side, price=strike, exposure=groups[strike][field]))
+        return dict(expiration=session, walls=walls, included=included, unknown_oi_age=unknown_oi)
     ranked = []
     for mapped, group in groups.items():
         c, p = group["call"], group["put"]

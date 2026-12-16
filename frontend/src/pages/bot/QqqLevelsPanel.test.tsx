@@ -126,13 +126,14 @@ it("keeps intelligence collapsed and requires explicit choices for extra overlay
     flow: {seconds: 10, contracts: 20, premium: null, buys: null, sells: null, priced: 0, signed: 0, gamma: 750,
       signed_gamma: null, compared: 2, resets: 0, unusual: 0, leaders: []},
   };
-  vi.mocked(api.requestJson).mockResolvedValue({...feed, snapshot: reading});
+  vi.mocked(api.requestJson).mockResolvedValue({...feed, snapshot: reading, archive_failures: 2});
   render(<QqqLevelsPanel contract={contract} owner="test" onLines={onLines}/>);
   await act(async () => {});
   expect(screen.queryByText(/pinning/)).toBeNull();
   fireEvent.click(screen.getByText("Options Intelligence"));
   expect(screen.getByText(/pinning · high confidence/)).toBeTruthy();
   expect(screen.getByText(/Gamma error 4.0%/)).toBeTruthy();
+  expect(screen.getByText(/Archive failures since start 2/)).toBeTruthy();
   expect(screen.getByText(/20 contracts · — premium/)).toBeTruthy();
   expect(screen.getByText(/strike \+1.00/)).toBeTruthy();
   fireEvent.click(screen.getByText("Level settings"));

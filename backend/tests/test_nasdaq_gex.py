@@ -216,3 +216,73 @@ def test_recorded_marks_and_live_quotes_are_time_and_owner_scoped(tmp_path):
     store.save(db,quotes,raw,clock=lambda:ENTRY+1)
     assert store.snapshot(db,CONTRACT,ENTRY+2)["mode"]=="live"
     assert store.snapshot(db,CONTRACT,ENTRY+95)["mode"]=="daily"
+
+
+def test_native_wall_pair_uses_known_revision_same_delivery_and_prior_mark(tmp_path):
+    db = store.store_path("e"*64, tmp_path)
+    history = store.DailyWalls(db)
+    assert history.at(CONTRACT, ENTRY) is None
+    # The top put sits outside the ten largest gross strikes above spot.
+    calls = [series(strike=26825+5*j, open_interest=1000) for j in range(13)]
+    original, raw = chain([*calls, series(right="P", strike=26925, open_interest=10, oi_as_of="")])
+    store.save(db, original, raw, clock=lambda: ENTRY-10)
+    assert history.at(CONTRACT, ENTRY) is None
+    revised, raw = chain([series(), series(right="P", strike=26750)], stage="final")
+    store.save(db, revised, raw, clock=lambda: ENTRY+5)
+    with store.writer(db) as writer:
+        writer.execute("INSERT INTO marks VALUES(?,?,?,?,?,?)", (CONTRACT, ENTRY-20, ENTRY-21, 26812, "x", 1))
+        writer.execute("INSERT INTO marks VALUES(?,?,?,?,?,?)", (CONTRACT, ENTRY+10, ENTRY+9, 26811, "x", 2))
+    before = history.at(CONTRACT, ENTRY)
+    assert before["mark_at"] == ENTRY-20 and before["mark_age"] == 21
+    assert before["received"] == ENTRY-10 and before["unknown_oi_age"] == 1
+    assert before["walls"][1]["price"] == 26925
+    assert before["walls"][1]["exposure"] > 0
+    assert history.at(CONTRACT, ENTRY+6)["walls"][1]["price"] == 26750
+    assert history.at(CONTRACT, ENTRY) == before  # The cached correction cannot leak backward.
+    assert history.at(CONTRACT, ENTRY-11) is None
+    assert history.at(CONTRACT, ENTRY+100) is None
+    assert history.at("CON.F.US.MNQ.H27", ENTRY) is None
+    assert store.DailyWalls(store.store_path("f"*64, tmp_path)).at(CONTRACT, ENTRY) is None
+    with store.writer(db) as writer:
+        writer.execute("INSERT INTO marks VALUES(?,?,?,?,?,?)", (CONTRACT, ENTRY+11, ENTRY+12, 26811, "x", 3))
+    assert history.at(CONTRACT, ENTRY+13) is None
+
+
+def test_daily_research_exclusions_costs_and_sealed_dates(tmp_path):
+    from app.services.imbalance_study import open_store
+    from tools import options_study
+
+    owner = "c"*64
+    db = store.store_path(owner, tmp_path)
+    data, raw = chain([series(), series(right="P", strike=26725)])
+    store.save(db, data, raw, clock=lambda: ENTRY-100)
+    with store.writer(db) as writer:
+        for seq in range(3):
+            writer.execute("INSERT INTO marks VALUES(?,?,?,?,?,?)",
+                           (CONTRACT, ENTRY+seq*200, ENTRY+seq*200-1, 26800, "y", seq))
+    path = tmp_path/"imbalance-study-v1"/owner/"7"/"study.sqlite3"
+    path.parent.mkdir(parents=True)
+    with closing(open_store(path)) as study, study:
+        for idx, sec in enumerate([0, 1, 200, 400, 600], start=1):
+            study.execute("INSERT INTO anchors(source,contract,rule,at,side,bid,ask) "
+                          "VALUES('Worker',?,'0.1/30',?,-1,26798.75,26799)", (CONTRACT, ENTRY+sec))
+            study.execute("INSERT INTO marks VALUES(?,30,26802,26802.25,NULL)", (idx,))
+            if sec != 400:
+                reason = "quote gap" if sec == 200 else None
+                study.execute("INSERT INTO marks VALUES(?,120,26809,26809.25,?)", (idx,reason))
+    day = date(2026,12,8)
+    result = options_study.native_check(tmp_path,owner,7,day,day,ENTRY+86400)
+    assert result["Independent"]["matched"] == 0
+    worker = result["Worker"]
+    assert worker["matched"] == worker["near_ahead"] == 1
+    assert worker["exclusions"] == {"overlap": 1, "missing_outcome": 2, "missing_context_or_book": 1}
+    assert worker["coverage_by_distance"]["near"] == {
+        "eligible": 3, "scored": 1, "missing_30s": {}, "missing_120s": {"quote gap": 1, "unrecorded": 1}}
+    assert worker["skip_near_wall"]["incremental_usd"] == -18.78
+    assert worker["skip_incremental_with_slippage_usd"] == -17.78
+    assert worker["early_exit_near_wall"]["incremental_usd"] == -14.
+    assert worker["wall_reactions"] == {"breakout": 1}
+    with pytest.raises(ValueError, match="completed"):
+        options_study.native_check(tmp_path,owner,7,day,day,ENTRY)
+    with pytest.raises(ValueError, match="sealed"):
+        options_study.native_check(tmp_path,owner,7,day,date(2027,1,4),options_study.END-1)

@@ -188,6 +188,31 @@ def test_dom_no_future_or_overlap_and_sealed_holdout(cache,tmp_path):
     assert not study.run(tmp_path, OWNER, 7, study.END)["out_of_sample"]["Worker"]["matched"]
 
 
+@pytest.mark.parametrize("code,attempts", [(sqlite3.SQLITE_BUSY, 2), (sqlite3.SQLITE_LOCKED, 2),
+                                            (sqlite3.SQLITE_FULL, 1)])
+def test_archive_lock_retry_is_bounded_and_uses_first_publication(cache, monkeypatch, code, attempts):
+    calls = []
+    insert = feed._insert
+    def write(path, data, blob):
+        calls.append((data["available"], blob))
+        if len(calls) == 1:
+            error = sqlite3.OperationalError()
+            error.sqlite_errorcode = code
+            raise error
+        return insert(path, data, blob)
+    monkeypatch.setattr(feed, "_insert", write)
+    data = snap()
+    if attempts == 2:
+        feed.archive(cache, data)
+        assert calls[0] == calls[1]
+        assert feed.as_of(cache, data["available"]) == data
+        assert feed.as_of(cache, data["available"]-.01) is None
+    else:
+        with pytest.raises(sqlite3.OperationalError):
+            feed.archive(cache, data)
+    assert len(calls) == attempts
+
+
 def test_webull_read_only_owner_clock_identity_and_no_secret_leak(monkeypatch,tmp_path):
     key = Fernet.generate_key()
     monkeypatch.setenv("CREDENTIALS_ENCRYPTION_KEY",key.decode())

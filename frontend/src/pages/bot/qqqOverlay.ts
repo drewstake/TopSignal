@@ -36,7 +36,7 @@ export type Status = "live" | "closed" | "stale" | "unavailable";
 export interface Feed {
   scope: string; status: Status; reason?: string; server_time: number; expires: number; close: number;
   storage_warning?: boolean; snapshot: QqqSnapshot | null;
-  attempts?: number; complete?: number; observation_warning?: boolean;
+  attempts?: number; complete?: number; observation_warning?: boolean; archive_failures?: number;
   webull?: {status: string; attempts: number; matches: number; at?: number; latency_ms?: number;
     requested?: number; matched?: number; gamma_gap?: number|null; mid_gap?: number|null; oi_match?: number|null;
     gamma_pairs?: number; mid_pairs?: number; age?: number|null; public_age?: number|null};

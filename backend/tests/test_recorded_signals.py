@@ -61,6 +61,34 @@ def test_account_ownership_and_cache_policy(db):
     assert denied.value.status_code == 404
 
 
+def test_native_context_uses_each_event_time_and_survives_missing_history(api, tmp_path, monkeypatch):
+    from app.services.nasdaq_gex_store import DailyWalls
+    record(tmp_path)
+    signal = replay.signals("owner", 7, None, None)["signals"][0]
+    def run():
+        return replay.replay_signal("owner", 7, signal["id"], direction="following", quantity=1,
+                                    stop_a=1, target_a=1, stop_b=1, target_b=4)
+    baseline = run()
+    def wall(self, contract, cutoff):
+        assert contract == CONTRACT
+        return {"available": cutoff}
+    monkeypatch.setattr(DailyWalls, "at", wall)
+    result = run()
+    assert result.pop("native")["available"] == datetime.fromisoformat(signal["at"]).timestamp()
+    assert result.pop("entry_native")["available"] == datetime.fromisoformat(result["entry_at"]).timestamp()
+    for fill in result["exits"].values():
+        assert fill.pop("native")["available"] == datetime.fromisoformat(fill["at"]).timestamp()
+    def missing(*args):
+        raise OSError("archive unavailable")
+    monkeypatch.setattr(DailyWalls, "at", missing)
+    assert run() == baseline
+    for key in ("native", "entry_native"):
+        assert baseline.pop(key) is None
+    for fill in baseline["exits"].values():
+        assert fill.pop("native") is None
+    assert result == baseline
+
+
 def test_prior_day_paging_keeps_qualifications_separate_from_controls_and_other_sources(api, tmp_path):
     folder = directory(tmp_path, "owner", 7)
     folder.mkdir(parents=True)

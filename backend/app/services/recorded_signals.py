@@ -213,6 +213,7 @@ def simulated_fill(reason, price, at, sign, quantity, entry):
 
 
 def replay_signal(owner, account, signal_id, *, direction, quantity, stop_a, target_a, stop_b, target_b, timed=False):
+    from .nasdaq_gex_store import DailyWalls, store_path
     from .qqq_history import lookup
     path = _study_path(owner, account)
     if not path.exists():
@@ -241,11 +242,17 @@ def replay_signal(owner, account, signal_id, *, direction, quantity, stop_a, tar
             brackets = {"a": Bracket(stop_a, target_a), "b": Bracket(stop_b, target_b)}
             result["coverage"] = _run(cap, anchor, gap_at, brackets, direction, quantity, timed, result)
     # Descriptive only. The simulator has already resolved every available fill.
+    native = DailyWalls(store_path(path.parent.parent.name, default_cache_root()))
     result["options"] = lookup(owner, anchor["contract"], anchor["at"])
+    result["native"] = native.optional(anchor["contract"], anchor["at"])
     if result.get("entry_at"):
-        result["entry_options"] = lookup(owner, anchor["contract"], datetime.fromisoformat(result["entry_at"]).timestamp())
+        at = datetime.fromisoformat(result["entry_at"]).timestamp()
+        result["entry_options"] = lookup(owner, anchor["contract"], at)
+        result["entry_native"] = native.optional(anchor["contract"], at)
     for fill in result["exits"].values():
-        fill["options"] = lookup(owner, anchor["contract"], datetime.fromisoformat(fill["at"]).timestamp())
+        at = datetime.fromisoformat(fill["at"]).timestamp()
+        fill["options"] = lookup(owner, anchor["contract"], at)
+        fill["native"] = native.optional(anchor["contract"], at)
     return result
 
 
