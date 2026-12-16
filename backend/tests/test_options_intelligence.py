@@ -244,6 +244,38 @@ def test_partial_transport_repair_keeps_rate_pacer(monkeypatch):
     assert math.ceil(1/public_qqq.SPACING) < 10
 
 
+@pytest.mark.parametrize("period", [5., 5.06, 5.12])
+def test_pair_schedule_tracks_recorder_without_bursts(period):
+    for phase in range(50):
+        elapsed = phase/10
+        for cycle in range(25):
+            age = elapsed % period
+            wait, adjustment = feed.pair_schedule(age, 31)
+            assert .1 <= wait < 7.5
+            assert -.5 <= adjustment <= .5
+            assert (age+wait) % 5 == pytest.approx(.55)
+            # Even at 120 ms drift per recorder tick the two requests
+            # converge within one second of each other after startup.
+            if cycle >= 12:
+                assert abs(wait-30*public_qqq.SPACING) < 1
+            elapsed += feed.INTERVAL + adjustment
+
+
+def test_failed_sweep_does_not_shorten_retry_after(monkeypatch):
+    collector = feed.Collector()
+    monkeypatch.setattr(feed, "trading", lambda _: True)
+    async def cycle(*args):
+        collector.phase_adjustment = -.5
+        raise public_qqq.FeedError("Public rate limit", 17)
+    async def wait(delay):
+        assert delay >= 17
+        raise asyncio.CancelledError
+    monkeypatch.setattr(collector, "cycle", cycle)
+    monkeypatch.setattr(feed.asyncio, "sleep", wait)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(collector.collect(None, None, None, None))
+
+
 @pytest.mark.parametrize("call,put,regime", [(300,100,"pinning"),(100,300,"breakout"),(100,100,"balanced")])
 def test_regimes_live_leaders_and_display_independent_history(cache,call,put,regime):
     c = feed.Collector()
@@ -259,6 +291,10 @@ def test_regimes_live_leaders_and_display_independent_history(cache,call,put,reg
     assert "leaders" not in json.dumps(feed.as_of(cache,AT+2))
     assert view["webull"]["status"] == "disabled"
     json.dumps(view, allow_nan=False)
+    # Simulate a reader during the next threaded calculation. The current
+    # strike table must neither disappear nor show an unpublished observation.
+    c.intelligence.leaders[(DAY,)] = (AT+10, [{"volume": 999}])
+    assert c.view(OWNER, CONTRACT, "auto", AT+10)["snapshot"]["flow"] == view["snapshot"]["flow"]
 
 
 def test_wall_reaction_freezes_at_approach_and_censors_gaps(cache):

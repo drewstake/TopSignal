@@ -15,7 +15,7 @@ from cryptography.fernet import Fernet
 
 from .nasdaq_gex_import import timestamp
 from .probabilistic_shadow import cache_root
-from .public_qqq import FeedError, PublicQQQ
+from .public_qqq import SPACING, FeedError, PublicQQQ
 from .qqq_intelligence import Intelligence
 from .qqq_history import location, prepare
 from .webull_qqq import Comparison, sample
@@ -25,6 +25,17 @@ from .qqq_levels import (
 )
 
 INTERVAL = 10
+
+
+def pair_schedule(age, count):
+    """Meet the five-second recorder near the final paced chain request."""
+    # Windows timer rounding and the last chain response add a small tail.
+    target = min(5.25, count*SPACING+.25)
+    earliest = max(.1, target-2.5)
+    delay = earliest + (.55-age-earliest) % 5
+    # A fixed 10 s period drifts against the recorder clock. Nudge only the
+    # next successful sweep, leaving pacing, backoff and freshness gates intact.
+    return delay, max(-.5, min(.5, delay-target))
 
 
 class PairUnavailable(Exception):
@@ -141,6 +152,8 @@ class Collector:
         self.storage_warning = False
         self.basis = Basis()
         self.intelligence = Intelligence()
+        self.published_leaders = {}
+        self.phase_adjustment = 0.
         self.comparison = Comparison()
         self.attempts = self.complete = 0
         self.observation_warning = False
@@ -153,6 +166,9 @@ class Collector:
         self.delivery = data["contract"]
         self.problem = None
         self.fresh_scopes = set(data["scopes"])
+        # The next build replaces entries on a pool thread. Keep the immutable
+        # lists for this publication until the next one is ready for display.
+        self.published_leaders = self.intelligence.leaders.copy()
         for key in data["scopes"]:
             self.latest[key] = data
         if not data["has_today"]:
@@ -185,7 +201,7 @@ class Collector:
         snapshot = {k: v for k, v in data.items() if k != "scopes"}
         if "flow" in result:
             key = tuple(date.fromisoformat(day) for day in result["expirations"])
-            clock, leaders = self.intelligence.leaders.get(key, (None, []))
+            clock, leaders = self.published_leaders.get(key, (None, []))
             result = dict(result, flow=dict(result["flow"], leaders=leaders if clock == data["valued"] else []))
         return dict(scope=scope, status=status, reason=reason, server_time=now, expires=expires,
                     observation_warning=self.observation_warning, attempts=self.attempts, complete=self.complete,
@@ -203,10 +219,7 @@ class Collector:
             now = time.time()
             if not 0 <= now-last <= 8:
                 raise ValueError("Stalled recorder")
-            # Closest five-second publication to the expected end of this sweep.
-            from .public_qqq import SPACING
-            earliest = max(.1, min(5., count*SPACING-2.5))
-            delay = earliest + (last+.55-now-earliest) % 5
+            delay, self.phase_adjustment = pair_schedule(now-last, count)
             await asyncio.sleep(delay)
             spot = await client.spot()
             now = time.time()
@@ -278,9 +291,11 @@ class Collector:
                 await asyncio.sleep(5)
                 continue
             start, retry = time.monotonic(), 0
+            adjustment = self.phase_adjustment = 0.
             try:
                 self.attempts += 1
                 await self.cycle(client, status, root, path)
+                adjustment = self.phase_adjustment
                 failures = 0
             except PairUnavailable:
                 # A missed time match needs another scheduled pair, not a
@@ -294,7 +309,7 @@ class Collector:
                 # exceptions are passed to a logger or the task supervisor.
                 self.problem = "Invalid or unavailable market data"
                 failures += 1
-            delay = INTERVAL - (time.monotonic()-start)
+            delay = INTERVAL + adjustment - (time.monotonic()-start)
             if failures:
                 delay = max(delay, retry, min(120, 5*2**min(failures-1, 5)))
             await asyncio.sleep(max(.1, delay))
