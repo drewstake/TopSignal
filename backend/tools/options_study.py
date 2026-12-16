@@ -110,7 +110,7 @@ def wall_study(db, start, end):
     counts = Counter()
     prior = pending = None
     # Bounded keyset reads avoid holding a SQLite reader lock through the analysis.
-    cursor = start-.001
+    cursor = np.nextafter(start, -np.inf)
     while True:
         batch = db.execute("SELECT available,payload FROM levels WHERE available>? AND available<? "
                            "ORDER BY available LIMIT 128", (cursor, end)).fetchall()
@@ -124,7 +124,7 @@ def wall_study(db, start, end):
                 if pending:
                     counts["gap"] += 1
                 pending = None
-                prior = (contract, at, price)
+                prior = (contract, at, price, cursor)
                 continue
             if pending:
                 level, direction, deadline, touched = pending
@@ -138,7 +138,9 @@ def wall_study(db, start, end):
                 else:
                     pending = (level, direction, deadline, touched)
             else:
-                view = context(db, contract, cursor)
+                # The wall must already have been published before price approached it.
+                # Using the new snapshot here could select a wall that moved to price.
+                view = context(db, contract, prior[3]) if prior[3] < at else None
                 if view:
                     candidates = []
                     for wall in view["walls"]:
@@ -149,7 +151,7 @@ def wall_study(db, start, end):
                     if candidates:
                         _, level, direction = min(candidates)
                         pending = (level, direction, cursor+120, direction*(price-level) >= 0)
-            prior = (contract, at, price)
+            prior = (contract, at, price, cursor)
     if pending:
         counts["immature"] += 1
     return dict(counts)

@@ -267,7 +267,7 @@ def test_wall_reaction_freezes_at_approach_and_censors_gaps(cache):
         data.update(available=AT+second+1,valued=AT+second,qqq_at=AT+second,future_at=AT+second,future=price)
         for scope in data["scopes"].values():
             scope["oldest"] = AT+second
-            if second > 10:
+            if second >= 10:
                 scope["walls"][0]["price"] = 27000
         feed.archive(cache,data)
     write(0,26135)
@@ -278,6 +278,7 @@ def test_wall_reaction_freezes_at_approach_and_censors_gaps(cache):
     with closing(history.readonly(cache)) as db:
         assert study.wall_study(db,AT,AT+130) == {"immature":1}
         assert study.wall_study(db,AT,AT+150) == {"rejection":1}
+        assert not study.wall_study(db,AT+1.0001,AT+150)
 
 
 def test_held_out_aggregation_never_claims_edge_from_small_sample():
