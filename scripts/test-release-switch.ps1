@@ -1,4 +1,7 @@
 $ErrorActionPreference = 'Stop'
+# Node can pass a PowerShell 7 module path to the Windows PowerShell 5.1
+# fixture. Load Get-Acl from this interpreter before exercising both readers.
+Import-Module (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1')
 . (Join-Path $PSScriptRoot 'release-host.ps1') -FunctionsOnly
 . (Join-Path $PSScriptRoot 'install-windows-startup-task.ps1') -FunctionsOnly
 
