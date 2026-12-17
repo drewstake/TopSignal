@@ -1,7 +1,9 @@
 """Dashboard publisher rehearsal. Only disposable static files are ever switched."""
 import importlib.util
 import logging
+import os
 from pathlib import Path
+import subprocess
 import tempfile
 import threading
 import time
@@ -47,7 +49,7 @@ def rehearsal(scratch, probe=lambda: {}, compare=lambda before, after: None, bro
     thread = threading.Thread(target=http.serve_forever, daemon=True)
     thread.start()
     try:
-        verify = lambda files, rev: verify_page(files, rev, port=port, host_port=port)
+        verify = lambda files, rev, **kw: verify_page(files, rev, port=port, host_port=port, **kw)
         rev = "a"*40
         prefix = "/dashboard-builds/"+rev+"/"
         html = f'<link rel="stylesheet" href="{prefix}assets/chart-12345678.css"><script type="module" src="{prefix}assets/chart-12345678.js"></script>New gauge'
@@ -67,10 +69,21 @@ def rehearsal(scratch, probe=lambda: {}, compare=lambda before, after: None, bro
             assert "digest mismatch" in str(e)
         else:
             raise AssertionError("Bad CI digest accepted")
-        def fail(files, target):
-            if target:
+        def unreadable(files, target, *, route):
+            assert route == prefix + "index.html" and target == rev
+            raise OSError("injected unreadable immutable URL")
+        try:
+            switch(frontend, None, rev, base, probe, compare, unreadable)
+        except OSError as e:
+            assert "unreadable" in str(e)
+        else:
+            raise AssertionError("Published an unreadable dashboard")
+        assert not (frontend / "dashboard.json").exists()
+        def fail(files, target, **kw):
+            if target and not kw:
+                assert pointer(frontend)["active"] == rev
                 raise OSError("injected served-page failure")
-            verify(files, None)
+            verify(files, target, **kw)
         try:
             switch(frontend, None, rev, base, probe, compare, fail)
         except OSError as e:
@@ -100,6 +113,42 @@ def rehearsal(scratch, probe=lambda: {}, compare=lambda before, after: None, bro
 
 
 class DashboardTests(unittest.TestCase):
+    def test_staged_public_files_inherit_the_frontend_reader(self):
+        # A regular directory under the hardened frontend must retain its
+        # reader after the move. Use only a disposable directory and dummy files.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "frontend"
+            (root / "dist").mkdir(parents=True)
+            if os.name == "nt":
+                sid = subprocess.check_output(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                    "[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value"], text=True).strip()
+                subprocess.run(["icacls.exe", str(root), "/grant", f"*{sid}:(OI)(CI)(RX)"], check=True)
+            revision = "d" * 40
+            archive = Path(tmp) / "ci.zip"
+            prefix = "/dashboard-builds/" + revision + "/assets/view-12345678."
+            with zipfile.ZipFile(archive, "w") as z:
+                z.writestr("index.html", f'<link href="{prefix}css"><script src="{prefix}js"></script>')
+                z.writestr("assets/view-12345678.js", "js")
+                z.writestr("assets/view-12345678.css", "css")
+            files = stage(root, archive, revision, sha256(archive))
+            self.assertEqual(len(files), 3)
+            build = root / "dist/dashboard-builds" / revision
+            self.assertEqual({p.name for p in root.iterdir()}, {"dist", "dashboard-receipts"})
+            if os.name == "nt":
+                subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", """
+$ErrorActionPreference = 'Stop'
+$paths = @(Get-Item -LiteralPath $env:CHECK_BUILD) + @(Get-ChildItem -LiteralPath $env:CHECK_BUILD -Recurse)
+foreach ($p in $paths) {
+    $rx = [Security.AccessControl.FileSystemRights]::ReadAndExecute
+    $write = [Security.AccessControl.FileSystemRights]::WriteData
+    $rules = $p.GetAccessControl().GetAccessRules($false, $true, [Security.Principal.SecurityIdentifier])
+    if (!($rules | Where-Object { $_.IdentityReference.Value -eq $env:CHECK_SID -and
+        ($_.FileSystemRights -band $rx) -eq $rx -and ($_.FileSystemRights -band $write) -eq 0 })) {
+        throw "Missing inherited reader on $($p.Name)"
+    }
+}
+"""], env=dict(os.environ, CHECK_BUILD=str(build), CHECK_SID=sid), check=True)
+
     def test_process_or_recorder_drift_reverts_pointer_and_rechecks_old_assets(self):
         host = load("release-host")
         baseline = dict(pid=5, capture_id="stream", durable_events=10, rejected_events=0, errors=0,
@@ -124,8 +173,9 @@ class DashboardTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     switch(root, None, revision, manifest, lambda: next(samples),
                            lambda before, after: compare_continuity(host, before, after),
-                           lambda files, active: checks.append(active))
-                self.assertEqual(checks, [revision, None])
+                           lambda files, active, **kw: checks.append((active, kw.get("route"))))
+                self.assertEqual(checks, [(revision, f"/dashboard-builds/{revision}/index.html"),
+                                          (revision, None), (None, None)])
                 self.assertIsNone(pointer(root)["active"])
                 self.assertFalse((root/"dashboard-receipts"/(revision+".verified.json")).exists())
 

@@ -6,6 +6,7 @@ import base64
 import contextlib
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+import hashlib
 import http.client
 import json
 import os
@@ -130,8 +131,14 @@ def availability(samples):
                     (b[0]-a[0] for a, b in zip(samples, samples[1:])), default=0), 3))
 
 
+def probe_ok(name, status, body, index_digests):
+    # The viewing proxy can return a temporary "Connecting" page with HTTP 200.
+    return status == 200 and bool(body) and (
+        name != "dashboard" or hashlib.sha256(body).hexdigest() in index_digests)
+
+
 @contextlib.contextmanager
-def observe_switch(timing):
+def observe_switch(timing, index_digests):
     # Measure the user's actual loopback path. These observations never
     # substitute for the host's readiness, broker or recording gates.
     start = time.monotonic()
@@ -144,7 +151,7 @@ def observe_switch(timing):
             try:
                 connection.request("GET", path)
                 response = connection.getresponse()
-                ok = response.status == 200 and bool(response.read())
+                ok = probe_ok(name, response.status, response.read(), index_digests)
             except (http.client.HTTPException, OSError):
                 ok = False
             finally:
@@ -597,7 +604,9 @@ def ship(args, cleanup):
     if not fast:
         with timing.step("validate and package full release"):
             bundle = clean_package(folder, revision, timing)
-            timing.data["local_checks"] = json.loads((bundle / "manifest.json").read_bytes())["validation"]["steps"]
+            manifest = json.loads((bundle / "manifest.json").read_bytes())
+            timing.data["local_checks"] = manifest["validation"]["steps"]
+            indexes = {state["files"]["index.html"], manifest["dist_sha256"]["frontend/dist/index.html"]}
             if observer.done():
                 observer.result()
         with timing.step("stage full release"):
@@ -692,6 +701,8 @@ $files=if (Test-Path -LiteralPath $receipt) {{Get-Content -Raw -LiteralPath $rec
             install_view(bundle)
             verify_page(state["files"], state["active"])
     if fast:
+        with timing.step("verify immutable dashboard URLs before publication"):
+            verify_page(files, revision, route=f"/dashboard-builds/{revision}/index.html")
         with timing.step("activate dashboard"):
             latest = ci_status(revision, repo, True, timing.report)
             if (latest["databaseId"], latest["attempt"]) != (run["databaseId"], run["attempt"]):
@@ -725,7 +736,7 @@ $files=if (Test-Path -LiteralPath $receipt) {{Get-Content -Raw -LiteralPath $rec
                     time.sleep(1)
                     if research.consume():
                         break
-        with timing.step("guarded full activation"), observe_switch(timing):
+        with timing.step("guarded full activation"), observe_switch(timing, indexes):
             remote(bundle, profile_path, True, prepared=True, research_gap_commit=research.approved_commit,
                    recover_market_session=args.recover_market_session, timing=timing)
         with timing.step("verify full release through viewing connection"):

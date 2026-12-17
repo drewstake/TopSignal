@@ -105,7 +105,14 @@ requires a flat broker. An ordinary deploy request waits for the windows to clos
 
 Dashboard files use immutable commit URLs. A locked pointer switch selects
 the HTML; rollback retains old asset URLs. A full release carries those URLs
-forward and starts with its own dashboard. Full preparation and safe-window
+forward and starts with its own dashboard. Staging creates a normal directory
+under the protected frontend outside the public tree. Windows owner-only
+temporary directories can drop the service's inherited read grant. The viewer
+and host must both read and hash the versioned index and all assets before
+publication, even on a resumed stage. Both recheck the routed page afterward.
+If an immutable URL fails, inspect the service's read access and the exact
+artifact receipt. Never broaden permissions or replace a published build.
+Full preparation and safe-window
 polling leave trading and recording active. Research gaps always require a
 fresh, separate decision. Refresh peteamdpc only after the command verifies
 the page and every candidate asset through the viewing connection.
@@ -129,6 +136,8 @@ parent steps. Never sum the whole list. During full activation, independent
 one-second viewing probes estimate API, worker health and dashboard outages
 from first failure to next success. Unbounded samples report null. Intervals
 include connection effects and are separate from host graceful stop and startup.
+Only the old or new index counts as dashboard uptime. The viewer's temporary
+connecting page can also return HTTP 200.
 Dashboard continuity uses the before/after listener identities and independent
 recorder samples. A receipt cannot resolve an interruption on its own.
 

@@ -232,6 +232,7 @@ class ReleaseTests(unittest.TestCase):
                 view = stack.enter_context(patch.object(ship, "verify_page"))
                 ship.ship(args, stack)
                 self.assertEqual([c.args[0] for c in target.dashboard.call_args_list], actions)
+                view.assert_any_call(files, revision, route=f"/dashboard-builds/{revision}/index.html")
                 view.assert_called_with(files, revision)
                 self.assertEqual(target.upload.call_count, 1 + (staged["digest"] != "hash"))
 
@@ -450,6 +451,16 @@ class ReleaseTests(unittest.TestCase):
         path.write_bytes(b"tampered")
         with patch.object(ship.subprocess, "run"), self.assertRaisesRegex(ValueError, "digest mismatch"):
             load([item])
+
+    def test_connecting_page_is_not_dashboard_uptime(self):
+        import hashlib
+        indexes = {hashlib.sha256(html).hexdigest() for html in (b"old", b"new")}
+        for html in (b"old", b"new"):
+            self.assertTrue(ship.probe_ok("dashboard", 200, html, indexes))
+        self.assertFalse(ship.probe_ok("dashboard", 200, b"Connecting to peteamdpc", indexes))
+        self.assertFalse(ship.probe_ok("dashboard", 503, b"new", indexes))
+        self.assertFalse(ship.probe_ok("worker", 503, b"unavailable", indexes))
+        self.assertTrue(ship.probe_ok("api", 200, b"ok", indexes))
 
     def test_availability_never_reports_unbounded_gaps_as_uptime(self):
         for samples in ([], [(0, False), (5, True)], [(1, True), (3, False)]):

@@ -10,6 +10,8 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
+import shutil
 import subprocess
 import tempfile
 import time
@@ -88,18 +90,28 @@ def stage(frontend, archive, revision, digest):
         raise ValueError("Dashboard CI artifact digest mismatch")
     files = inspect_artifact(archive, revision)
     versions = frontend / "dist/dashboard-builds"
+    if is_link(frontend) or is_link(frontend / "dist"):
+        raise ValueError("Linked dashboard root")
     versions.mkdir(exist_ok=True)
+    if is_link(versions):
+        raise ValueError("Linked dashboard build directory")
     target = versions / revision
     if not target.exists():
-        # Inherit the protected frontend ACL. Partial assets never have a public URL.
-        with tempfile.TemporaryDirectory(dir=frontend) as scratch:
-            build = Path(scratch) / "build"
+        # TemporaryDirectory uses mode 0700, which on Windows drops the
+        # limited service's inherited RX grant. Create a regular directory
+        # outside dist under the protected frontend, then atomically rename.
+        build = frontend / (".dashboard-" + secrets.token_hex(16))
+        build.mkdir()
+        try:
             for name, data in archive_members(archive, files).items():
                 path = build / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(data)
             verify_files(build, files)
             build.rename(target)
+        finally:
+            if build.exists() and not is_link(build) and build.resolve().parent == frontend.resolve():
+                shutil.rmtree(build)
     verify_build(target, files)
     write_atomic(frontend / "dashboard-receipts" / (revision + ".json"), files)
     return files
@@ -148,6 +160,9 @@ def switch(frontend, expected, target, base_manifest, probe, compare, verify=ver
     files = inventory(frontend, target, base_manifest)
     if target:
         verify_build(frontend / "dist/dashboard-builds" / target, files)
+        # The deployment identity can read files that the limited service
+        # cannot. Exercise the real HTTP reader before exposing the pointer.
+        verify(files, target, route=f"/dashboard-builds/{commit(target)}/index.html")
     else:
         verify_files(frontend / "dist", files)
     before = probe()
