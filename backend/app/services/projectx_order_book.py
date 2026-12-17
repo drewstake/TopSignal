@@ -235,11 +235,6 @@ class MarketByPriceBook:
             "reset": bool(reset),
         }
 
-    def oldest_bbo_at(self) -> str | None:
-        if not self._bids or not self._asks:
-            return None
-        return _iso_utc(min(self._bids[max(self._bids)].timestamp, self._asks[min(self._asks)].timestamp))
-
     def capture_bbo(self) -> dict[str, Any]:
         # A two-sided spread is usable only when both sides were observed
         # recently relative to the latest provider update. No depth is inferred.
@@ -275,6 +270,14 @@ class _ContractChannel:
 
 class TimedDepthQueue(asyncio.Queue):
     """Opt in to the older best-quote timestamp on worker depth events."""
+
+    @staticmethod
+    def stamped(book: MarketByPriceBook, event: dict[str, Any]) -> dict[str, Any]:
+        # Sample both sides under the channel lock, before later deltas can
+        # change the best prices. Keep the recorder's book kernel unchanged.
+        bids, asks = book._bids, book._asks
+        stamp = _iso_utc(min(bids[max(bids)].timestamp, asks[min(asks)].timestamp)) if bids and asks else None
+        return {**event, "data": {**event["data"], "oldest_bbo_at": stamp}}
 
 
 class OrderBookSubscription:
@@ -1045,7 +1048,7 @@ class ProjectXMarketDepthSession:
         for queue in tuple(channel.subscribers):
             message = event
             if isinstance(queue, TimedDepthQueue) and event.get("event") in {"snapshot", "update"}:
-                message = {**event, "data": {**event["data"], "oldest_bbo_at": channel.book.oldest_bbo_at()}}
+                message = queue.stamped(channel.book, event)
             if queue.full():
                 # A slow client cannot safely skip a delta. Coalesce its backlog
                 # into a fresh snapshot so it can resume from consistent state.
