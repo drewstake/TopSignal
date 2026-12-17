@@ -53,6 +53,21 @@ afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
 const botStatus = () => within(screen.getByRole("banner")).getByRole("status");
 
+it.each(["current", "legacy", "bot"])("labels the wall bot loss basis (%s)", async source => {
+  const config = { ...bot, strategy_params: { revision: "qqq_wall_reclaim_v2" } };
+  vi.mocked(botsApi.listConfigsWithCacheScope).mockResolvedValue({ configs: { items: [config], total: 1 }, cacheScope: "test" });
+  const at = new Date().toISOString();
+  vi.mocked(botsApi.getActivity).mockResolvedValue({ ...activity, config, profit_guard: {
+    available: true, pnl: -682.20, observed_at: at, loss_config_id: config.id, loss_pnl: 0,
+    trigger: source === "current" ? null : "daily_loss_limit_reached",
+    trigger_loss_config_id: source === "bot" ? config.id : null,
+  } });
+  render(<MemoryRouter><BotPage /></MemoryRouter>);
+  const text = source === "current" ? /TopBot daily P&L \+\$0.00.*Loss limit \$500/
+    : source === "bot" ? /TopBot daily loss stop triggered/ : /Account daily loss stop triggered/;
+  expect(await within(screen.getByRole("banner")).findByText(text)).toBeTruthy();
+});
+
 it("ages a depth evaluation from its own recorded time, including candle-less HOLDs", () => {
   const created = "2026-12-02T00:10:26Z";
   const decision: BotActivity["decisions"][number] = {

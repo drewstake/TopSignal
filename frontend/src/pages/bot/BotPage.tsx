@@ -23,7 +23,7 @@ import { TopBotLiveImbalance } from "./TopBotLiveImbalance";
 import { useTopBotMonitor } from "./useTopBotMonitor";
 import { usePageVisibility } from "./usePageVisibility";
 import { latestBotRun } from "./botRunPresentation";
-import { decisionIsStale, latestDecision, timeLabel } from "./topBotPresentation";
+import { decisionIsStale, latestDecision, priceLabel, timeLabel } from "./topBotPresentation";
 import type { BotMarketSnapshot } from "./botMarketContext";
 import type { BotChartMarket } from "./botChartData";
 import "./TopBotDashboard.css";
@@ -98,6 +98,10 @@ function TopBotDashboard({ accountId, pending, unavailable, demoMode }: {
 
   const guard = monitor.activity?.profit_guard;
   const guardAge = asOf - Date.parse(guard?.observed_at ?? "");
+  const wall = monitor.bot?.strategy_params?.revision === "qqq_wall_reclaim_v2";
+  const lossStop = wall && guard?.trigger === "daily_loss_limit_reached"
+    ? `${guard.trigger_loss_config_id != null ? "TopBot" : "Account"} daily loss stop triggered. Entries paused until 6 p.m. New York.`
+    : null;
   const positionPausesEntries = visible && monitor.status.color === "green" && run?.status === "running" && !run.dry_run
     && guard?.available && !guard.error && !guard.trigger && guard.has_open_position && guardAge >= 0 && guardAge <= 30_000;
   const submissionWarning = monitor.activity?.submission_warning;
@@ -130,7 +134,10 @@ function TopBotDashboard({ accountId, pending, unavailable, demoMode }: {
         <BotRunControl accountId={reportAccount} stopId={monitor.stopId} startBlock={monitor.startBlock}
           demoMode={demoMode} onChanged={monitor.refreshStatus} />
       </div>
-      {guard && (guard.trigger || guard.error || !guard.available) && <p role="alert" className="glance-warning">Daily trading guard · {guard.message || guard.error || guard.trigger?.replaceAll("_", " ") || "Unavailable"}</p>}
+      {guard && (guard.trigger || guard.error || !guard.available) && <p role="alert" className="glance-warning">Daily trading guard · {guard.message || guard.error || lossStop || guard.trigger?.replaceAll("_", " ") || "Unavailable"}</p>}
+      {wall && guard?.available && !guard.trigger && !guard.error && !monitor.error && guardAge >= 0 && guardAge <= 30_000
+        && guard.loss_config_id === monitor.bot?.id && typeof guard.loss_pnl === "number" &&
+        <p className="topbot-muted">TopBot daily P&amp;L {guard.loss_pnl < 0 ? "−" : "+"}${priceLabel(Math.abs(guard.loss_pnl))} · Loss limit ${guard.loss_limit ?? 500} · Only trades opened by this bot count.</p>}
       {submissionWarning && <p className="glance-warning" role="alert">
         {monitor.error ? `Last checked ${timeLabel(monitor.updatedAt)} · ` : ""}{submissionWarning}
       </p>}

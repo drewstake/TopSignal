@@ -52,6 +52,7 @@ class RiskEvaluationContext:
     require_proposed_stop_risk: bool = False
     exchange_session_open: bool = True
     daily_entry_limit_enabled: bool = True
+    bot_loss_pnl: float | None = None
 
 
 def evaluate_risk(context: RiskEvaluationContext) -> list[RiskBlock]:
@@ -246,6 +247,7 @@ def evaluate_risk(context: RiskEvaluationContext) -> list[RiskBlock]:
             math.isfinite(context.daily_pnl)
             and math.isfinite(context.max_daily_loss)
             and math.isfinite(context.account_unrealized_pnl)
+            and (context.bot_loss_pnl is None or math.isfinite(context.bot_loss_pnl))
         )
         if not context.unrealized_pnl_complete:
             blocks.append(
@@ -264,12 +266,14 @@ def evaluate_risk(context: RiskEvaluationContext) -> list[RiskBlock]:
                 )
             )
         else:
-            account_day_pnl = context.daily_pnl + context.account_unrealized_pnl
-            if account_day_pnl <= -context.max_daily_loss:
+            loss_basis = (context.bot_loss_pnl if context.bot_loss_pnl is not None
+                          else context.daily_pnl + context.account_unrealized_pnl)
+            scope = "TopBot" if context.bot_loss_pnl is not None else "Account"
+            if loss_basis <= -context.max_daily_loss:
                 blocks.append(
                     RiskBlock(
                         code="max_daily_loss",
-                        message="Account has reached the configured daily loss limit including unrealized P&L.",
+                        message=f"{scope} has reached the configured daily loss limit including unrealized P&L.",
                         severity="critical",
                     )
                 )
@@ -283,12 +287,12 @@ def evaluate_risk(context: RiskEvaluationContext) -> list[RiskBlock]:
                             severity="critical",
                         )
                     )
-                elif account_day_pnl - stop_risk <= -context.max_daily_loss:
+                elif loss_basis - stop_risk <= -context.max_daily_loss:
                     blocks.append(
                         RiskBlock(
                             code="proposed_stop_risk_exceeds_daily_loss_budget",
                             message=(
-                                "The proposed entry's stop risk exceeds the account's remaining daily loss budget."
+                                "The proposed entry's stop risk meets or exceeds the remaining daily loss budget."
                             ),
                             severity="critical",
                         )

@@ -26,6 +26,7 @@ it("describes bracket and safety exits for new wall trades", async () => {
   expect(screen.getByText(/until the stop or target fills, unless a risk rule or the session cutoff/)).toBeTruthy();
   expect(screen.queryByText(/120 seconds after the fill/)).toBeNull();
   expect(screen.getByText(/New entries stop 126 seconds before the cutoff/)).toBeTruthy();
+  expect(screen.getByText(/Account profit target.*TopBot loss stop.*Only trades opened by this bot/)).toBeTruthy();
 });
 it.each([true, false])("shows the server-resolved exit policy for new entries (fixed=%s)", async fixed => {
   vi.mocked(botsApi.getTopBotStatistics).mockResolvedValue({ ...stats, exit_settings: { ...stats.exit_settings!, future_entries: fixed ? fixedFuture : trailingFuture } });

@@ -559,6 +559,7 @@ class LiveExecutionPreflight:
     prior_delivery_contract_ids: tuple[str, ...]
     observed_at: datetime
     latest_account_loss_at: datetime | None = None
+    daily_fills: tuple[tuple[dict[str, Any], float | None], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -11568,8 +11569,11 @@ def evaluate_risk_gates(
     authoritative_entry_risk_required = bool(
         live_preflight_required and perform_live_preflight and preflight is not None
     )
+    bot_loss_pnl = None
     if not dry_run and not position_reducing and dom_strategy:
         from . import topbot_profit_guard as profit_guard
+        from .topbot_reclaim import selected as wall_selected
+        from .topbot_wall_loss import WallLoss
         try:
             limit = profit_guard.configured_limits(config.strategy_params)
             profit_state = profit_guard.read(user_id, int(config.account_id), limit=limit, now=now)
@@ -11577,14 +11581,24 @@ def evaluate_risk_gates(
                 if (not preflight.unrealized_pnl_complete
                         or trading_day_date(preflight.observed_at) != trading_day_date(now)):
                     raise ValueError("Complete current-session P&L is required")
-                if abs(preflight.current_position_qty) > 1e-9:
+                def load_loss_scope(at):
+                    return WallLoss.load(db, user_id, int(config.account_id), int(config.id), at,
+                                         exclude=ignore_order_attempt_id)
+                wall = wall_selected(config.strategy_params)
+                if abs(preflight.current_position_qty) > 1e-9 or (wall and preflight.account_has_open_position):
                     # The common entry preflight may value an existing position
                     # at a candle close. Profit exits require current executable
                     # quotes (or the broker's current unrealized P&L) instead.
-                    profit_state = profit_guard.poll(user_id, int(config.account_id), contract_id, client, limit)
+                    profit_state = profit_guard.poll(user_id, int(config.account_id), contract_id, client, limit,
+                                                     load_loss_scope=load_loss_scope if wall else None)
                 else:
+                    loss_scope = load_loss_scope(now) if wall else None
                     profit_state = profit_guard.observe(user_id, int(config.account_id),
-                        preflight.daily_pnl + preflight.account_unrealized_pnl, limit=limit, now=now)
+                        preflight.daily_pnl + preflight.account_unrealized_pnl, limit=limit, now=now,
+                        loss_pnl=loss_scope.pnl(preflight.daily_fills, [], now) if loss_scope else None,
+                        loss_config_id=loss_scope.config_id if loss_scope else None)
+            if wall_selected(config.strategy_params) and profit_state.get("loss_config_id") == config.id:
+                bot_loss_pnl = profit_state["loss_pnl"]
             profit_block = profit_guard.risk_block(profit_state)
             if profit_block is not None:
                 additional_blocks.append(profit_block)
@@ -11619,6 +11633,7 @@ def evaluate_risk_gates(
             max_trades_per_day=int(config.max_trades_per_day),
             daily_entry_limit_enabled=daily_entry_limit_enabled(config),
             daily_pnl=daily_pnl,
+            bot_loss_pnl=bot_loss_pnl,
             max_daily_loss=float(config.max_daily_loss),
             latest_candle_age_seconds=latest_candle_age_seconds,
             max_data_staleness_seconds=int(config.max_data_staleness_seconds),
@@ -11790,7 +11805,7 @@ def _same_futures_contract_family(
     )
 
 
-def _fetch_account_daily_pnl(client, *, account_id: int, observed_at: datetime):
+def _fetch_account_daily_pnl(client, *, account_id: int, observed_at: datetime, fills=None):
     """Shared complete broker history and net-fee basis for entry and daily protection."""
     pnl_start, pnl_end = trading_day_bounds_utc(trading_day_date(observed_at))
     trade_fetch = fetch_trade_history_all_pages(
@@ -11826,6 +11841,8 @@ def _fetch_account_daily_pnl(client, *, account_id: int, observed_at: datetime):
         # round turn and receives the same Topstep commission used by metrics.
         if event.get("pnl") is None:
             entry_trades_today += 1
+            if fills is not None:
+                fills.append((event, None))
             continue
         fees = _finite_optional_float(event.get("fees"))
         pnl = _finite_optional_float(event.get("pnl"))
@@ -11847,6 +11864,8 @@ def _fetch_account_daily_pnl(client, *, account_id: int, observed_at: datetime):
             commissions=commissions,
         )
         daily_pnl += pnl - effective_fee
+        if fills is not None:
+            fills.append((event, pnl - effective_fee))
         if pnl - effective_fee < 0:
             latest_account_loss_at = max(latest_account_loss_at or event_timestamp, event_timestamp)
     if not math.isfinite(daily_pnl):
@@ -12002,8 +12021,9 @@ def _fetch_live_execution_preflight(
     if not math.isfinite(account_gross_position_qty):
         raise ProjectXClientError("ProjectX account-wide working exposure is not finite.")
 
+    daily_fills = []
     daily_pnl, entry_trades_today, latest_account_loss_at = _fetch_account_daily_pnl(
-        client, account_id=account_id, observed_at=observed_at,
+        client, account_id=account_id, observed_at=observed_at, fills=daily_fills,
     )
 
     return LiveExecutionPreflight(
@@ -12023,6 +12043,7 @@ def _fetch_live_execution_preflight(
         prior_delivery_contract_ids=tuple(sorted(prior_delivery_contract_ids)),
         observed_at=observed_at,
         latest_account_loss_at=latest_account_loss_at,
+        daily_fills=tuple(daily_fills),
     )
 
 

@@ -141,7 +141,10 @@ export function TopBotStrategyPanel({ accountId, bot, demoMode, versionLabels }:
     </div></div>
     <p className="topbot-muted">{bot?.order_size ?? 1} MNQ · New entries: {future ? futureLabel(future) : stats ? "exit settings unavailable" : "checking exit settings…"} · Daily loss limit ${bot?.max_daily_loss ?? 500} · {bot?.strategy_params?.daily_entry_limit_enabled === false ? "Daily entry-count limit disabled" : `Up to ${bot?.max_trades_per_day ?? 4} entries/day`}</p>
     {stats?.exit_settings?.open_trades.map(trade => <p key={trade.entry_id} className="topbot-muted">{protectionLabel(trade)}</p>)}
-    <p className="topbot-muted">Daily profit target +${dailyLimit} · Daily loss stop −${bot?.max_daily_loss ?? dailyLimit} · Either threshold closes the TopBot position and pauses entries until the next trading session. Includes unrealized P&amp;L. Resets at 18:00 New York.</p>
+    <p className="topbot-muted">{reclaim
+      ? <>Account profit target +${dailyLimit} · TopBot loss stop −${bot?.max_daily_loss ?? dailyLimit} · Only trades opened by this bot count toward its loss limit.</>
+      : <>Daily profit target +${dailyLimit} · Daily loss stop −${bot?.max_daily_loss ?? dailyLimit}</>}
+      {" "}Either threshold closes the TopBot position and pauses entries until the next trading session. Includes unrealized P&amp;L. Resets at 18:00 New York.</p>
     {fixed && <p className="topbot-muted">{persistentFixed ? "Fixed exits stay selected across sessions and restarts. Open trades keep their saved exit settings." : "Applies to new entries. Trailing exits resume for new entries next session; open trades keep their saved exit settings."}</p>}
     <p className="topbot-muted">{future?.trading_start_time && future.trading_end_time &&
       `TopBot trades from ${future.trading_start_time} to ${future.trading_end_time} New York time. `}

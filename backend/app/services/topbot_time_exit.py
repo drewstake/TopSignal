@@ -101,10 +101,14 @@ def process_time_exit(db, *, entry_id, client, worker_lease_token, now=None):
         save()
     deadline = service._as_utc(datetime.fromisoformat(plan["deadline"]))
     if is_runner and live_execution_environment_enabled() and worker_lease_token is not None:
-        from . import topbot_profit_guard
+        from . import topbot_profit_guard, topbot_reclaim
         try:
+            from .topbot_wall_loss import WallLoss
+            def load_loss_scope(at):
+                return WallLoss.load(db, entry.user_id, entry.account_id, entry.bot_config_id, at)
             guard = topbot_profit_guard.poll(entry.user_id, entry.account_id, entry.contract_id, client,
-                                             topbot_profit_guard.configured_limits(config.strategy_params or {}))
+                                             topbot_profit_guard.configured_limits(config.strategy_params or {}),
+                                             load_loss_scope=load_loss_scope if topbot_reclaim.selected(config.strategy_params) else None)
             if guard["trigger"]:
                 plan["profit_stop_reason"] = guard["trigger"]
                 plan["runner_exit_reason"] = guard["trigger"]

@@ -2,6 +2,10 @@
 
 This practice strategy is opt-in per MNQ account through the saved TopBot revision `qqq_wall_reclaim_v2`. A deployment alone leaves current selections unchanged. Stop and Start preserve the selection. The earlier imbalance strategy remains available for other configurations. Existing trades retain the exit plan saved at entry.
 
+The daily loss limit and the proposed stop budget use this bot's net realized and open P&L across runs in the same New York trading session. Only fills linked to a submitted entry for this owner, account and configuration count. A bracket or manual close of a bot position still counts. Manual trades opened separately can neither spend nor replenish the loss budget. Mixed or unverifiable fills block new entries while existing protection continues.
+
+The profit target still uses whole-account P&L. Account exposure, working orders, cooldowns and broker restrictions still apply. A daily stop recorded before the change stays in force until the normal 6 p.m. New York reset.
+
 ## Signal
 
 - Start at 09:30 New York. Reserve the final 126 seconds before the earlier of the TopBot cutoff (normally 14:30) or the equity close. Normal exchange, daily P&L, position, account and worker checks still apply.

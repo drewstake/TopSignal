@@ -847,8 +847,13 @@ class BotWorkerRuntime:
             if profit_guard_live and _background_live_execution_enabled():
                 from .services import topbot_profit_guard
                 try:
+                    def load_loss_scope(at):
+                        from .services.topbot_wall_loss import WallLoss
+                        with self.session_factory() as session:
+                            return WallLoss.load(session, user_id, account_id, config_id, at)
+                    scope = {"load_loss_scope": load_loss_scope} if wall else {}
                     guard = topbot_profit_guard.poll(user_id, account_id, archive_contract, client,
-                                                     topbot_profit_guard.configured_limits(dom_params))
+                                                     topbot_profit_guard.configured_limits(dom_params), **scope)
                 except Exception:
                     try:
                         topbot_profit_guard.mark_unavailable(user_id, account_id)
