@@ -131,7 +131,11 @@ def report(db, owner, account, config, day=None, *, now=None):
             row["missing_approach"] = True
         row["status"], row["reason"] = _classify(row, now.timestamp())
         if row.get("decision", {}).get("recovered") and "simulation" not in row:
-            row["simulation"] = {"status": "pending" if now.timestamp()-row["decision"]["at"] < 130 else "interrupted"}
+            decision = row["decision"]
+            # Old observations had a two-minute time exit. New simulations can
+            # remain in progress past the entry reservation through the close.
+            until = decision.get("session_cutoff", decision["at"] + 120)
+            row["simulation"] = {"status": "pending" if now.timestamp() < until + 10 else "interrupted"}
     return dict(account_id=account, config_id=config, day=day.isoformat(), health=health,
                 last_observation=previous, losses_observed=dropped,
                 interruptions=len(outages), latest_interruption=outages[-1] if outages else None,

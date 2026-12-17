@@ -1,4 +1,5 @@
 """Observations only. Sample hypothetical one-MNQ fills without broker access."""
+from datetime import datetime, timezone
 from time import time
 from uuid import uuid4
 
@@ -27,12 +28,12 @@ def sample(path, at, q):
             reason = "stop"
         elif move >= path["target"]:
             reason = "target"
-        elif at-path["entry_at"] >= 120:
-            reason = "time"
+        elif at >= path["session_cutoff"]:
+            reason = "session_cutoff"
         else:
             return None
         path.update(trigger=at, reason=reason)
-    if at-path["trigger"] > 2 or at-path["start"] >= 126:
+    if at-path["trigger"] > 2:
         return "exit_delay"
     if at-path["trigger"] >= .25:
         points = move-.25
@@ -68,13 +69,18 @@ class Review:
                        capture=ref.get("capture_id"), index=ref.get("event_index"))
         if stage == "approach":
             from .topbot_evidence import binding
+            params = self.params.copy()
+            params.pop("hold_seconds", None)
             details.update(contract=self.contract, run_id=self.run_id, dry_run=self.dry_run,
-                           params=self.params.copy(), implementation=binding())
+                           params=params, implementation=binding())
         if recovered:
-            details["recovered"] = True
-            self.paths[identity(self.run_id, setup)] = dict(model="mnq-sampled-v1", start=at, direction=setup["direction"],
+            from .topbot_reclaim import session_cutoff
+            now = datetime.fromtimestamp(at, timezone.utc)
+            cutoff = session_cutoff(now).timestamp()
+            details.update(recovered=True, session_cutoff=cutoff)
+            self.paths[identity(self.run_id, setup)] = dict(model="mnq-sampled-v2", start=at, direction=setup["direction"],
                 stop=self.params["initial_stop_points"], target=self.params["take_profit_points"],
-                approach=setup["approach"], fees=1.22, adverse_ticks_per_fill=1, delay_ms=250, hold_seconds=120)
+                approach=setup["approach"], fees=1.22, adverse_ticks_per_fill=1, delay_ms=250, session_cutoff=cutoff)
         self.event(stage, at, setup, **details)
 
     def tick(self, at, quote, fault=None):

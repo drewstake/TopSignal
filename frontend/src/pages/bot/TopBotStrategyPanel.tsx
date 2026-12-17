@@ -134,7 +134,7 @@ export function TopBotStrategyPanel({ accountId, bot, demoMode, versionLabels }:
   }, [accountId, demoMode, visible, version]);
   return <section className="topbot-panel topbot-strategy" aria-label="DOM strategy and trade statistics">
     <div className="topbot-strategy-heading"><div><h2>Trade management <span className="topbot-muted">/ Practice API</span></h2>
-      {reclaim ? <p className="topbot-muted">QQQ wall reclaim · The worker requests an exit 120 seconds after the fill if the trade is still open. Polling and execution can delay the close.</p>
+      {reclaim ? <p className="topbot-muted">QQQ wall reclaim · New trades stay open until the stop or target fills, unless a risk rule or the session cutoff closes them earlier.</p>
       : <p className="topbot-muted">Up to 100 available levels per side · {Number(bot?.strategy_params?.imbalance_threshold ?? .1) * 100}% imbalance for {Number(bot?.strategy_params?.persistence_seconds ?? 30)}s
         {bot?.strategy_params?.entry_imbalance_threshold != null && ` · ${(bot.strategy_params.entry_imbalance_threshold * 100).toLocaleString("en-US")}% at entry`}
         {" · "}{following ? "Bid-heavy → long · Ask-heavy → short" : "Bid-heavy → short · Ask-heavy → long"}</p>}

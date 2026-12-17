@@ -154,7 +154,7 @@ export function WallSetupHistory({ account, config }: { account: number; config:
       </table></div> : <p className="topbot-muted">{items.length ? "No matches for this filter." : report.last_observation
         ? "No recorded approaches for this session." : "No in-window observations recorded for this date."}</p>}
       {limit < subset.length && <Button variant="ghost" onClick={() => setLimit(limit + 30)}>Show more</Button>}
-      <p className="topbot-footnote">Simulations start only after a reclaim. They use the saved bracket, a 120-second timer, a 250 ms minimum delay, one adverse tick per fill and $1.22 estimated fees. Missing paths stay unscored. Simulations may overlap and are excluded from practice net.</p>
+      <p className="topbot-footnote">New simulations follow the saved stop and target until the session cutoff. They start after a reclaim and assume a 250 ms minimum delay, one adverse tick per fill and $1.22 estimated fees. Missing paths stay unscored. Simulations may overlap and are excluded from practice net.</p>
     </> : !failed && <p>Loading history…</p>}
   </section>;
 }

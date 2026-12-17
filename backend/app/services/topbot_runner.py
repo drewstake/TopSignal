@@ -18,15 +18,11 @@ def runner_plan(now=None, *, exit_mode="trailing", params=None):
     now = now or datetime.now(timezone.utc)
     if exit_mode not in {"trailing", "fixed"}:
         raise ValueError("Unknown position exit mode")
-    _, cutoff = runner_window(now)
-    timing = {}
     if reclaim.selected(params):
-        hours = reclaim.equity_window(now)
-        cutoff = min(cutoff, datetime.fromtimestamp(hours[1], timezone.utc)) if hours else now
-        timing = {"hold_seconds": reclaim.HOLD_SECONDS, "session_cutoff": cutoff.isoformat()}
-        # Bound even an unconfirmed entry. Anchor to broker fill on verification.
-        cutoff = min(cutoff, now + timedelta(seconds=reclaim.HOLD_SECONDS))
-    return {"status": "pending", "deadline": cutoff.isoformat(), **timing,
+        cutoff = reclaim.session_cutoff(now)
+    else:
+        _, cutoff = runner_window(now)
+    return {"status": "pending", "deadline": cutoff.isoformat(),
             "prepared_at": now.isoformat(), "attempts": 0, "reconciliation_cycles": 0,
             "runner": {"version": 1, "exit_mode": exit_mode, "take_profit_points": (params or {}).get("take_profit_points", 25) if exit_mode == "fixed" else None,
                        "initial_stop_points": (params or {}).get("initial_stop_points", 25), "activation_points": 25,

@@ -123,9 +123,27 @@ def test_reserved_close_and_locked_parameters():
     assert wall.entry_open(NOW.replace(hour=19, minute=27, second=54))
     assert not wall.entry_open(NOW.replace(hour=19, minute=27, second=55))
     assert strategy.normalize_params(PARAMS) == PARAMS
-    for edit in (dict(entry_contracts=2), dict(exit_mode="trailing"), dict(entry_imbalance_threshold=.2)):
+    assert "hold_seconds" not in PARAMS
+    assert strategy.normalize_params({**PARAMS, "hold_seconds": 120}) == PARAMS
+    for edit in (dict(entry_contracts=2), dict(exit_mode="trailing"), dict(entry_imbalance_threshold=.2),
+                 dict(hold_seconds=300)):
         with pytest.raises(ValueError):
             strategy.normalize_params({**PARAMS, **edit})
+
+
+def test_saved_wall_settings_cannot_reinstate_timer_on_new_orders(monkeypatch):
+    from app.services.topbot_runner import runner_plan
+    legacy = {**PARAMS, "hold_seconds": 120}
+    def deadline():
+        plan = runner_plan(NOW, exit_mode="fixed", params=legacy)
+        assert "hold_seconds" not in plan
+        return datetime.fromisoformat(plan["deadline"])
+    assert deadline() == NOW.replace(hour=19, minute=30)
+    early = NOW + timedelta(minutes=45)
+    monkeypatch.setattr(wall, "equity_window", lambda dt: (dt.timestamp()-600, early.timestamp()))
+    assert deadline() == early
+    monkeypatch.setattr(wall, "equity_window", lambda dt: None)
+    assert deadline() == NOW
 
 
 def test_worker_receives_best_quote_age_independently_of_latest_delta():
@@ -160,18 +178,19 @@ def test_wall_settings_survive_start_on_another_delivery(db_session, monkeypatch
         monkeypatch.setenv(key, "true")
     _, config = _add_account_and_config(db_session, enabled=False, execution_mode="live")
     config.strategy_type = "topbot_adaptive"
-    config.strategy_params = {**PARAMS, "daily_loss_limit": 500, "daily_pnl_limit": 800,
+    config.strategy_params = {**PARAMS, "hold_seconds": 120, "daily_loss_limit": 500, "daily_pnl_limit": 800,
                               "auto_roll_mnq": True, "practice_auto_resume": True}
     db_session.commit()
     params = config.strategy_params.copy()
+    params.pop("hold_seconds")
     restarted = prepare_topbot(db_session, user_id=USER_A, account_id=9001, dry_run=False,
                                contract_id="CON.F.US.MNQ.H27")
     assert restarted.strategy_params == params and restarted.trading_start_time == "09:30"
     assert restarted.max_daily_loss == 500 and restarted.order_size == restarted.max_contracts == 1
 
 
-@pytest.mark.parametrize("weaken", [True, False])
-def test_broker_dispatch_brackets_and_timed_close(db_session, monkeypatch, open_exchange_session, weaken):
+@pytest.mark.parametrize("scenario", ["weaken", "session", "legacy", "take_profit", "initial_stop"])
+def test_broker_dispatch_brackets_and_session_close(db_session, monkeypatch, open_exchange_session, scenario):
     armed, client, token, _ = _arm_dom(db_session, monkeypatch)
     config = armed.config
     config.strategy_params = PARAMS.copy()
@@ -184,7 +203,7 @@ def test_broker_dispatch_brackets_and_timed_close(db_session, monkeypatch, open_
     db_session.commit()
     wall.release(ticket)
     assert detector.released
-    if weaken:
+    if scenario == "weaken":
         from app.services import topbot_audit
         original = topbot_audit.client_for
         def weaken_before_dispatch(*args, **kwargs):
@@ -196,7 +215,7 @@ def test_broker_dispatch_brackets_and_timed_close(db_session, monkeypatch, open_
         client=client, run=armed.run, dry_run=False, confirm_live_order_routing=True, worker_lease_token=token)
     entry = result.order_attempt
     assert entry, [(e.code, e.message) for e in result.risk_events]
-    if weaken:
+    if scenario == "weaken":
         assert entry.status == "blocked" and not client.place_order_calls
         assert "depth_unavailable" in entry.raw_request["entryEvidence"]["dispatch"]["failed_checks"]
         return
@@ -207,6 +226,16 @@ def test_broker_dispatch_brackets_and_timed_close(db_session, monkeypatch, open_
     assert call["take_profit_bracket"] == {"ticks": 144, "type": 1}
     assert entry.raw_request["strategySnapshot"]["initial_risk_usd"] == 48
     plan = entry.raw_request["timeExit"]
+    assert "hold_seconds" not in plan
+    assert "hold_seconds" not in entry.raw_request["strategySnapshot"]["rules"]["entry"]
+    cutoff = datetime.fromisoformat(plan["deadline"])
+    assert cutoff > now+timedelta(minutes=50)
+    if scenario == "legacy":
+        # An older trade has its own immutable exit terms, even on restart.
+        plan = dict(plan, hold_seconds=120, session_cutoff=plan["deadline"],
+                    deadline=(now+timedelta(seconds=120)).isoformat())
+        entry.raw_request = {**entry.raw_request, "timeExit": plan}
+        db_session.commit()
     fill = datetime.fromisoformat(plan["prepared_at"]) + timedelta(seconds=1)
     client.trades = [dict(account_id=9001, contract_id=CONTRACT_ID, order_id=entry.provider_order_id,
                      side="BUY", size=1, price=20002.25, timestamp=fill, fees=.61, voided=False)]
@@ -220,9 +249,25 @@ def test_broker_dispatch_brackets_and_timed_close(db_session, monkeypatch, open_
         db_session.commit()
         return entry.raw_request["timeExit"]
     plan = check(3)
-    assert datetime.fromisoformat(plan["deadline"]) == fill+timedelta(seconds=120)
     assert plan["runner"]["confirmed_target"] == 20038.25
-    check(119)
-    assert not client.close_position_calls
-    assert check(120)["runner_exit_reason"] == "time_limit"
+    if scenario == "legacy":
+        assert datetime.fromisoformat(plan["deadline"]) == fill+timedelta(seconds=120)
+        check(119)
+        assert not client.close_position_calls
+        assert check(120)["runner_exit_reason"] == "time_limit"
+    else:
+        for elapsed in (119, 120, 126, 600):
+            assert datetime.fromisoformat(check(elapsed)["deadline"]) == cutoff
+            assert not client.close_position_calls
+        if scenario in {"take_profit", "initial_stop"}:
+            order_id, price = ("1", 20038.25) if scenario == "take_profit" else ("4", 19978.25)
+            client.positions, client.open_orders = [], []
+            client.trades.append(dict(account_id=9001, contract_id=CONTRACT_ID, order_id=order_id,
+                side="SELL", size=1, price=price, timestamp=fill+timedelta(seconds=900), fees=.61, voided=False))
+            closed = check(901)["runner"]
+            assert closed["stats_status"] == "complete" and closed["exit_reason"] == scenario
+            assert closed["hold_seconds"] == 900 and closed["exit_price"] == price
+            assert not client.close_position_calls
+            return
+        assert check((cutoff-fill).total_seconds())["runner_exit_reason"] == "session_cutoff"
     assert client.close_position_calls == [dict(account_id=9001, contract_id=CONTRACT_ID)]

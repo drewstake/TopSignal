@@ -12,8 +12,8 @@ from .trading_day import TRADING_TZ
 from .topbot_reclaim_review import Review, observe as log_review, writer
 
 REVISION = "qqq_wall_reclaim_v2"
-HOLD_SECONDS = 120
-RESERVE = HOLD_SECONDS + 6
+# Entry spacing and the last-entry buffer are independent of position duration.
+RESERVE = 126
 
 
 def selected(params):
@@ -27,13 +27,21 @@ def equity_window(now):
         return hours[0], hours[1] - EQUITY_CLOSE_LEAD
 
 
-def entry_open(now):
+def session_cutoff(now, hours=None):
     from .topbot_session import runner_window
+    if hours is None:
+        hours = equity_window(now)
+    if not hours:
+        return now
+    _, cutoff = runner_window(now)
+    return min(cutoff, datetime.fromtimestamp(hours[1], timezone.utc))
+
+
+def entry_open(now):
     hours = equity_window(now)
     if not hours:
         return False
-    _, cutoff = runner_window(now)
-    return hours[0] <= now.timestamp() <= min(hours[1], cutoff.timestamp()) - RESERVE
+    return hours[0] <= now.timestamp() <= session_cutoff(now, hours).timestamp() - RESERVE
 
 
 def primary_walls(owner_hash, contract, now):

@@ -32,7 +32,11 @@ def normalize_params(params=None):
     if wall:
         fixed = dict(revision=reclaim.REVISION, imbalance_direction="following", depth_levels=10,
                      persistence_seconds=0, imbalance_threshold=.1, exit_mode="fixed",
-                     entry_contracts=1, fixed_bracket_session=None, hold_seconds=reclaim.HOLD_SECONDS)
+                     entry_contracts=1, fixed_bracket_session=None)
+        # Accept the old fixed value on saved configurations, but never carry
+        # it into new settings. Existing orders retain their own saved plan.
+        if "hold_seconds" in params and params["hold_seconds"] != 120:
+            raise ValueError("Wall reclaim does not support a holding timer")
         if (any(params.get(k, v) != v for k, v in fixed.items())
                 or "entry_imbalance_threshold" in params):
             raise ValueError("Wall reclaim requires one MNQ, ten levels, 10% confirmation and fixed exits")

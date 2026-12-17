@@ -26,6 +26,7 @@ it("separates actual net from overlapping simulations and excludes missing price
   vi.mocked(requestJson).mockResolvedValue(report);
   render(<WallSetupHistory account={7} config={40} />);
   expect(await screen.findByText("Weak imbalance")).toBeTruthy();
+  expect(screen.getByText(/saved stop and target until the session cutoff/)).toBeTruthy();
   expect(screen.getByText("500P · Short")).toBeTruthy();
   expect(screen.getByText("-5.0%")).toBeTruthy();
   expect(screen.getByText("1 / 1")).toBeTruthy();

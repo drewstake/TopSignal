@@ -161,9 +161,9 @@ def test_verified_trade_supersedes_simulation_and_acceptance_is_not_a_fill(db_se
     assert any(r.get("missing_approach") and r.get("actual") for r in rows)
 
 
-def test_short_stop_and_timeout_simulation():
+def test_short_stop_and_session_cutoff_simulation():
     q = dict(bid=20000, ask=20000.5)
-    path = dict(direction=-1, stop=24, target=36, start=0)
+    path = dict(direction=-1, stop=24, target=36, start=0, session_cutoff=1800)
     assert sample(path, .2, q) is None and "entry" not in path
     assert sample(path, .25, q) is None and path["entry"] == 19999.75
     early = path.copy()
@@ -171,8 +171,29 @@ def test_short_stop_and_timeout_simulation():
     assert sample(early, 1.25, dict(bid=20024, ask=20024.25)) == "complete"
     assert early["reason"] == "stop" and early["net"] == -50.72
     assert sample(path, 120, q) is None and "trigger" not in path
-    assert sample(path, 120.25, q) is None and path["reason"] == "time"
-    assert sample(path, 120.5, q) == "complete" and path["net"] == -3.22
+    assert sample(path, 120.25, q) is None and "trigger" not in path
+    assert sample(path, 600, q) is None and "trigger" not in path
+    assert sample(path, 1800, q) is None and path["reason"] == "session_cutoff"
+    assert sample(path, 1800.25, q) == "complete" and path["net"] == -3.22
+
+
+def test_recovery_can_reach_target_after_wait_expires(db_session, monitored, monkeypatch):
+    _, step, _, _, _ = monitored
+    for i, offset in enumerate([7, 0, 2, 2]):
+        step(i*.3, offset, weight=0)
+    for i in range(1, 151):
+        if i % 10 == 0:
+            publish(monkeypatch, NOW+timedelta(seconds=i))
+        step(i+.25, 2)
+    pending, = history(db_session)
+    assert pending["simulation"]["status"] == "pending"
+    assert pending["decision"]["session_cutoff"] == NOW.replace(hour=19, minute=30).timestamp()
+    step(150.6, 39)
+    step(150.9, 39)
+    completed, = history(db_session)
+    sim = completed["simulation"]
+    assert sim["status"] == "complete" and sim["reason"] == "target"
+    assert sim["exit_at"] - sim["entry_at"] > 126 and "hold_seconds" not in sim
 
 
 def test_storage_failure_is_visible_and_does_not_change_signal(monitored, monkeypatch):

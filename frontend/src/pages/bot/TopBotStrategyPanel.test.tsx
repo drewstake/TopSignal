@@ -19,6 +19,14 @@ beforeEach(() => {
   vi.spyOn(botsApi, "getTopBotResearchStatus").mockReturnValue(new Promise(() => {}));
 });
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
+it("describes bracket and safety exits for new wall trades", async () => {
+  render(<TopBotStrategyPanel accountId={123}
+    bot={{ id: 40, strategy_params: { revision: "qqq_wall_reclaim_v2" } } as BotConfig} demoMode={false} />);
+  await screen.findByText("$23.56");
+  expect(screen.getByText(/until the stop or target fills, unless a risk rule or the session cutoff/)).toBeTruthy();
+  expect(screen.queryByText(/120 seconds after the fill/)).toBeNull();
+  expect(screen.getByText(/New entries stop 126 seconds before the cutoff/)).toBeTruthy();
+});
 it.each([true, false])("shows the server-resolved exit policy for new entries (fixed=%s)", async fixed => {
   vi.mocked(botsApi.getTopBotStatistics).mockResolvedValue({ ...stats, exit_settings: { ...stats.exit_settings!, future_entries: fixed ? fixedFuture : trailingFuture } });
   render(<TopBotStrategyPanel accountId={123}
