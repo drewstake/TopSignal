@@ -37,8 +37,8 @@ experiment and its validation cohort are independent of this study.
   differ from the worker. Its counts and controls form a separate sample.
 
 When QQQ wall reclaim v2 is selected, the worker and the independent study
-keep the 30-second imbalance reference series. The wall's instantaneous
-confirmation uses its own ten-level book. Wall trades have a separate version
+keep the 30-second imbalance reference series. Wall entries follow the price
+reclaim and record ten-level imbalance for review only. Wall trades have a separate version
 label and do not assign a direction or version to imbalance episodes. Use
 [Wall reclaim history](topbot-wall-reclaim.md#wall-reclaim-history) for their
 actual dispositions and the skipped wall setups.

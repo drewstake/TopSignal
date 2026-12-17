@@ -48,7 +48,7 @@ def history(db, *scope, now=NOW+timedelta(minutes=5)):
 
 
 @pytest.mark.parametrize("distances,reason", [
-    ([6, 4, -6], "left_band"), ([6, 0, 2], "weak_imbalance"),
+    ([6, 4, -6], "left_band"),
     ([6, 0, 3], "wide_spread"), ([6, 4, 1], "Book reset"),
     ([6, 4, 0], "QQQ walls unavailable"), ([6, 0, 2], "level_used"),
 ])
@@ -62,7 +62,7 @@ def test_persistent_skip_reasons_and_scope(db_session, monitored, monkeypatch, d
             from app.services.qqq_collector import collector
             monkeypatch.setattr(collector, "problem", "failed refresh")
         step(.3*(i+1), distance, gap=i == 2 and reason == "Book reset",
-             weight=0 if reason == "weak_imbalance" else 1, spread=1.5 if reason == "wide_spread" else .5)
+             spread=1.5 if reason == "wide_spread" else .5)
     assert detector.signal is None
     assert log.writer.close()
     row, = history(db_session)
@@ -80,18 +80,18 @@ def test_reservation_is_observation_only_and_tracks_executable_prices(db_session
     detector, step, wakes, _, _ = monitored
     for i, offset in enumerate([7, 0, 2, 2, 7, 0, 2, 2, 39, 38]):
         step(i*.3, offset, weight=0 if i == 2 else 1)
-    assert wakes == [True] and not detector.used and not detector.signal
+    assert wakes == [True] and detector.used == {"C:500"} and not detector.signal
     assert detector.until == pytest.approx(NOW.timestamp()+126.6, abs=.001, rel=0)
-    reserved, weak = history(db_session)
-    assert weak["reason"] == "weak_imbalance" and reserved["reason"] == "reservation"
-    assert weak["decision"]["quote"]["imbalance"] == 0
-    assert weak["touch"]["setup"]["touch"] == NOW.timestamp()+.3
-    for row in (weak, reserved):
+    reserved, first = history(db_session)
+    assert first["decision"]["reason"] == "confirmed" and reserved["reason"] == "reservation"
+    assert first["decision"]["quote"]["imbalance"] == 0
+    assert first["touch"]["setup"]["touch"] == NOW.timestamp()+.3
+    for row in (first, reserved):
         sim = row["simulation"]
         assert sim["reason"] == "target" and sim["entry"] == 20002.5 and sim["exit"] == 20037.5
         assert sim["net"] == 68.78 and sim["mfe"] == 36.25
         assert "actual" not in row
-    assert weak["simulation"]["mae"] == -2.75
+    assert first["simulation"]["mae"] == -2.75
     assert reserved["simulation"]["mae"] == -.75
 
 

@@ -1,4 +1,4 @@
-"""First confirmed MNQ reclaim of each published QQQ 0DTE primary wall.
+"""First MNQ price reclaim of each published QQQ 0DTE primary wall.
 
 Only the worker registers a detector. Book callbacks are in-memory only and
 run under the existing depth lock. The worker commits reservations before
@@ -101,7 +101,8 @@ def approach(previous, mid, at):
         if choices:
             _, wall, key = min(choices)
             return dict(side=key[0], strike=key[1], price=wall, publication=published,
-                        approach=at, direction=1 if prior > wall else -1, touch=None)
+                        approach=at, direction=1 if prior > wall else -1, touch=None,
+                        imbalance_required=False)
 
 
 def advance(s, mid, view, at):
@@ -216,9 +217,6 @@ class Detector:
         if key in self.used:
             self.reason = "Level already used today"
             reason = "level_used"
-        elif s["direction"] * quote["imbalance"] < .10:
-            self.reason = "First reclaim lacked depth confirmation"
-            reason = "weak_imbalance"
         else:
             self.used.add(key)
             self.reason = "First confirmed reclaim"
@@ -238,8 +236,7 @@ class Detector:
         if not q or not view or (s["side"], s["strike"]) not in view[1]:
             return None
         mid = (q["bid"] + q["ask"]) / 2
-        if (q["ask"]-q["bid"] > 1 or not 2 <= s["direction"] * (mid-s["price"]) <= 5
-                or q["imbalance"] * s["direction"] < .10):
+        if q["ask"]-q["bid"] > 1 or not 2 <= s["direction"] * (mid-s["price"]) <= 5:
             return None
         return q
 

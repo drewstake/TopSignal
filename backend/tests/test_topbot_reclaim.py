@@ -34,7 +34,7 @@ def tick(detector, book, now, offset, weight=1, *, spread=.5, gap=False):
     mid = 20000 + offset
     book.bids = {mid-spread/2-i*.25: 10+weight for i in range(10)}
     book.asks = {mid+spread/2+i*.25: 10-weight for i in range(10)}
-    book.asks[mid+10] = 50000  # far levels must not affect confirmation
+    book.asks[mid+10] = 50000  # far levels must not affect the measured imbalance
     book.last_at = book.oldest_bbo_at = now
     book.connected = True
     detector.observe(book, now, discontinuity=gap)
@@ -78,7 +78,8 @@ def test_pending_archive_preserves_touch_and_original_clock(monkeypatch):
         assert c.committed is new and c.archiving is None
         now = NOW+timedelta(seconds=.9)
         assert wall.primary_walls(c.owner, CONTRACT_ID, now)[0] == new["available"]
-        tick(detector, book, now, 2)
+        tick(detector, book, now, 2, weight=0)
+        assert detector.signal["imbalance"] == 0
         assert detector.signal["reclaim"]["publication"] == old["available"]
         assert detector.signal["reclaim"]["price"] == 20000
 
@@ -183,9 +184,14 @@ def test_freeze_first_level_commit_before_release_and_never_reuse(monkeypatch, d
     assert tomorrow.signal
 
 
-def test_weak_first_reading_reserves_interval_without_waiting_for_strength(monkeypatch):
-    book, detector, wakes = approach(monkeypatch, fake_run(), weight=0)
-    assert wakes == [1] and not detector.used and not detector.signal
+@pytest.mark.parametrize("direction,side", [(1, "BUY"), (-1, "SELL")])
+@pytest.mark.parametrize("weight", [0, .3, -3])
+def test_price_reclaim_trades_once_and_records_imbalance(monkeypatch, direction, side, weight):
+    book, detector, wakes = approach(monkeypatch, fake_run(), direction=direction, weight=weight)
+    assert wakes == [1] and detector.used == {"C:500"}
+    assert detector.signal["imbalance"] == pytest.approx(direction*weight/10)
+    assert detector.signal["reclaim"]["imbalance_required"] is False
+    assert strategy.qualifying_action(detector.signal, PARAMS) == side
     assert detector.until == pytest.approx(NOW.timestamp()+126.9, abs=.001, rel=0)
     for i, offset in enumerate([2, 6, 3, 0, 2]):
         tick(detector, book, NOW+timedelta(seconds=1.3+i*.3), offset)
@@ -193,7 +199,7 @@ def test_weak_first_reading_reserves_interval_without_waiting_for_strength(monke
 
 
 @pytest.mark.parametrize("fault", ["stale", "owner", "delivery", "storage", "expired", "strike", "gap",
-                                   "band", "wide", "late", "partial", "stale_book", "old_quote", "changed_side"])
+                                   "band", "wide", "late", "partial", "stale_book", "old_quote", "shallow"])
 def test_cannot_enter_invalid_or_discontinuous_setup(monkeypatch, fault):
     data = publish(monkeypatch)
     detector = wall.Detector(USER_A, CONTRACT_ID, 1, {}, lambda: None)
@@ -215,7 +221,7 @@ def test_cannot_enter_invalid_or_discontinuous_setup(monkeypatch, fault):
         elif fault == "old_quote": book.oldest_bbo_at -= timedelta(seconds=3)
         else: book.last_at -= timedelta(seconds=3)
         detector.observe(book, NOW+timedelta(seconds=.75))
-    tick(detector, book, NOW+timedelta(seconds=1), 2, -1 if fault == "changed_side" else 1,
+    tick(detector, book, NOW+timedelta(seconds=1), 1.875 if fault == "shallow" else 2,
          gap=fault == "gap", spread=1.5 if fault == "wide" else .5)
     assert not detector.signal
 
@@ -292,7 +298,7 @@ def test_wall_settings_survive_start_on_another_delivery(db_session, monkeypatch
     assert restarted.max_daily_loss == 500 and restarted.order_size == restarted.max_contracts == 1
 
 
-@pytest.mark.parametrize("scenario", ["weaken", "session", "legacy", "take_profit", "initial_stop"])
+@pytest.mark.parametrize("scenario", ["weaken", "incomplete", "session", "legacy", "take_profit", "initial_stop"])
 def test_broker_dispatch_brackets_and_session_close(db_session, monkeypatch, open_exchange_session, scenario):
     armed, client, token, _ = _arm_dom(db_session, monkeypatch)
     config = armed.config
@@ -301,29 +307,40 @@ def test_broker_dispatch_brackets_and_session_close(db_session, monkeypatch, ope
     db_session.commit()
     now = datetime.now(timezone.utc)
     monkeypatch.setattr(wall, "equity_window", lambda dt: (now.timestamp()-3600, now.timestamp()+3600))
-    book, detector, _ = approach(monkeypatch, armed.run, now-timedelta(seconds=1))
+    book, detector, _ = approach(monkeypatch, armed.run, now-timedelta(seconds=1),
+                                 weight=0 if scenario == "weaken" else 1)
     ticket = wall.checkpoint(armed.run, config, lambda: None, now)
     db_session.commit()
     wall.release(ticket)
     assert detector.released
-    if scenario == "weaken":
+    if scenario in ("weaken", "incomplete"):
         from app.services import topbot_audit
         original = topbot_audit.client_for
         def weaken_before_dispatch(*args, **kwargs):
             if kwargs.get("entry_check"):
-                book.bids = {price: 1 for price in book.bids}
+                if scenario == "incomplete":
+                    book.bids.pop(min(book.bids))
+                else:
+                    book.bids = {price: 1 for price in book.bids}
             return original(*args, **kwargs)
         monkeypatch.setattr(topbot_audit, "client_for", weaken_before_dispatch)
     result = bot_service.evaluate_bot_config(db_session, user_id=USER_A, config=config, account=None,
         client=client, run=armed.run, dry_run=False, confirm_live_order_routing=True, worker_lease_token=token)
     entry = result.order_attempt
     assert entry, [(e.code, e.message) for e in result.risk_events]
-    if scenario == "weaken":
+    if scenario == "incomplete":
         assert entry.status == "blocked" and not client.place_order_calls
         assert "depth_unavailable" in entry.raw_request["entryEvidence"]["dispatch"]["failed_checks"]
         return
     assert entry.status == "submitted", [(e.code, e.message) for e in result.risk_events]
     assert entry.side == "BUY" and entry.size == 1
+    if scenario == "weaken":
+        evidence = entry.raw_request["entryEvidence"]
+        assert evidence["recheck"]["required_imbalance"] is None
+        for stage in ("signal", "recheck", "pre_submit"):
+            assert evidence[stage]["imbalance"] == 0
+        assert evidence["dispatch"]["imbalance"] == pytest.approx(-9/11)
+        assert evidence["dispatch"]["failed_checks"] == []
     call, = client.place_order_calls
     assert call["stop_loss_bracket"] == {"ticks": 96, "type": 4}
     assert call["take_profit_bracket"] == {"ticks": 144, "type": 1}

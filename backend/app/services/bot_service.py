@@ -11545,7 +11545,8 @@ def evaluate_risk_gates(
                 "reason": depth.get("reason"), "episode_at": depth.get("episode_at"),
                 "signal_episode_at": signal_depth.get("episode_at"), "imbalance": depth.get("imbalance"),
                 "persistence_seconds": depth.get("persistence_seconds"),
-                "required_imbalance": params["imbalance_threshold"], "required_persistence_seconds": params["persistence_seconds"],
+                "required_imbalance": None if reclaim.selected(params) else params["imbalance_threshold"],
+                "required_persistence_seconds": params["persistence_seconds"],
                 "bid": depth.get("bid"), "ask": depth.get("ask"), "evidence": depth.get("evidence"),
                 "failed_checks": failed_checks, "phase": "final" if perform_live_preflight else "initial",
             }}

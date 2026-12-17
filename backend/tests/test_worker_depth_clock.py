@@ -79,3 +79,46 @@ def test_worker_checks_depth_after_io_and_preserves_entry_gates(
         # The same qualifying episode must not produce another evaluation.
         assert runtime._process_run(**arguments)['evaluated'] is False
         assert evaluations == [side]
+
+
+def test_neutral_wall_reclaim_wakes_worker_once_between_candles(session_factory, monkeypatch):
+    from app.services import topbot_reclaim as reclaim
+
+    now = datetime(2026, 12, 17, 15, 12, 35, tzinfo=timezone.utc)
+    _seed_run(session_factory, started_at=now - timedelta(minutes=30))
+    params = topbot_strategy.normalize_params(dict(revision=reclaim.REVISION,
+        initial_stop_points=50, take_profit_points=70))
+    with session_factory() as db:
+        config = db.get(BotConfig, 1)
+        config.strategy_type = 'topbot_adaptive'
+        config.strategy_params = params
+        db.commit()
+
+    depth = dict(ready=True, episode_at=now.isoformat(), persistence_seconds=0, imbalance=0,
+                 bid_levels=10, ask_levels=10, bid=27390, ask=27390.75,
+                 reclaim=dict(direction=-1, price=27392.75, strike=660, side="C"))
+    monkeypatch.setattr(reclaim, 'checkpoint', lambda *args: None)
+    monkeypatch.setattr(reclaim, 'snapshot', lambda *args: depth)
+    monkeypatch.setattr(topbot_depth.feed, 'ensure', lambda *args, **kw: None)
+    monkeypatch.setattr(worker, '_evaluation_is_due', lambda *args, **kw: False)
+    monkeypatch.setattr(market_archive, 'prepare_decision', lambda result: None)
+    monkeypatch.setattr(forward_results, 'prepare_committed_record', lambda result: None)
+    monkeypatch.setattr(topbot_audit, 'record', lambda *args, **kw: None)
+    runtime = _runtime(session_factory)
+    monkeypatch.setattr(runtime, '_client_for_user', lambda owner: object())
+    actions = []
+
+    def evaluate(db, **kwargs):
+        signal = topbot_strategy.evaluate([], strategy_params=kwargs['config'].strategy_params,
+                                          observation=depth, now=now)
+        actions.append(signal.action)
+        assert signal.raw_payload["protective_stop_ticks"] == 200
+        assert signal.raw_payload["take_profit_ticks"] == 280
+        return SimpleNamespace(run=kwargs['run'], risk_events=[], status='dry_run_attempt')
+
+    monkeypatch.setattr(worker, 'evaluate_bot_config', evaluate)
+    arguments = dict(run_id=1, now=now, startup_recovery=False,
+                     blocked_accounts=set(), probe_provider=False, probed_users=set())
+    assert runtime._process_run(**arguments)['evaluated']
+    assert not runtime._process_run(**arguments)['evaluated']
+    assert actions == ['SELL']

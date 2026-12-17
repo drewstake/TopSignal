@@ -5,15 +5,17 @@ import type { BotConfig } from "../../lib/types";
 import { botsApi } from "../../lib/api";
 import { OrderflowSettings } from "./OrderflowSettings";
 
-it("shows the wall rule, locks one MNQ and confirmation, and keeps the fixed exits editable", () => {
+it("shows imbalance as observation only for wall reclaims and keeps the fixed exits editable", () => {
   const bot = { id: 40, order_size: 1, max_daily_loss: 500, updated_at: "2026-12-16T12:00:00Z",
     strategy_params: { revision: "qqq_wall_reclaim_v2", initial_stop_points: 24, take_profit_points: 36,
-      persistence_seconds: 0, exit_mode: "fixed" } } as BotConfig;
+      imbalance_threshold: .1, persistence_seconds: 0, exit_mode: "fixed" } } as BotConfig;
   const view = render(<OrderflowSettings bot={bot} onChanged={vi.fn()} />);
   expect(screen.getByText("QQQ wall reclaim v2")).toBeTruthy();
   expect(screen.queryByText(/seconds to qualify/)).toBeNull();
   expect(screen.getByLabelText<HTMLInputElement>(/Contracts/).disabled).toBe(true);
-  expect(screen.getByLabelText<HTMLInputElement>(/Minimum entry/).disabled).toBe(true);
+  expect(screen.getByText(/records imbalance.*for review only/)).toBeTruthy();
+  expect(screen.queryByLabelText(/Minimum entry/)).toBeNull();
+  expect(screen.queryByText(/checks the entry imbalance|10%/)).toBeNull();
   expect(screen.getByLabelText<HTMLInputElement>(/Stop-loss/).value).toBe("24");
   expect(screen.getByLabelText<HTMLInputElement>(/Take-profit/).value).toBe("36");
   expect(screen.getByLabelText<HTMLInputElement>(/Take-profit/).disabled).toBe(false);

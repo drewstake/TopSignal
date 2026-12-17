@@ -30,6 +30,8 @@ def normalize_params(params=None):
     result = dict(DEFAULTS)
     wall = reclaim.selected(params)
     if wall:
+        # Keep the saved 10% threshold for the independent imbalance series.
+        # Wall entries take their direction from the price reclaim.
         fixed = dict(revision=reclaim.REVISION, imbalance_direction="following", depth_levels=10,
                      persistence_seconds=0, imbalance_threshold=.1, exit_mode="fixed",
                      entry_contracts=1, fixed_bracket_session=None)
@@ -39,7 +41,7 @@ def normalize_params(params=None):
             raise ValueError("Wall reclaim does not support a holding timer")
         if (any(params.get(k, v) != v for k, v in fixed.items())
                 or "entry_imbalance_threshold" in params):
-            raise ValueError("Wall reclaim requires one MNQ, ten levels, 10% confirmation and fixed exits")
+            raise ValueError("Wall reclaim uses one MNQ, ten levels and fixed exits with no entry imbalance setting")
         params = {"initial_stop_points": 24, "take_profit_points": 36, **params, **fixed}
         result.update(fixed)
     direction = (params or {}).get("imbalance_direction", "contrarian")
@@ -134,7 +136,7 @@ def qualifying_action(observation, params):
         setup = observation.get("reclaim") or {}
         direction = setup.get("direction")
         if (not observation.get("ready") or not observation.get("episode_at")
-                or direction not in (-1, 1) or direction * imbalance < .1
+                or direction not in (-1, 1)
                 or not math.isfinite(imbalance) or abs(imbalance) > 1
                 or observation.get("bid_levels") != 10 or observation.get("ask_levels") != 10
                 or not 0 < observation["ask"] - observation["bid"] <= 1
@@ -222,11 +224,11 @@ def evaluate(candles, *, strategy_params=None, owner=None, contract_id=None, obs
         target = params.get("take_profit_points", 25)
         payload.update(take_profit_ticks=int(target * 4), take_profit=price + sign * target,
                        fixed_bracket_session=params["fixed_bracket_session"])
-    direction = params.get("imbalance_direction", "contrarian")
-    payload["imbalance_direction"] = direction
     if reclaim.selected(params):
         setup = observation["reclaim"]
         return SignalResult(action, f"QQQ {setup['strike']:g}{setup['side']} reclaim at {setup['price']:g} · {action}",
                             at, price, payload)
+    direction = params.get("imbalance_direction", "contrarian")
+    payload["imbalance_direction"] = direction
     return SignalResult(action, f"{direction.capitalize()} {action}: {observation['bid_total']:g} bid / {observation['ask_total']:g} ask contracts",
                         at, price, payload)

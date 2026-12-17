@@ -916,8 +916,8 @@ class BotWorkerRuntime:
             # existing candle cadence rather than writing depth ticks to SQL.
             evaluation_due = evaluation_due or bool(depth.get("ready") and depth.get("episode_at")
                 and depth["episode_at"] != last_dom_episode
-                and abs(depth.get("imbalance", 0)) >= dom_params.get("imbalance_threshold", .1)
-                and depth.get("persistence_seconds", 0) >= dom_params.get("persistence_seconds", 30))
+                and (wall or (abs(depth.get("imbalance", 0)) >= dom_params.get("imbalance_threshold", .1)
+                              and depth.get("persistence_seconds", 0) >= dom_params.get("persistence_seconds", 30))))
         if not evaluation_due:
             route(ticket, "already_evaluated")
             return {"evaluated": False, "provider_ok": provider_ok}
@@ -984,7 +984,8 @@ class BotWorkerRuntime:
                     else:
                         state["worker_last_scheduled_close_at"] = scheduled_close.isoformat()
                         state["phase"] = "instrument_wait" if state.get("instrument_pause") else "idle"
-                        if dom_run and depth.get("episode_at") and depth.get("persistence_seconds", 0) >= dom_params.get("persistence_seconds", 30):
+                        if dom_run and depth.get("episode_at") and (
+                                wall or depth.get("persistence_seconds", 0) >= dom_params.get("persistence_seconds", 30)):
                             state["dom_episode_evaluated"] = depth["episode_at"]
                     result.run.raw_state = state
                 committed_context = {

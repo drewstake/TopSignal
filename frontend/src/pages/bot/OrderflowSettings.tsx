@@ -60,7 +60,7 @@ export function OrderflowSettings({ bot, onChanged }: { bot: BotConfig; onChange
         expected_updated_at: draft.expected_updated_at, contracts: Number(draft.contracts),
         daily_loss_limit: Number(draft.daily_loss_limit), daily_profit_target: Number(draft.daily_profit_target),
         take_profit_points: Number(draft.take_profit_points), stop_loss_points: Number(draft.stop_loss_points),
-        ...(draft.entry_imbalance_pct === values(current).entry_imbalance_pct ? {} : { entry_imbalance_threshold: Number(draft.entry_imbalance_pct) / 100 }),
+        ...(reclaim || draft.entry_imbalance_pct === values(current).entry_imbalance_pct ? {} : { entry_imbalance_threshold: Number(draft.entry_imbalance_pct) / 100 }),
       });
       setSaved(result);
       setDraft(null);
@@ -75,8 +75,8 @@ export function OrderflowSettings({ bot, onChanged }: { bot: BotConfig; onChange
     <h2 id="orderflow-title" className="text-base font-semibold">{reclaim ? "QQQ wall reclaim v2" : "Orderflow Imbalance"}</h2>
     {reclaim ? <>
       <p className="topbot-muted">TopBot watches the strongest same-day QQQ call and put levels. Once MNQ comes within 5 points, it has 30 seconds to touch the level and recover 2 points without leaving that band.</p>
-      <p className="topbot-muted">A bounce from above needs at least +10% bid imbalance to go long. A rejection from below needs −10% or stronger ask imbalance to go short. TopBot uses the nearest 10 levels per side and requires a spread of 1 point or less.</p>
-      <p className="topbot-muted">Only the first confirmed reclaim per strike and option type each day qualifies. The 126-second wait after each candidate applies only to new entries.</p>
+      <p className="topbot-muted">A bounce from above signals a long. A rejection from below signals a short. The spread must be 1 point or less. TopBot records imbalance across the nearest 10 levels per side for review only.</p>
+      <p className="topbot-muted">Only the first qualifying reclaim per strike and option type each day can trigger a trade. The 126-second wait after each candidate applies only to new entries.</p>
     </> : <p className="topbot-muted">{current.strategy_params.imbalance_direction === "following" ? "Bid-heavy → long · Ask-heavy → short" : "Bid-heavy → short · Ask-heavy → long"}
       {" · "}{timerPercent}% imbalance for {current.strategy_params.persistence_seconds ?? 30} seconds to qualify</p>}
     <div className="my-3">
@@ -99,12 +99,12 @@ export function OrderflowSettings({ bot, onChanged }: { bot: BotConfig; onChange
           <input type="number" required disabled={busy || rollBusy || (reclaim && key === "contracts")} min={step} step={step} max={key === "contracts" ? 2 : undefined}
             value={form[key]} onChange={e => { setDraft({ ...form, [key]: e.target.value }); setMessage(""); }} />
         </label>)}
-        <label>Minimum entry imbalance (%)
-          <input type="number" required disabled={busy || rollBusy || reclaim} min={timerPercent} max={90} step="any"
+        {!reclaim && <label>Minimum entry imbalance (%)
+          <input type="number" required disabled={busy || rollBusy} min={timerPercent} max={90} step="any"
             value={form.entry_imbalance_pct} onChange={e => { setDraft({ ...form, entry_imbalance_pct: e.target.value }); setMessage(""); }} />
-        </label>
+        </label>}
       </div>
-      <p className="topbot-muted">TopBot checks the entry imbalance when it signals and again before sending the order. Size and bracket apply to new entries. Daily limits apply to this practice account’s current trading session.</p>
+      <p className="topbot-muted">{!reclaim && "TopBot checks the entry imbalance when it signals and again before sending the order. "}Size and bracket apply to new entries. Daily limits apply to this practice account’s current trading session.</p>
       {current.strategy_params.exit_mode !== "fixed" && <p className="text-app-warning">
         Saving any change selects a fixed stop and take-profit for future entries across sessions. Open trades keep their saved exits.
       </p>}
