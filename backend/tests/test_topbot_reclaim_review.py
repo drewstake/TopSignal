@@ -95,6 +95,25 @@ def test_reservation_is_observation_only_and_tracks_executable_prices(db_session
     assert reserved["simulation"]["mae"] == -.75
 
 
+def test_wait_expiry_finishes_only_the_observed_approach(db_session, monitored):
+    detector, step, wakes, _, _ = monitored
+    detector.day = NOW.astimezone(wall.TRADING_TZ).date().isoformat()
+    detector.until = NOW.timestamp()+.9
+    for i, offset in enumerate([7, 4, 0, 1, 2, 2, 39, 39]):
+        step(i*.3, offset)
+    row, = history(db_session)
+    assert row["approach"]["reserved"] and row["reason"] == "reservation"
+    assert row["simulation"]["reason"] == "target"
+    assert detector.review.previous is detector.review.setup is None
+    assert not wakes and not detector.signal and not detector.used
+    assert detector.until == NOW.timestamp()+.9
+    # A distinct subsequent approach remains eligible for the first trade.
+    step(2.4, 0)
+    step(2.7, 2)
+    assert wakes == [True] and detector.signal and detector.used == {"C:500"}
+    assert len(history(db_session)) == 2
+
+
 def test_routing_reason_and_interrupted_outcome(db_session, monitored):
     _, step, _, run, config = monitored
     for i, offset in enumerate([7, 0, 2]):

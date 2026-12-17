@@ -106,17 +106,17 @@ class Review:
         # Observe approaches suppressed by the reservation separately. Never
         # touch the strategy's approach, first-attempt set, signal or timer.
         from .topbot_reclaim import approach, advance
-        if not active or not quote or not view:
+        if not quote or not view:
             if self.setup:
-                reason = "reservation_ended" if not active else "inputs_unavailable"
+                reason = "worker_inactive" if not self.in_window else "inputs_unavailable"
                 self.record("decision", self.setup, at, quote, reason, book, reserved=True)
             self.previous = self.setup = None
             return
         mid = (quote["bid"] + quote["ask"])/2
-        if not self.setup:
+        if active and not self.setup:
             self.setup = approach(self.previous, mid, at)
             self.record("approach", self.setup, at, quote, book=book, reserved=True)
-        self.previous = mid, view
+        self.previous = (mid, view) if active else None
         if self.setup:
             result = advance(self.setup, mid, view, at)
             if result == "touch":

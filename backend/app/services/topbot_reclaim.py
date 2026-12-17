@@ -157,10 +157,12 @@ class Detector:
             if self.signal and not self.valid(book, now):
                 self.reset("Reclaim expired", at)
             return
-        if self.review and (self.review.previous or self.review.setup):
-            log_review(self.review, "reserved", at, None, None, book, False)
         quote = top_ten(book, now)
         view = primary_walls(self.owner_hash, self.contract, now)
+        if self.review and (self.review.previous or self.review.setup):
+            # Finish a suppressed approach on its original 30-second clock.
+            # Never seed a tradable approach from the observer's history.
+            log_review(self.review, "reserved", at, quote, view, book, False)
         fault = "MNQ depth unavailable" if not quote else "QQQ walls unavailable" if not view else None
         log_review(self.review, "availability", at, fault)
         if not quote or not view:
