@@ -3,6 +3,7 @@ from collections import deque
 import math
 
 from .qqq_chain import match_quote, prefix
+from .qqq_health import snapshots
 from .webull_tape import quotes
 
 
@@ -18,7 +19,8 @@ class PriorityRotation:
         self.wide_credit = 0.
         self.passes = 0
         self.hot_at = self.started = self.previous = None
-        self.interval = 60/270
+        self.nominal_interval = 60/snapshots.target
+        self.interval = self.nominal_interval
         self.duration = None
         self.last_center = None
         self.wide_count = 0
@@ -75,8 +77,14 @@ class PriorityRotation:
         aging = sum(bool(r and r.quoted and 7 <= wall_time-r.quoted <= 15) for r, _ in front.values())
         target = 7 if aging >= .1*len(front) else 8
         hot_rate = 1/1.8 if core else 0.
-        needed = (math.ceil((len(front)-len(core))/20)/target + hot_rate)*self.interval
-        self.wide_credit = min(2., self.wide_credit+min(.5, max(.25, 1-needed)))
+        batches = math.ceil((len(front)-len(core))/20)
+        needed = (batches/target + hot_rate)*self.interval
+        # A large expiry can take over 15 s with a fixed quarter for later
+        # dates. Size the reserve against a ten-second pass at nominal capacity.
+        # Keep at least one in eight starts for the fair rotation even then.
+        spare = 1 - (batches/10 + hot_rate)*self.nominal_interval
+        reserve = min(.25, max(.125, spare))
+        self.wide_credit = min(2., self.wide_credit+min(.5, max(reserve, 1-needed)))
         codes = []
         if self.wide_credit >= 1 and (not urgent or self.wide_credit >= 1.5):
             codes = self._later(state, now, 20)

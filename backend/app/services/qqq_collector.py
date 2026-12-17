@@ -55,6 +55,16 @@ class CoverageUnavailable(FeedError):
     """A valuation miss does not imply a transport outage."""
 
 
+def publication_time(state, valued):
+    """Check the exact timestamp going into the archive, including single-date sweeps."""
+    available = time.time()
+    if not state.start <= available < state.end:
+        raise PairUnavailable("session_boundary")
+    if available < valued:
+        raise PairUnavailable("clock")
+    return available
+
+
 def credential(status):
     # Provisioned separately under the protected runtime ACL. The encrypted
     # binding prevents routing one person's market data to another recorder.
@@ -354,6 +364,8 @@ class Collector:
             self.delivery = contract
             if abs(spot.at-future.at) > 1.5:
                 raise PairUnavailable("synchronization")
+            if not trading(spot.at) or not trading(future.at):
+                raise PairUnavailable("session_boundary")
             return spot, contract, future
         except RecorderDelay as exc:
             raise PairUnavailable(str(exc)) from None
@@ -379,6 +391,8 @@ class Collector:
             raise pair
         spot, contract, future = pair
         at = time.time()
+        if not trading(at):
+            raise PairUnavailable("session_boundary")
         if at-min(spot.at, future.at) > 7:
             # A slow chain can outlive the scheduled pair. Read both clocks
             # again locally, without another Public request or a delivery change.
@@ -386,6 +400,8 @@ class Collector:
             if contract != delivery:
                 raise PairUnavailable("delivery")
             at = time.time()
+            if not trading(at):
+                raise PairUnavailable("session_boundary")
             if at-min(spot.at, future.at) > 7:
                 raise PairUnavailable("expired_during_sweep")
             health.recoveries["expired_during_sweep"] += 1
@@ -406,8 +422,12 @@ class Collector:
                 # local-only retry. Do not add another read or a Public call.
                 raise
             reason = exc.phase
-            if reason not in {"recorder", "recorder_publication", "recorder_quality", "recorder_sample",
-                              "recorder_provider_age", "recorder_spread", "midpoint", "synchronization"}:
+            # At the open, the most recent independent sample can predate
+            # the session. Retry it once, but never retry beyond the close.
+            if not trading(time.time()) or reason not in {
+                "recorder", "recorder_publication", "recorder_quality", "recorder_sample",
+                "recorder_provider_age", "recorder_spread", "midpoint", "synchronization", "session_boundary",
+            }:
                 raise
         # A failure around t+5s often needs the publication just after t+10s.
         # Bound this one retry, letting the regular cycle absorb a short overrun.
@@ -421,6 +441,8 @@ class Collector:
             wait = .35
         delivery = self.delivery
         await asyncio.sleep(min(wait, remaining))
+        if not trading(time.time()):
+            raise PairUnavailable("session_boundary")
         retry = await self.read_pair(status, root, client)
         if delivery and delivery != retry[1]:
             raise PairUnavailable("delivery")
@@ -500,9 +522,9 @@ class Collector:
             dates, chains = await asyncio.to_thread(state.merge, days, batch, at)
             data = await asyncio.to_thread(build, dates, chains, spot, contract, future, ratio, at,
                                            self.wide_intelligence, partition="wide")
-            if contract != self.delivery or not state.start <= time.time() < state.end:
-                raise FeedError("Delivery or session changed during the full refresh")
-            data.update(available=time.time(), duration=round(time.monotonic()-start, 3),
+            if contract != self.delivery:
+                raise FeedError("Delivery changed during the full refresh")
+            data.update(available=publication_time(state, at), duration=round(time.monotonic()-start, 3),
                         repairs=batch.repairs, spot_source=source, public_front_ms=front_ms, partition="wide")
             health.wide = dict(available=data["available"], duration=data["duration"],
                                received=len(chains), expected=data["available_expirations"],
@@ -557,9 +579,9 @@ class Collector:
             dates, chains = await asyncio.to_thread(state.merge, days, front, at, same_day=True, inputs=inputs)
             data = await asyncio.to_thread(build, dates, chains, spot, contract, future, ratio, at,
                                            self.intelligence, partition="front")
-            if contract != self.delivery or not trading(time.time()):
+            if contract != self.delivery:
                 raise PairUnavailable("delivery")
-            data.update(available=time.time(), duration=round(time.monotonic()-start-delay, 3),
+            data.update(available=publication_time(state, at), duration=round(time.monotonic()-start-delay, 3),
                         cycle_seconds=round(time.monotonic()-start, 3),
                         repairs=front.repairs, spot_source=self.spot_source,
                         public_front_ms=front_ms, partition="front")
@@ -631,7 +653,7 @@ class Collector:
             data = await asyncio.to_thread(build, dates, chains, spot, contract, future, ratio, at,
                                            self.intelligence)
             front_ms = client.front_ms if days and days[0] in public else None
-            data.update(available=time.time(), duration=round(time.monotonic()-start, 3),
+            data.update(available=publication_time(state, at), duration=round(time.monotonic()-start, 3),
                         repairs=client.repairs if public else 0, spot_source=self.spot_source,
                         public_front_ms=front_ms)
             self.complete += int("all" in data["scopes"])

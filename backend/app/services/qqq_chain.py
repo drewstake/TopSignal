@@ -90,6 +90,8 @@ class Book:
         self.front = set()
         self.walls = ()
         self.pending = {}
+        self.volume_base = {"public": {}, "webull": {}}
+        self.unread_volume = {}
         self.polled = {}
         self.core = ()
         self.anchor = None
@@ -126,22 +128,38 @@ class Book:
                 if not old and code in self.polled and (row.traded or 0) <= self.polled[code]:
                     continue
                 since, score = self.pending.get(code, (at, 0))
+                # Many small fills can exhaust a tick window without a large
+                # single jump. Keep a separate baseline for each feed until a
+                # successful poll. The same activity can appear on both feeds.
+                if code in self.polled and row.volume is not None:
+                    base = old.volume if old and old.volume is not None else row.volume
+                    first = self.volume_base[source].setdefault(code, base)
+                    self.unread_volume[code] = max(self.unread_volume.get(code, 0), row.volume-first)
                 self.pending[code] = (since, max(score, change, 1))
 
     def consumed(self, code, at):
         with self.lock:
             self.polled[code] = at
             self.pending.pop(code, None)
+            self.unread_volume.pop(code, None)
+            for values in self.volume_base.values():
+                values.pop(code, None)
 
     def select(self, count, exclude, now, *, burst=False):
         with self.lock:
             candidates = self.pending.copy()
+            if burst:
+                volume = self.unread_volume.copy()
         available = [k for k in candidates if k not in exclude]
         if burst:
-            # Largest increases first. Aging gives smaller bursts a turn.
+            # Leave most slots for fresh bursts and long waits. A cumulative
+            # increase of 600 contracts could fill half the 1,200-print window.
+            steady = [k for k in available if volume.get(k, 0) >= 600]
+            urgent = sorted(steady, key=volume.get, reverse=True)[:min(3, count)]
             available.sort(key=lambda k: candidates[k][1]+(now-candidates[k][0])/5, reverse=True)
-        else:
-            available.sort(key=lambda k: candidates[k][0])
+            other = [k for k in available[:count] if k not in urgent]
+            return urgent + other[:count-len(urgent)]
+        available.sort(key=lambda k: candidates[k][0])
         return available[:count]
 
     def universe(self):

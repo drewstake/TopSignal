@@ -160,6 +160,8 @@ def poll(db, client, cfg, code, hours, mode):
 class Schedule:
     def __init__(self):
         self.rotation = deque()
+        self.deferred = deque()
+        self.rotation_start = 0.
         self.completed = set()
         self.retries = Counter()
         self.unique = set()
@@ -193,11 +195,23 @@ class Schedule:
         used.update(burst)
         active = state.select(16-len(burst), used, now)
         used.update(active)
-        if not self.rotation:
+        if not self.rotation and not self.deferred:
+            self.rotation_start = now
             self.rotation.extend(state.universe())
         wide = []
-        while self.rotation and len(wide) < 22-len(burst)-len(active):
+        remaining = 22-len(burst)-len(active)
+        while self.rotation and len(wide) < remaining:
             code = self.rotation.popleft()
+            if code in used:
+                continue
+            # Read unseen series first. Only a successful overlapping read
+            # can defer a symbol, and only once per pass.
+            if state.polled.get(code, -1) >= self.rotation_start:
+                self.deferred.append(code)
+            else:
+                wide.append(code)
+        while self.deferred and len(wide) < remaining:
+            code = self.deferred.popleft()
             if code not in used:
                 wide.append(code)
         return [*core, *burst, *active, *wide]

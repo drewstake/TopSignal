@@ -16,6 +16,7 @@ import pytest
 from app.services import public_qqq as public, qqq_chain as chain, qqq_collector as feed
 from app.services import qqq_health as metrics, qqq_history as history, webull_chain as webull
 from app.services import webull_tape as tape, topbot_reclaim as reclaim
+from app.services.webull_options import Schedule
 from app.services.qqq_levels import Option, Quote, session, trading
 from app.services.qqq_writer import SnapshotWriter
 from app.services.terminal_options import qqq_detail, qqq_inputs
@@ -123,6 +124,113 @@ def test_dynamic_walls_and_spot_move_fairness_under_sustained_load():
     assert max(b-a for a, b in zip(near, near[1:])) <= 3
     assert schedule.passes >= 8 and schedule.duration <= 10
     assert sum(len(times[k]) for k in later) >= .25*320*20
+
+
+def test_large_expiry_finishes_before_rows_age_out_and_preserves_broad_rotation():
+    state, _, later = inventory()
+    front = {f"QQQ261217{side}{k*1000:08d}": DAY for side in "CP" for k in range(435, 850)}
+    state.install(front | later)
+    state.walls = ("QQQ261217C00660000", "QQQ261217P00615000", "QQQ261217C00661000", "QQQ261217P00612000")
+    schedule = PriorityRotation()
+    times = defaultdict(list)
+    durations = []
+    remaining = set(front)
+    started = 0
+    # Replay the observed sustained cadence, including timer overhead.
+    for i in range(400):
+        now = i*60/250
+        state.anchor = Quote(641, AT+now)
+        codes = schedule.next(state, OWNER, now, AT+now)
+        assert len(set(codes)) == len(codes) == 20
+        for code in codes:
+            times[code].append(now)
+        schedule.complete(codes, codes, DAY, now)
+        remaining.difference_update(codes)
+        if not remaining:
+            durations.append(now-started)
+            started = now
+            remaining = set(front)
+    assert len(durations) >= 6 and max(durations) < 14
+    assert set(times) == front.keys() | later.keys()
+    assert sum(len(times[k]) for k in later) >= 400*20/8
+    for code in (CODE, PUT, *state.walls):
+        assert max(b-a for a, b in zip(times[code], times[code][1:])) <= 3
+
+
+def test_steady_trade_activity_outranks_an_old_queue_without_adding_feeds():
+    state = chain.Book(DAY)
+    state.observe("public", {CODE: replace(ROW, volume=2000), PUT: replace(ROW, side="P", volume=5)}, AT)
+    state.observe("webull", {CODE: replace(OPRA, volume=12000)}, AT+1)
+    state.consumed(CODE, AT+2)
+    for i in range(1, 61):
+        at = AT+5400+10*i
+        state.observe("public", {CODE: replace(ROW, volume=2000+10*i)}, at)
+        state.observe("webull", {CODE: replace(OPRA, volume=12000+10*i)}, at+1)
+    assert state.pending[CODE] == (AT+5410, 10)
+    assert state.unread_volume[CODE] == 600
+    assert state.select(1, set(), at+1, burst=True) == [CODE]
+    assert state.select(1, set(), at+1) == [PUT]
+    assert state.select(1, {CODE}, at+1, burst=True) == [PUT]
+    # A repeated volume, a correction or an out-of-order response cannot
+    # increment the activity estimate again.
+    for stamp, vol in [(at+2, 2600), (at+3, 2580), (at+4, 2600), (at+2, 5000)]:
+        state.observe("public", {CODE: replace(ROW, volume=vol)}, stamp)
+    assert state.unread_volume[CODE] == 600
+    state.consumed(CODE, at+5)
+    assert all(CODE not in values for values in state.volume_base.values())
+    assert CODE not in state.unread_volume
+    state.observe("webull", {CODE: replace(OPRA, volume=12607)}, at+6)
+    assert state.unread_volume[CODE] == 7
+
+
+def test_first_volume_after_a_trade_read_does_not_count_the_whole_session():
+    state = chain.Book(DAY)
+    state.consumed(CODE, AT)
+    state.observe("public", {CODE: replace(ROW, volume=9000, traded=AT+1)}, AT+2)
+    assert state.pending[CODE][1] == 1 and state.unread_volume[CODE] == 0
+    state.observe("public", {CODE: replace(ROW, volume=9050)}, AT+3)
+    assert state.unread_volume[CODE] == 50
+    state.observe("webull", {CODE: replace(OPRA, volume=500, traded=AT+4)}, AT+5)
+    assert state.unread_volume[CODE] == 50
+
+
+def test_cumulative_volume_uses_only_three_burst_slots_and_never_displaces_core():
+    state, front, later = inventory()
+    core = sorted(front)[:44]
+    steady = sorted(later)[:5]
+    bursts = sorted(later)[5:20]
+    state.pending.update({k: (AT, 1) for k in steady})
+    state.pending.update({k: (AT, 1000) for k in bursts})
+    state.unread_volume.update({k: 600+i for i, k in enumerate(steady)})
+    state.unread_volume[core[0]] = 5000
+    state.pending[core[0]] = (AT, 5000)
+    batch = Schedule().batch(state, core, AT+10, "session")
+    assert len(batch) == len(set(batch)) == 66
+    assert batch[:44] == core
+    assert batch[44:47] == steady[::-1][:3]
+    assert set(batch[47:54]) <= set(bursts)
+    assert state.select(1, set(core), AT+10, burst=True) == [steady[-1]]
+    assert not state.select(0, set(), AT+10, burst=True)
+
+
+def test_successful_trade_poll_counts_only_for_current_rotation():
+    state, _, _ = inventory()
+    scheduler = Schedule()
+    codes = state.universe()
+    core = codes[:44]
+    assert scheduler.batch(state, core, AT, "session") == codes[:66]
+    covered, unpolled, previous = codes[66:69]
+    state.consumed(covered, AT+1)
+    state.consumed(previous, AT-1)
+    second = scheduler.batch(state, core, AT+2, "session")
+    assert second[:44] == core and second[44:46] == [unpolled, previous]
+    assert len(second) == 66 and covered not in second
+    tail = []
+    while scheduler.rotation or scheduler.deferred:
+        tail.extend(scheduler.batch(state, core, AT+3, "session")[44:])
+    assert tail[-1] == covered and tail.count(covered) == 1
+    scheduler.batch(state, core, AT+4, "session")
+    assert covered in scheduler.batch(state, core, AT+5, "session")
 
 
 def test_stalled_request_partial_repair_and_no_duplicate_in_flight():
@@ -354,6 +462,46 @@ def test_recovery_requires_new_valid_pair_and_distinguishes_invalid_samples(monk
         asyncio.run(c.synchronized(status, tmp_path, (Quote(641, AT-3), CONTRACT, future),
                                    None, time.monotonic()))
     assert fault.value.phase == "basis" and len(c.basis.pairs) == 1
+
+
+def test_opening_sample_from_before_the_bell_requires_a_new_pair(monkeypatch, tmp_path):
+    opening = session(DAY)[0]
+    c = feed.Collector()
+    c.owner = OWNER
+    monkeypatch.setattr(feed, "time", SimpleNamespace(time=lambda: opening+1, monotonic=time.monotonic))
+    state = iter([opening-.25, opening+.5])
+    monkeypatch.setattr(feed, "recorder", lambda *_: (CONTRACT, Quote(26145, next(state))))
+    monkeypatch.setattr(chain, "midpoint", lambda root, owner, now, at: Quote(641, at))
+    status = tmp_path/"status.json"
+    status.write_text(json.dumps(dict(at=datetime.fromtimestamp(opening-4.4, timezone.utc).isoformat())))
+    with pytest.raises(feed.PairUnavailable) as fault:
+        asyncio.run(c.read_pair(status, tmp_path, None))
+    assert fault.value.phase == "session_boundary" and not c.basis.pairs
+    result = asyncio.run(c.synchronized(status, tmp_path, fault.value, None, time.monotonic()))
+    assert result[0].at == result[2].at == opening+.5
+    assert len(c.basis.pairs) == 1 and feed.health.recoveries == {"session_boundary": 1}
+
+
+@pytest.mark.parametrize("day", [DAY, date(2026, 12, 24)])
+def test_close_during_valuation_or_calculation_is_a_boundary_miss(monkeypatch, tmp_path, day):
+    state = chain.Book(day)
+    end = state.end
+    c = feed.Collector()
+    pair = Quote(641, end-1), CONTRACT, Quote(26145, end-1)
+    monkeypatch.setattr(feed, "time", SimpleNamespace(time=lambda: end, monotonic=time.monotonic))
+    for missed in (pair, feed.PairUnavailable("session_boundary")):
+        with pytest.raises(feed.PairUnavailable) as fault:
+            asyncio.run(c.synchronized(None, tmp_path, missed, None, time.monotonic()))
+        assert fault.value.phase == "session_boundary"
+    assert not c.basis.pairs and not feed.health.recoveries
+    with pytest.raises(feed.PairUnavailable) as fault:
+        feed.publication_time(state, end-.01)
+    assert fault.value.phase == "session_boundary"
+    monkeypatch.setattr(feed.time, "time", lambda: end-.1)
+    assert feed.publication_time(state, end-.2) == end-.1
+    with pytest.raises(feed.PairUnavailable) as fault:
+        feed.publication_time(state, end-.05)
+    assert fault.value.phase == "clock"
 
 
 def test_public_rate_limit_stops_other_routes_and_connect_does_not_clear_pause(monkeypatch):
