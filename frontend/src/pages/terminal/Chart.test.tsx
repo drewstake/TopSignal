@@ -79,3 +79,21 @@ it("shows stale data until recovery and ignores the live shortcut in an input or
   fireEvent.keyDown(document.body, { key: "l" });
   expect(scroll).toHaveBeenCalledTimes(1);
 });
+
+it("ignores volume-pane clicks and cleans up an unfinished measurement on navigation", () => {
+  const { getByRole, getByText, unmount } = mount();
+  fireEvent.click(getByRole("button", { name: /Measure price/ }));
+  const select = click.mock.calls[0][0];
+  const hover = move.mock.calls[0][0];
+  const volume = { paneIndex: 1, time: 300, point: { x: 20, y: 40 } };
+  act(() => select(volume));
+  act(() => hover({ time: 600, point: { x: 25, y: 100 } }));
+  expect(getByText("Choose start")).toBeTruthy();
+  act(() => select({ time: 900, point: { x: 30, y: 100 } }));
+  expect(getByText("Choose end")).toBeTruthy();
+  expect(removeLine).not.toHaveBeenCalled();
+  unmount();
+  expect(removeLine).toHaveBeenCalledExactlyOnceWith(line);
+  expect(unclick).toHaveBeenCalledExactlyOnceWith(select);
+  expect(unmove).toHaveBeenCalledExactlyOnceWith(hover);
+});
