@@ -98,7 +98,7 @@ def fetch(path, owner, public):
     with requests.Session() as http:
         http.trust_env = False
         snapshots.admit(threading.Event())
-        start = time.monotonic()
+        start = snapshots.clock()
         try:
             stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             signed = headers(config, query, stamp, uuid4().hex)
@@ -115,7 +115,7 @@ def fetch(path, owner, public):
             snapshots.finish(start, "unavailable")
             raise
         snapshots.finish(start)
-        elapsed = round((time.monotonic()-start)*1000)
+        elapsed = round((snapshots.clock()-start)*1000)
         return dict(compare(public, data, time.time()), latency_ms=elapsed), 0
 
 

@@ -163,7 +163,7 @@ class ReceiptClock:
 def get(http, stop, gate, cfg, endpoint, query, *, clock=None):
     if not gate.admit(stop):
         raise FeedFailure("stopped")
-    started = time.monotonic()
+    started = gate.clock()
     try:
         stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         signed = headers(cfg, query, stamp, uuid4().hex, path=endpoint)
@@ -202,7 +202,7 @@ def pipeline(stop, root, owner, state, cfg, folder, receipts):
 
         while True:
             running = not stop.is_set() and time.time() < state.end+90
-            now = time.monotonic()
+            now = snapshots.clock()
             if running and now >= verify_at:
                 if owner_hash(root) != owner:
                     raise FeedFailure("owner_changed")
@@ -219,9 +219,9 @@ def pipeline(stop, root, owner, state, cfg, folder, receipts):
             if not pending:
                 if not running:
                     break
-                stop.wait(min(1., max(0., ready-time.monotonic())))
+                snapshots.wait(stop, min(1., max(0., ready-snapshots.clock())))
                 continue
-            timeout = None if len(pending) == 3 or not running else max(0., ready-time.monotonic())
+            timeout = None if len(pending) == 3 or not running else max(0., ready-snapshots.clock())
             finished, _ = wait(pending, timeout=timeout, return_when=FIRST_COMPLETED)
             for task in finished:
                 codes = pending.pop(task)
@@ -234,7 +234,7 @@ def pipeline(stop, root, owner, state, cfg, folder, receipts):
                     receipts["failures"] += 1
                     streak += 1
                     delay = max(getattr(exc, "retry", 0), min(30, .5*2**min(streak-1, 6)))
-                    ready = max(ready, time.monotonic()+delay)
+                    ready = max(ready, snapshots.clock()+delay)
                     health.scanner = dict(scheduler.stats(), failures=receipts["failures"], retry=delay)
                     report(folder, receipts, str(exc) if isinstance(exc, FeedFailure) else "unavailable")
                     continue
@@ -244,7 +244,7 @@ def pipeline(stop, root, owner, state, cfg, folder, receipts):
                               if (row.gamma is None or row.oi is None or not row.quoted)
                               and (prior := state.webull.get(code)) is not None
                               and prior.gamma is not None and prior.oi is not None and prior.quoted}
-                scheduler.complete(codes, rows, state.day, time.monotonic(), incomplete)
+                scheduler.complete(codes, rows, state.day, snapshots.clock(), incomplete)
                 streak = 0
                 state.observe("webull", rows, received/1e9, started=started)
                 writer.submit(received, codes, rows)

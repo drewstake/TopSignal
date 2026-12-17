@@ -200,7 +200,8 @@ def test_recorder_contract_capture_and_credential_scope(tmp_path, monkeypatch):
     health = tmp_path/"depth-recordings-v1/recording-health.json"
     status.parent.mkdir()
     health.parent.mkdir()
-    common = dict(state="recording", at="2026-12-16T15:30:00Z", pid=42, started_at="start")
+    common = dict(state="recording", at="2026-12-16T15:30:00Z", pid=42, started_at="start",
+                  connection_started_at="2026-12-16T14:30:00Z")
     health.write_text(json.dumps(dict(common, owner_hash=OWNER)))
     sample = dict(received_at=common["at"], provider_age_ms=dict(bid=250, ask=300), best_bid=26144.75,
                   best_ask=26145.25, quality_flags=[], source_capture_id="one")

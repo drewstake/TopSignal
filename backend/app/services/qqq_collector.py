@@ -90,8 +90,22 @@ def recorder(status, root, owner, at=None):
             or not s["pid"] or s["pid"] != h["pid"] or s["started_at"] != h["started_at"]
             or not recording["run_id"] or sample["source_capture_id"] != recording["run_id"]):
         raise ValueError("Recorder unavailable")
-    if any(r["state"] != "recording" or not 0 <= at-timestamp(r["at"]) <= 8 for r in (s, h)):
+    # A reconnect keeps the recorder PID and capture. The two files are
+    # replaced separately and can briefly describe different connections.
+    if any(r["state"] in {"reconnecting", "subscribing"} for r in (s, h)):
+        raise RecorderDelay("recorder_reconnect")
+    published, checked = timestamp(s["at"]), timestamp(h["at"])
+    if (s["state"] != "recording" or h["state"] != "recording"
+            or not 0 <= at-published <= 8 or not 0 <= at-checked <= 8):
         raise RecorderDelay("recorder_publication")
+    try:
+        connected = timestamp(s["connection_started_at"])
+        verified = timestamp(h["connection_started_at"])
+    except (KeyError, ValueError, TypeError):
+        raise RecorderDelay("recorder_reconnect") from None
+    received = timestamp(sample["received_at"])
+    if connected != verified or connected > min(checked, received):
+        raise RecorderDelay("recorder_reconnect")
     if sample["quality_flags"]:
         raise RecorderDelay("recorder_quality")
     bid, ask = number(sample["best_bid"], 1e7), number(sample["best_ask"], 1e7)
@@ -99,12 +113,11 @@ def recorder(status, root, owner, at=None):
         ages = [number(sample["provider_age_ms"][side], 2000, zero=True) for side in ("bid", "ask")]
     except ValueError:
         raise RecorderDelay("recorder_provider_age") from None
-    received = timestamp(sample["received_at"])
     if not 0 < ask-bid <= 2:
         raise RecorderDelay("recorder_spread")
-    if not 0 <= at-received <= 7:
+    if received > published or not 0 <= at-received <= 7:
         raise RecorderDelay("recorder_sample")
-    return contract, Quote((bid+ask)/2, received-max(ages)/1000, received, timestamp(s["at"]))
+    return contract, Quote((bid+ask)/2, received-max(ages)/1000, received, published)
 
 
 class RecorderDelay(ValueError):
@@ -425,7 +438,7 @@ class Collector:
             # At the open, the most recent independent sample can predate
             # the session. Retry it once, but never retry beyond the close.
             if not trading(time.time()) or reason not in {
-                "recorder", "recorder_publication", "recorder_quality", "recorder_sample",
+                "recorder", "recorder_publication", "recorder_reconnect", "recorder_quality", "recorder_sample",
                 "recorder_provider_age", "recorder_spread", "midpoint", "synchronization", "session_boundary",
             }:
                 raise

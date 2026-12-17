@@ -74,9 +74,10 @@ def row_health(state, chains, data, primary):
 
 class Endpoint:
     """Count starts, including failures and retries. Never bank unused starts."""
-    def __init__(self, limit, target=None):
+    def __init__(self, limit, target=None, *, precise=False):
         self.limit = limit
         self.target = target or limit
+        self.precise = precise
         self.lock = threading.Lock()
         self.starts = deque(maxlen=640)
         self.durations = deque(maxlen=120)
@@ -85,6 +86,21 @@ class Endpoint:
         self.success = None
         self.status = "idle"
 
+    def clock(self):
+        # Windows Python 3.12 rounds monotonic() to 15.625 ms. Use one
+        # consistent time base for spacing, rolling limits and latency.
+        return time.perf_counter() if self.precise else time.monotonic()
+
+    def wait(self, stop, delay):
+        # Short Webull waits use the high-resolution Windows sleep timer.
+        # Long backoffs stay interruptible. Always check stop before admission.
+        if self.precise and 0 < delay <= .25:
+            if stop.wait(0):
+                return True
+            time.sleep(delay)
+            return stop.wait(0)
+        return stop.wait(delay)
+
     def _expire(self, now):
         while self.starts and self.starts[0] <= now-60:
             self.starts.popleft()
@@ -92,7 +108,7 @@ class Endpoint:
     def start(self, now=None):
         """Called by Public after its separate, shared account pacer."""
         with self.lock:
-            self._record(time.monotonic() if now is None else now)
+            self._record(self.clock() if now is None else now)
 
     def _record(self, now):
         self._expire(now)
@@ -104,7 +120,7 @@ class Endpoint:
         """Serialize actual starts across all callers, never across HTTP or disk I/O."""
         while not stop.wait(0):
             with self.lock:
-                now = time.monotonic()
+                now = self.clock()
                 self._expire(now)
                 ready = max(self.next, self.paused_until)
                 if len(self.starts) >= self.target:
@@ -113,13 +129,13 @@ class Endpoint:
                     self.next = now + 60/self.target
                     self._record(now)
                     return True
-            if stop.wait(ready-now):
+            if self.wait(stop, ready-now):
                 break
         return False
 
     def finish(self, started, status="ok", retry=0.):
         with self.lock:
-            now = time.monotonic()
+            now = self.clock()
             self.durations.append(round(1000*(now-started)))
             self.status = status
             if status == "ok":
@@ -153,8 +169,8 @@ class Endpoint:
 
 # One owner and one production API process. Directory callers share the same
 # budget. Public rates below are observations, never per-route permissions.
-snapshots = Endpoint(300, 270)
-ticks = Endpoint(300, 270)
+snapshots = Endpoint(300, 270, precise=True)
+ticks = Endpoint(300, 270, precise=True)
 directory = Endpoint(60, 48)
 subscribe = Endpoint(300, 48)
 webull = dict(snapshots=snapshots, trades=ticks, directory=directory, subscribe=subscribe)
@@ -192,7 +208,7 @@ class Health:
     def view(self):
         now = time.monotonic()
         return dict(start=self.start, session_open=trading(time.time()),
-                    webull={k: v.snapshot(now) for k, v in webull.items()},
+                    webull={k: v.snapshot(v.clock()) for k, v in webull.items()},
                     public={k: v.snapshot(now) for k, v in public.items()},
                     public_peak=public_account.peak_second(now), startup=self.startup, wide=self.wide,
                     fault=self.fault,

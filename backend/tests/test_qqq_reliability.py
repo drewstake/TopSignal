@@ -59,11 +59,15 @@ class SimulatedClock:
         return False
 
 
-@pytest.mark.parametrize("limit,target", [(300, 270), (60, 48)])
-def test_shared_endpoint_sustained_rolling_budget_recovery_and_no_burst(monkeypatch, limit, target):
+@pytest.mark.parametrize("limit,target,precise", [(300, 270, False), (60, 48, False), (300, 270, True)])
+def test_shared_endpoint_sustained_rolling_budget_recovery_and_no_burst(monkeypatch, limit, target, precise):
     clock = SimulatedClock()
+    clock.perf_counter = lambda: clock.now
+    clock.sleep = clock.wait
+    if precise:
+        clock.monotonic = lambda: clock.now+65000
     monkeypatch.setattr(metrics, "time", clock)
-    gate = metrics.Endpoint(limit, target)
+    gate = metrics.Endpoint(limit, target, precise=precise)
     other = metrics.Endpoint(300, 270)
     starts = []
     for n in range(12*target):
@@ -84,6 +88,27 @@ def test_shared_endpoint_sustained_rolling_budget_recovery_and_no_burst(monkeypa
     assert gate.snapshot(clock.now)["throttles"] == 1
     assert gate.snapshot(clock.now)["rpm"] <= target
     assert gate.total == 12*target and len(gate.durations) == 120
+
+
+def test_short_wait_honors_shutdown_and_metrics_use_the_endpoint_clock(monkeypatch):
+    clock = SimulatedClock()
+    gate = metrics.Endpoint(300, 270, precise=True)
+    stop = Event()
+    clock.monotonic = lambda: clock.now+65000
+    clock.perf_counter = lambda: clock.now
+    clock.sleep = lambda delay: stop.set()
+    monkeypatch.setattr(metrics, "time", clock)
+    monkeypatch.setattr(metrics, "webull", dict(snapshots=gate))
+    assert gate.admit(stop)
+    started = gate.clock()
+    clock.wait(.043)
+    gate.finish(started)
+    assert not gate.admit(stop)
+    assert gate.total == 1 and stop.is_set()
+    sample = metrics.Health().view()["webull"]["snapshots"]
+    assert sample["rpm"] == 1 and sample["median_ms"] == 43
+    clock.wait(60)
+    assert metrics.Health().view()["webull"]["snapshots"]["rpm"] == 0
 
 
 def inventory():
@@ -464,6 +489,57 @@ def test_recovery_requires_new_valid_pair_and_distinguishes_invalid_samples(monk
     assert fault.value.phase == "basis" and len(c.basis.pairs) == 1
 
 
+@pytest.mark.parametrize("fault", ["different_connection", "preconnect_book", "subscribing",
+                                   "missing_clock", "preconnect_health", "reversed_book"])
+def test_recorder_reconnect_requires_a_coherent_pair_of_receipts(monkeypatch, tmp_path, fault):
+    c = feed.Collector()
+    c.owner = OWNER
+    monkeypatch.setattr(feed, "time", SimpleNamespace(time=lambda: AT, monotonic=time.monotonic))
+    monkeypatch.setattr(chain, "midpoint", lambda root, owner, now, at: Quote(641, at))
+    status = tmp_path/"status.json"
+    health = tmp_path/"depth-recordings-v1/recording-health.json"
+    health.parent.mkdir()
+    def stamp(age):
+        return datetime.fromtimestamp(AT-age, timezone.utc).isoformat()
+    common = dict(state="recording", at=stamp(.25), pid=42, started_at=stamp(600),
+                  connection_started_at=stamp(2))
+    sample = dict(received_at=stamp(.5), provider_age_ms=dict(bid=250, ask=300), best_bid=26144.75,
+                  best_ask=26145.25, quality_flags=[], source_capture_id="one")
+    def publish(problem=None):
+        h = dict(common, owner_hash=OWNER)
+        book = dict(sample)
+        s = dict(common, data_live=False, contract_id=CONTRACT,
+                 recording=dict(run_id="one", contract_totals=dict(latest=book)))
+        if problem == "different_connection":
+            h["connection_started_at"] = stamp(600)
+        elif problem == "preconnect_book":
+            book["received_at"] = stamp(2.1)
+        elif problem == "subscribing":
+            s["state"] = "subscribing"
+        elif problem == "missing_clock":
+            del s["connection_started_at"]
+        elif problem == "preconnect_health":
+            h["at"] = stamp(2.2)
+        elif problem == "reversed_book":
+            book["received_at"] = stamp(.1)
+        health.write_text(json.dumps(h))
+        status.write_text(json.dumps(s))
+    publish(fault)
+    with pytest.raises(feed.PairUnavailable) as error:
+        asyncio.run(c.read_pair(status, tmp_path, None))
+    expected = "recorder_sample" if fault == "reversed_book" else "recorder_reconnect"
+    assert error.value.phase == expected and not c.basis.pairs
+    waits = []
+    async def next_publication(delay):
+        waits.append(delay)
+        publish()
+    monkeypatch.setattr(feed.asyncio, "sleep", next_publication)
+    result = asyncio.run(c.synchronized(status, tmp_path, error.value, None, time.monotonic()))
+    assert result[2].at == pytest.approx(AT-.8, abs=1e-6)
+    assert len(waits) == len(c.basis.pairs) == 1
+    assert 0 < waits[0] <= 5.75 and feed.health.recoveries == {expected: 1}
+
+
 def test_opening_sample_from_before_the_bell_requires_a_new_pair(monkeypatch, tmp_path):
     opening = session(DAY)[0]
     c = feed.Collector()
@@ -563,13 +639,14 @@ def test_missing_responses_cannot_starve_quiet_series_or_fake_a_complete_receipt
     assert rotation.stats()["front_seconds"] >= 150*60/270
 
 
-def test_pipeline_real_workers_out_of_order_paced_reused_and_drained(tmp_path, monkeypatch):
+@pytest.mark.parametrize("precise", [False, True])
+def test_pipeline_real_workers_out_of_order_paced_reused_and_drained(tmp_path, monkeypatch, precise):
     # The first response waits for two other requests. No lock is held across I/O.
     owner = OWNER
     state, front, _ = inventory()
     state.end = time.time()+30
     state.anchor = Quote(641, time.time())
-    gate = metrics.Endpoint(300, 270)
+    gate = metrics.Endpoint(300, 270, precise=precise)
     monkeypatch.setattr(webull, "snapshots", gate)
     monkeypatch.setattr(webull, "owner_hash", lambda root: owner)
     monkeypatch.setattr(webull, "health", metrics.Health())

@@ -60,7 +60,10 @@ class Client:
 
     @property
     def ready(self):
-        return max(self.trades.next, self.trades.paused_until)
+        deadline = max(self.trades.next, self.trades.paused_until)
+        if self.trades.precise:
+            return time.monotonic()+max(0., deadline-self.trades.clock())
+        return deadline
 
     def get(self, cfg, path, query):
         if path not in (CONTRACTS, TICKS):
