@@ -123,7 +123,8 @@ export function KeyLevels({desk, select}: {desk: Desk; select: (line: QqqLine) =
   const mid = useRef<HTMLDivElement>(null);
   const scroller = useRef<HTMLDivElement>(null);
   const focus = selected?.id;
-  useCenter(mid, !focus, String(lines.length));
+  // Before the first quote, every level is rendered above the price divider.
+  useCenter(mid, !focus && price != null, String(lines.length));
   useEffect(() => {
     if (focus) scroller.current?.querySelector('[aria-pressed="true"]')?.scrollIntoView({block:"nearest"});
   }, [focus]);

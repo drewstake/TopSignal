@@ -46,7 +46,9 @@ function Status({desk, view}: Pick<Props,"desk"|"view">) {
   return <div className="tm-source">
     <strong>{view.source === "qqq" ? "QQQ → futures" : "Native NQ"}</strong>
     <span className={view.status === "Live" ? "tm-up" : "tm-warn"}>{view.status}</span>
-    {view.at && <span title={etDate.format(view.at*1000)+" ET"}>{view.name} · {age(now-view.at)} ago</span>}
+    {nq?.trade_date && <span title="Option chain trading date">{view.name} · {nq.trade_date}</span>}
+    {view.at && view.status !== "Unavailable" && <span title={etDate.format(view.at*1000)+" ET"}>
+      {nq ? "Valued" : view.name+" ·"} {age(now-view.at)} ago</span>}
     {detail && <span title={q?.expirations.join(", ") ?? nq?.mode_detail}>{detail}</span>}
     {view.reason && <span className="tm-warn">{view.reason}</span>}
     {view.qqq && (view.qqq.storage_warning || view.qqq.observation_warning) && <span className="tm-warn">Recording interrupted</span>}
@@ -253,10 +255,12 @@ const OptionsSource = memo(function OptionsSource(props: Props & {gex: boolean})
         disabled={m === "Chain" && !view.series.length} aria-pressed={mode === m} onClick={() => set(m)}>{m}</button>)}</div>}
     </div>
     {line && <Selection desk={desk} selected={line}/>}
-    {!view.totals && view.status === "Unavailable" && <div className="tm-empty">
+    {!view.totals && view.status === "Unavailable" && <div className="tm-empty tm-scroll">
       <strong>{label(view.source)} options unavailable for this delivery and expiration</strong>
-      <span>{view.source === "qqq" ? "Mapped levels need a synchronized QQQ sweep and futures quote." :
-        "Native levels require an eligible NQ option revision with a matching delivery basis."}</span>
+      {view.nq?.coverage && Object.keys(view.nq.coverage.excluded).length > 0
+        ? <span>{Object.entries(view.nq.coverage.excluded).map(([reason,n]) => reason+" · "+count(n)+" excluded").join(" / ")}</span>
+        : <span>{view.source === "qqq" ? "Mapped levels need a synchronized QQQ sweep and futures quote." :
+          "Native levels require an eligible NQ option revision with a matching delivery basis."}</span>}
     </div>}
     {view.totals && (gex ? <Gex {...props}/> : <div className="tm-scroll">
       {mode === "Overview" ? <Overview {...props}/> : mode === "Chain" ? <ChainTable {...props}/> : <Research {...props}/>}
