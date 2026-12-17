@@ -120,8 +120,9 @@ class DashboardTests(unittest.TestCase):
             root = Path(tmp) / "frontend"
             (root / "dist").mkdir(parents=True)
             if os.name == "nt":
-                sid = subprocess.check_output(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-                    "[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value"], text=True).strip()
+                # LOCAL SERVICE stands in for the reader on these dummy files.
+                # The CI runner account can already have write rights as owner.
+                sid = "S-1-5-19"
                 subprocess.run(["icacls.exe", str(root), "/grant", f"*{sid}:(OI)(CI)(RX)"], check=True)
             revision = "d" * 40
             archive = Path(tmp) / "ci.zip"
@@ -138,13 +139,16 @@ class DashboardTests(unittest.TestCase):
                 subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", """
 $ErrorActionPreference = 'Stop'
 $paths = @(Get-Item -LiteralPath $env:CHECK_BUILD) + @(Get-ChildItem -LiteralPath $env:CHECK_BUILD -Recurse)
+if ($paths.Count -ne 5) { throw 'Missing dashboard fixture paths' }
+$rx = [Security.AccessControl.FileSystemRights]::ReadAndExecute
+$write = [Security.AccessControl.FileSystemRights]::Write -bor [Security.AccessControl.FileSystemRights]::Delete
 foreach ($p in $paths) {
-    $rx = [Security.AccessControl.FileSystemRights]::ReadAndExecute
-    $write = [Security.AccessControl.FileSystemRights]::WriteData
-    $rules = $p.GetAccessControl().GetAccessRules($false, $true, [Security.Principal.SecurityIdentifier])
-    if (!($rules | Where-Object { $_.IdentityReference.Value -eq $env:CHECK_SID -and
-        ($_.FileSystemRights -band $rx) -eq $rx -and ($_.FileSystemRights -band $write) -eq 0 })) {
-        throw "Missing inherited reader on $($p.Name)"
+    $rules = @($p.GetAccessControl().GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) |
+        Where-Object { $_.IdentityReference.Value -eq $env:CHECK_SID })
+    if (!($rules | Where-Object { $_.IsInherited -and $_.AccessControlType -eq 'Allow' -and
+        ($_.FileSystemRights -band $rx) -eq $rx }) -or
+        ($rules | Where-Object { ($_.FileSystemRights -band $write) -ne 0 -or $_.AccessControlType -ne 'Allow' })) {
+        throw "Expected inherited read-only access on $($p.Name), found $($rules.Count) rules with $($rules.FileSystemRights)"
     }
 }
 """], env=dict(os.environ, CHECK_BUILD=str(build), CHECK_SID=sid), check=True)
