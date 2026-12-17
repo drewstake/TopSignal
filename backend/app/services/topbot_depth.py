@@ -297,6 +297,8 @@ class DepthFeed:
                             if (state.last_at and not state.silence_reported
                                     and (now-state.last_at).total_seconds() > 2):
                                 state.apply({"event": "observation_gap", "data": {"reason": "stream_silent"}}, now)
+                                for detector in stream.get("reclaims", {}).values():
+                                    detector.reset("Stream silent", now.timestamp(), gap=True)
                         continue
                     with self.lock:
                         now = datetime.now(timezone.utc)
@@ -309,7 +311,7 @@ class DepthFeed:
                                          or state.sequence != previous + 1)
                                 detector.observe(state, now, discontinuity=reset)
                             except Exception:
-                                detector.reset("Reclaim inputs unavailable")
+                                detector.reset("Reclaim inputs unavailable", now.timestamp(), gap=True)
             finally:
                 await registry.close()
         try: asyncio.run(consume())
@@ -319,6 +321,8 @@ class DepthFeed:
         finally:
             with self.lock:
                 stream["state"].apply({"event": "state", "data": {"state": "closed"}}, datetime.now(timezone.utc))
+                for detector in stream.get("reclaims", {}).values():
+                    detector.reset("Stream closed", gap=True)
                 if self.streams.get(key) is stream: self.streams.pop(key, None)
             if capture is not None: capture.close()
 

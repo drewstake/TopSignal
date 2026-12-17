@@ -16,6 +16,7 @@ import { TopBotPosition } from "./TopBotPosition";
 import { BotRunControl, TopBotStrategyPanel } from "./TopBotStrategyPanel";
 import { TopBotEdgePanel } from "./TopBotEdgePanel";
 import { BlockedTradesPanel } from "./BlockedTradesPanel";
+import { WallSetupHistory } from "./WallSetupHistory";
 import { OrderflowSettings } from "./OrderflowSettings";
 import { useImbalanceReport } from "./imbalanceReport";
 import { TopBotLiveImbalance } from "./TopBotLiveImbalance";
@@ -169,6 +170,8 @@ function TopBotDashboard({ accountId, pending, unavailable, demoMode }: {
       </section>
       <section aria-labelledby="bot-evaluation-history">
         <h2 id="bot-evaluation-history">Evaluation history</h2>
+        {reportAccount != null && monitor.bot?.account_id === reportAccount && monitor.bot.strategy_params?.revision === "qqq_wall_reclaim_v2" &&
+          <WallSetupHistory key={`${reportAccount}:${monitor.bot.id}`} account={reportAccount} config={monitor.bot.id} />}
         <TopBotEvaluation activity={strategyActivity} now={asOf} positionPausesEntries={Boolean(positionPausesEntries)} failed={Boolean(monitor.error)} strategyUnconfigured={strategyUnconfigured} />
         {reportAccount != null && <TopBotEdgePanel state={edge} now={now} />}
         {reportAccount != null && monitor.bot?.account_id === reportAccount && monitor.bot.strategy_params?.revision === "dom_contrarian_v1" &&

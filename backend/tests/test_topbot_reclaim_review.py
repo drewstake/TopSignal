@@ -1,0 +1,211 @@
+from datetime import timedelta
+from types import SimpleNamespace
+import json
+
+import pytest
+
+from test_topbot_reclaim import NOW, PARAMS, tick, publish, fake_run, wall, USER_A, CONTRACT_ID, db_session
+from app.models import BotOrderAttempt
+from app.services import topbot_reclaim_log as log
+from app.services.topbot_depth import WorkerDepthState, feed
+from app.services.topbot_reclaim_review import route, sample
+from app.services.topbot_reclaim_report import report
+
+SCOPE = USER_A, 9001, 40
+
+
+@pytest.fixture
+def monitored(tmp_path, monkeypatch):
+    monkeypatch.setenv("TOPSIGNAL_DATABENTO_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(log.writer, "errors", {})
+    monkeypatch.setattr(log.writer, "dropped", {})
+    monkeypatch.setattr(log.writer, "saved", {})
+    log.writer.start()
+    try:
+        run = fake_run()
+        run.dry_run = False
+        config = SimpleNamespace(id=40, contract_id=CONTRACT_ID, strategy_params=PARAMS.copy())
+        stream = {"state": WorkerDepthState(CONTRACT_ID)}
+        monkeypatch.setitem(feed.streams, (str(USER_A), CONTRACT_ID), stream)
+        wakes = []
+        wall.release(wall.checkpoint(run, config, lambda: wakes.append(True), NOW))
+        publish(monkeypatch)
+        detector = stream["reclaims"][9001]
+        def step(seconds, distance, **kwargs):
+            now = NOW + timedelta(seconds=seconds)
+            detector.touched = now.timestamp()
+            tick(detector, stream["state"], now, distance, **kwargs)
+        yield detector, step, wakes, run, config
+    finally:
+        assert log.writer.close()
+
+
+def history(db, *scope, now=NOW+timedelta(minutes=5)):
+    log.writer.queue.join()
+    result = report(db, *(scope or SCOPE), now=now)
+    json.dumps(result, allow_nan=False)
+    return result["items"]
+
+
+@pytest.mark.parametrize("distances,reason", [
+    ([6, 4, -6], "left_band"), ([6, 0, 2], "weak_imbalance"),
+    ([6, 0, 3], "wide_spread"), ([6, 4, 1], "Book reset"),
+    ([6, 4, 0], "QQQ walls unavailable"), ([6, 0, 2], "level_used"),
+])
+def test_persistent_skip_reasons_and_scope(db_session, monitored, monkeypatch, distances, reason):
+    detector, step, wakes, run, config = monitored
+    if reason == "level_used":
+        step(0, 8)
+        detector.used.add("C:500")
+    for i, distance in enumerate(distances):
+        if i == 2 and reason == "QQQ walls unavailable":
+            from app.services.qqq_collector import collector
+            monkeypatch.setattr(collector, "problem", "failed refresh")
+        step(.3*(i+1), distance, gap=i == 2 and reason == "Book reset",
+             weight=0 if reason == "weak_imbalance" else 1, spread=1.5 if reason == "wide_spread" else .5)
+    assert detector.signal is None
+    assert log.writer.close()
+    row, = history(db_session)
+    assert row["status"] == "skipped" and row["reason"] == reason
+    assert row["approach"]["setup"]["touch"] is None
+    assert row["approach"]["params"]["initial_stop_points"] == 24
+    assert row["approach"]["contract"] == CONTRACT_ID
+    assert not history(db_session, USER_A, 9001, 41)
+    assert not history(db_session, USER_A, 9002, 40)
+    assert not history(db_session, "00000000-0000-0000-0000-000000000099", 9001, 40)
+    assert not history(db_session, now=NOW+timedelta(days=1))
+
+
+def test_reservation_is_observation_only_and_tracks_executable_prices(db_session, monitored):
+    detector, step, wakes, _, _ = monitored
+    for i, offset in enumerate([7, 0, 2, 2, 7, 0, 2, 2, 39, 38]):
+        step(i*.3, offset, weight=0 if i == 2 else 1)
+    assert wakes == [True] and not detector.used and not detector.signal
+    assert detector.until == pytest.approx(NOW.timestamp()+126.6, abs=.001, rel=0)
+    reserved, weak = history(db_session)
+    assert weak["reason"] == "weak_imbalance" and reserved["reason"] == "reservation"
+    assert weak["decision"]["quote"]["imbalance"] == 0
+    assert weak["touch"]["setup"]["touch"] == NOW.timestamp()+.3
+    for row in (weak, reserved):
+        sim = row["simulation"]
+        assert sim["reason"] == "target" and sim["entry"] == 20002.5 and sim["exit"] == 20037.5
+        assert sim["net"] == 68.78 and sim["mfe"] == 36.25
+        assert "actual" not in row
+    assert weak["simulation"]["mae"] == -2.75
+    assert reserved["simulation"]["mae"] == -.75
+
+
+def test_routing_reason_and_interrupted_outcome(db_session, monitored):
+    _, step, _, run, config = monitored
+    for i, offset in enumerate([7, 0, 2]):
+        step(i*.3, offset)
+    ticket = wall.checkpoint(run, config, lambda: None, NOW+timedelta(seconds=1))
+    wall.release(ticket)
+    route(ticket, "risk_blocked", codes=["proposed_stop_risk_exceeds_daily_loss_budget"], decision_id=81)
+    route(ticket, "second_call")
+    step(.9, 1)
+    step(4, 40)
+    row, = history(db_session)
+    assert row["reason"] == "proposed_stop_risk_exceeds_daily_loss_budget"
+    assert row["routing"]["decision_id"] == 81
+    assert row["simulation"]["status"] == "book_gap" and "net" not in row["simulation"]
+
+
+def test_verified_trade_supersedes_simulation_and_acceptance_is_not_a_fill(db_session, monitored):
+    detector, step, _, run, config = monitored
+    for i, offset in enumerate([7, 0, 2]):
+        step(i*.3, offset)
+    signal = detector.signal.copy()
+    for i, offset in enumerate([2, -26, -27]):
+        step(.9+i*.3, offset)
+    request = {"entryEvidence": {"signal": signal}, "strategySnapshot": {"rules": {"entry": PARAMS}},
+               "timeExit": {"runner": {}}}
+    attempt = BotOrderAttempt(user_id=USER_A, account_id=9001, bot_config_id=40, bot_run_id=1,
+        execution_mode="live", size=1, contract_id=CONTRACT_ID, status="submitted",
+        created_at=NOW, raw_request=request, side="BUY")
+    db_session.add(attempt)
+    db_session.commit()
+    row, = history(db_session)
+    assert row["status"] == "unresolved" and row["actual"]["status"] == "submitted"
+    assert row["simulation"]["net"] < 0 and "net_pnl_usd" not in row["actual"]
+    filled = dict(stats_status="complete", entry_at=NOW.isoformat(), entry_price=20000., exit_price=20036.,
+                  exit_reason="take_profit", net_pnl_usd=70.78, fees_usd=1.22)
+    attempt.raw_request = {**request, "timeExit": {"runner": filled}}
+    db_session.commit()
+    row, = history(db_session)
+    assert row["status"] == "closed" and row["reason"] == "take_profit"
+    assert row["actual"]["net_pnl_usd"] == 70.78
+    assert row["simulation"]["net"] < 0
+    attempt.bot_run_id = 999
+    db_session.commit()
+    rows = history(db_session)
+    assert any(r.get("missing_approach") and r.get("actual") for r in rows)
+
+
+def test_short_stop_and_timeout_simulation():
+    q = dict(bid=20000, ask=20000.5)
+    path = dict(direction=-1, stop=24, target=36, start=0)
+    assert sample(path, .2, q) is None and "entry" not in path
+    assert sample(path, .25, q) is None and path["entry"] == 19999.75
+    early = path.copy()
+    assert sample(early, 1, dict(bid=20024, ask=20024.25)) is None
+    assert sample(early, 1.25, dict(bid=20024, ask=20024.25)) == "complete"
+    assert early["reason"] == "stop" and early["net"] == -50.72
+    assert sample(path, 120, q) is None and "trigger" not in path
+    assert sample(path, 120.25, q) is None and path["reason"] == "time"
+    assert sample(path, 120.5, q) == "complete" and path["net"] == -3.22
+
+
+def test_storage_failure_is_visible_and_does_not_change_signal(monitored, monkeypatch):
+    detector, step, wakes, _, _ = monitored
+    log.writer.queue.join()
+    monkeypatch.setattr(log, "FLOOR", 10**30)
+    for i, offset in enumerate([7, 0, 2]):
+        step(i*.3, offset)
+    assert detector.signal and wakes == [True]
+    assert log.writer.close()
+    status = log.writer.status(SCOPE)
+    assert status["dropped"] >= 1 and status["error"] == "OSError"
+
+
+def test_worker_records_pre_evaluation_block_without_an_order(db_session, monitored, monkeypatch):
+    from sqlalchemy.orm import sessionmaker
+    from test_bot_worker import _runtime
+    from test_topbot_dom import _arm_dom
+    armed, client, _, _ = _arm_dom(db_session, monkeypatch)
+    armed.config.strategy_params = PARAMS.copy()
+    db_session.commit()
+    stream = feed.streams[str(USER_A), CONTRACT_ID]
+    stream["reclaims"].clear()
+    runtime = _runtime(sessionmaker(bind=db_session.get_bind()), owner=client)
+    def cycle(at):
+        return runtime._process_run(run_id=armed.run.id, now=at, startup_recovery=False,
+            blocked_accounts={(str(USER_A), 9001)}, probe_provider=False, probed_users=set())
+    cycle(NOW)
+    detector = stream["reclaims"][9001]
+    for i, price in enumerate([7, 0, 2]):
+        tick(detector, stream["state"], NOW+timedelta(seconds=.3*i), price)
+    assert detector.signal
+    assert not cycle(NOW+timedelta(seconds=1))["evaluated"]
+    wall.finish_reviews()
+    item, = history(db_session, USER_A, 9001, armed.config.id)
+    assert item["status"] == "skipped" and item["reason"] == "position_or_reconciliation_pending"
+    assert item["simulation"]["status"] == "worker_shutdown"
+    assert not client.place_order_calls
+
+
+def test_timeout_and_partial_approach_survive_a_worker_shutdown(db_session, monitored, monkeypatch):
+    detector, step, _, _, _ = monitored
+    step(0, 7)
+    step(.5, 3)
+    for i in range(1, 32):
+        if i % 10 == 0:
+            publish(monkeypatch, NOW+timedelta(seconds=i))
+        step(i, 0)
+    step(31.5, -7)
+    step(32, -4)
+    wall.finish_reviews()
+    assert detector.review is None
+    stopped, timed = history(db_session)
+    assert timed["reason"] == "timeout" and stopped["reason"] == "worker_shutdown"
+    assert "simulation" not in timed and "simulation" not in stopped

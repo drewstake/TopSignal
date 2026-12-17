@@ -3217,6 +3217,16 @@ def list_recorded_signals(account_id: int, owner: str = Depends(_recorded_signal
         raise HTTPException(503, "recorded_signals_unavailable") from exc
 
 
+@app.get("/api/accounts/{account_id}/topbot/{config_id}/wall-setups")
+def get_wall_setups(account_id: int, config_id: int, owner: str = Depends(_recorded_signal_owner),
+                    day: date | None = Query(None, ge=MIN_SUPPORTED_DATE, le=MAX_SUPPORTED_DATE),
+                    db: Session = Depends(get_db)):
+    from .services.topbot_reclaim_report import report
+    if not 0 < config_id <= MAX_DATABASE_ID:
+        raise HTTPException(404, "config_not_found")
+    return report(db, owner, account_id, config_id, day)
+
+
 @app.get("/api/accounts/{account_id}/topbot/{config_id}/blocked-trades")
 def get_blocked_trades(account_id: int, config_id: int, owner: str = Depends(_recorded_signal_owner),
                        before: int | None = Query(None, gt=0, le=MAX_DATABASE_ID)):

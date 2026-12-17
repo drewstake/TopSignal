@@ -6,8 +6,10 @@ exposing an episode to the ordinary entry, risk and dispatch checks.
 """
 from datetime import datetime, timezone
 from hashlib import sha256
+from time import time
 
 from .trading_day import TRADING_TZ
+from .topbot_reclaim_review import Review, observe as log_review, writer
 
 REVISION = "qqq_wall_reclaim_v2"
 HOLD_SECONDS = 120
@@ -72,6 +74,32 @@ def top_ten(book, now):
                 checked_at=now.isoformat())
 
 
+def approach(previous, mid, at):
+    if previous:
+        prior, (published, walls) = previous
+        choices = [(abs(mid-px), px, key) for key, px in walls.items()
+                   if abs(prior-px) > 5 and abs(mid-px) <= 5]
+        if choices:
+            _, wall, key = min(choices)
+            return dict(side=key[0], strike=key[1], price=wall, publication=published,
+                        approach=at, direction=1 if prior > wall else -1, touch=None)
+
+
+def advance(s, mid, view, at):
+    distance = s["direction"] * (mid-s["price"])
+    if at - s["approach"] > 30:
+        return "timeout"
+    if abs(distance) > 5:
+        return "left_band"
+    if (s["side"], s["strike"]) not in view[1]:
+        return "strike_changed"
+    if s["touch"] is None and distance <= 0:
+        s["touch"] = at
+        return "touch"
+    if s["touch"] is not None and distance >= 2:
+        return "recovered"
+
+
 class Detector:
     def __init__(self, owner, contract, run_id, saved, wake):
         self.owner_hash = sha256(str(owner).encode()).hexdigest()
@@ -83,9 +111,19 @@ class Detector:
         self.until = saved.get("until", 0)
         self.last = self.touched = 0
         self.signal = self.released = None
+        self.setup = self.review = None
         self.reset("Waiting for MNQ and same-day QQQ levels")
 
-    def reset(self, reason):
+    def reset(self, reason, at=None, *, gap=False):
+        at = at if at is not None else time()
+        log_review(self.review, "record", "decision", self.setup, at, reason=reason)
+        if self.signal:
+            log_review(self.review, "event", "expiry", at, self.signal["reclaim"], reason=reason)
+        if gap:
+            log_review(self.review, "tick", at, None, "book_gap")
+            log_review(self.review, "reserved", at, None, None, None, True)
+            if self.last and self.review and self.review.in_window:
+                log_review(self.review, "availability", at, reason)
         self.previous = self.setup = self.signal = self.released = None
         self.reason = reason
 
@@ -95,68 +133,79 @@ class Detector:
     def observe(self, book, now, *, discontinuity=False):
         at = now.timestamp()
         if discontinuity or at < self.last:
-            self.reset("Book reset")
+            self.reset("Book reset", at, gap=True)
         if at - self.last < .25 and not discontinuity:
             return
         if int(at) > int(self.last) + 1:
-            self.reset("Gap in the MNQ book")
+            self.reset("Gap in the MNQ book", at, gap=True)
         self.last = at
-        if at - self.touched > 30 or not entry_open(now):
-            self.reset("Outside the QQQ entry window")
+        active = at - self.touched <= 30 and entry_open(now)
+        if self.review:
+            self.review.in_window = active
+        if self.review and (self.review.paths or (active and at < self.until)):
+            log_review(self.review, "sample_book", at, now, book, self.owner_hash, active and at < self.until)
+        if not active:
+            if self.review and self.review.setup:
+                log_review(self.review, "reserved", at, None, None, book, False)
+            self.reset("Worker inactive" if at - self.touched > 30 else "Outside the QQQ entry window", at)
             return
         day = now.astimezone(TRADING_TZ).date().isoformat()
         if day != self.day:
-            self.reset("Waiting for a new approach")
+            self.reset("Waiting for a new approach", at)
             self.day, self.used, self.until = day, set(), 0
         if at < self.until:
             if self.signal and not self.valid(book, now):
-                self.reset("Reclaim expired")
+                self.reset("Reclaim expired", at)
             return
+        if self.review and (self.review.previous or self.review.setup):
+            log_review(self.review, "reserved", at, None, None, book, False)
         quote = top_ten(book, now)
         view = primary_walls(self.owner_hash, self.contract, now)
+        fault = "MNQ depth unavailable" if not quote else "QQQ walls unavailable" if not view else None
+        log_review(self.review, "availability", at, fault)
         if not quote or not view:
-            self.reset("Waiting for fresh QQQ walls and ten MNQ levels per side")
+            self.reset(fault, at)
             return
         mid = (quote["bid"] + quote["ask"]) / 2
         if not self.setup and self.previous:
-            prior, (published, walls) = self.previous
-            choices = [(abs(mid-px), px, key) for key, px in walls.items()
-                       if abs(prior-px) > 5 and abs(mid-px) <= 5]
-            if choices:
-                _, wall, key = min(choices)
-                self.setup = dict(side=key[0], strike=key[1], price=wall, publication=published,
-                                  approach=at, direction=1 if prior > wall else -1, touch=None)
+            self.setup = approach(self.previous, mid, at)
+            log_review(self.review, "record", "approach", self.setup, at, quote, book=book)
         self.previous = mid, view
         self.reason = "Waiting for an approach within five points"
         s = self.setup
         if not s:
             return
-        distance = s["direction"] * (mid-s["price"])
-        if (at - s["approach"] > 30 or abs(distance) > 5
-                or (s["side"], s["strike"]) not in view[1]):
-            self.setup = None
-            return
-        if s["touch"] is None and distance <= 0:
-            s["touch"] = at
+        result = advance(s, mid, view, at)
         self.reason = "Waiting for a wall touch" if s["touch"] is None else "Waiting for a two-point reclaim"
-        if s["touch"] is None or distance < 2:
+        if not result or result == "touch":
+            if result:
+                log_review(self.review, "record", "touch", s, at, quote, book=book)
             return
         self.setup = None
+        if result != "recovered":
+            log_review(self.review, "record", "decision", s, at, quote, result, book)
+            return
         if quote["ask"] - quote["bid"] > 1:
             self.reason = "Spread exceeds one point"
+            log_review(self.review, "record", "decision", s, at, quote, "wide_spread", book, recovered=True)
             return
         self.previous = None
         self.until = at + RESERVE
         key = f"{s['side']}:{s['strike']:g}"
         if key in self.used:
             self.reason = "Level already used today"
+            reason = "level_used"
         elif s["direction"] * quote["imbalance"] < .10:
             self.reason = "First reclaim lacked depth confirmation"
+            reason = "weak_imbalance"
         else:
             self.used.add(key)
             self.reason = "First confirmed reclaim"
+            reason = "confirmed"
             self.signal = dict(**quote, reclaim=s, ready=True, reason=self.reason, evidence=book.evidence_snapshot(),
                                episode_at=now.isoformat(), persistence_seconds=0)
+        log_review(self.review, "record", "decision", s, at, quote, reason, book, recovered=True)
+        log_review(self.review, "reserved", at, quote, view, book, True)
         self.wake()
 
     def valid(self, book, now):
@@ -186,8 +235,17 @@ def checkpoint(run, config, wake, now):
         saved = state.get("wall_reclaim", {})
         detector = detectors.get(run.account_id)
         if not detector or detector.run_id != run.id:
+            if detector:
+                detector.reset("Run changed", gap=True)
             detector = Detector(run.user_id, config.contract_id, run.id, saved, wake)
             detectors[run.account_id] = detector
+        if writer.running() and getattr(config, "id", None):
+            try:
+                if detector.review is None:
+                    detector.review = Review(run, config, now)
+                detector.review.params = dict(config.strategy_params)
+            except Exception as exc:
+                writer.loss((str(run.user_id), run.account_id, config.id), type(exc).__name__)
         detector.touched = now.timestamp()
         detector.wake = wake
         detector.released = None
@@ -204,6 +262,20 @@ def release(token):
         with feed.lock:
             if signal is not None and signal is detector.signal:
                 detector.released = signal
+
+
+def finish_reviews():
+    """Detach observers before draining the queue on worker shutdown."""
+    from .topbot_depth import feed
+    with feed.lock:
+        for stream in feed.streams.values():
+            for detector in stream.get("reclaims", {}).values():
+                review = detector.review
+                detector.review = None
+                at = time()
+                log_review(review, "record", "decision", detector.setup, at, reason="worker_shutdown")
+                log_review(review, "reserved", at, None, None, None, True)
+                log_review(review, "tick", at, None, "worker_shutdown")
 
 
 def snapshot(owner, account, contract, *, now=None, original=False):

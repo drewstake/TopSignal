@@ -246,6 +246,8 @@ class BotWorkerRuntime:
             return
         self._stop_event.clear()
         self._shutdown_requested.clear()
+        from .services.topbot_reclaim_log import writer as reclaim_writer
+        reclaim_writer.start()
         self._replace_snapshot(started_at=datetime.now(timezone.utc), state="electing")
         diagnostic_event(logger, "bot_worker_started", worker_id=self.owner_id,
                          poll_seconds=self.settings.poll_seconds,
@@ -284,6 +286,11 @@ class BotWorkerRuntime:
         from .services.market_archive_collector import drain as drain_archive_collection
         from .services.market_archive_events import drain as drain_archive_events
         from .services.market_archive_decisions import drain as drain_archive_decisions
+        from .services.topbot_reclaim import finish_reviews
+        from .services.topbot_reclaim_log import writer as reclaim_writer
+        await asyncio.to_thread(finish_reviews)
+        if not await asyncio.to_thread(reclaim_writer.close):
+            logger.error("reclaim_history_unwritten_at_shutdown")
         if not await asyncio.to_thread(drain_archive_decisions):
             logger.error("market_archive_decisions_unwritten_at_shutdown")
         # Stop both independent producers even if one cannot drain. A short-
@@ -793,6 +800,7 @@ class BotWorkerRuntime:
             last_dom_episode = state.get("dom_episode_evaluated")
             resume_pending = state.get("practice_auto_resume_pending") is True
             from .services import topbot_reclaim as reclaim
+            from .services.topbot_reclaim_review import route
             wall = dom_run and reclaim.selected(dom_params)
             ticket = reclaim.checkpoint(run, config, self._wake_for_entry, now) if wall else None
             db.commit()
@@ -800,15 +808,18 @@ class BotWorkerRuntime:
             account_blocked = (user_id, account_id) in blocked_accounts
 
         if monotonic() < self._provider_retry_not_before_by_user.get(user_id, 0.0):
+            route(ticket, "provider_retry")
             return {"evaluated": False, "provider_ok": False}
         try:
             client = self._client_for_user(user_id)
         except Exception as exc:
+            route(ticket, "provider_unavailable")
             self._schedule_provider_retry(user_id, exc)
             raise
         provider_ok = False
         if resume_pending and not account_blocked:
             if not self._validate_practice_resume(run_id, user_id, account_id, client, now):
+                route(ticket, "practice_verification")
                 return {"evaluated": False, "provider_ok": False}
             provider_ok = True
             probed_users.add(user_id)
@@ -821,11 +832,13 @@ class BotWorkerRuntime:
                 accounts = client.list_accounts(only_active_accounts=False)
                 self._refresh_account_classifications(user_id, accounts, datetime.now(timezone.utc))
             except Exception as exc:
+                route(ticket, "provider_check_failed")
                 self._schedule_provider_retry(user_id, exc)
                 raise
             provider_ok = True
             self._clear_provider_retry(user_id)
         if account_blocked:
+            route(ticket, "position_or_reconciliation_pending")
             return {"evaluated": False, "provider_ok": provider_ok}
         if dom_run:
             from .services.topbot_depth import feed
@@ -842,6 +855,7 @@ class BotWorkerRuntime:
                     except Exception:
                         logger.error("topbot_profit_guard_storage_unavailable", extra={"bot_run_id": run_id})
                     logger.warning("topbot_profit_guard_unavailable", extra={"bot_run_id": run_id})
+                    route(ticket, "daily_limits_unavailable")
                     return {"evaluated": False, "provider_ok": False}
                 if roll_target and not guard.get("has_open_position"):
                     monitor = self._delivery_monitors.setdefault(run_id, DeliveryMonitor())
@@ -856,9 +870,11 @@ class BotWorkerRuntime:
                                                lambda r, c: _run_disarm_reason(r, c) is None):
                         if monitor.status == "rolled":
                             self._blocked_episodes.pop(run_id, None)
+                        route(ticket, "delivery_check")
                         return {"evaluated": False, "provider_ok": provider_ok}
                 if guard["trigger"]:
                     if wall:
+                        route(ticket, guard["trigger"])
                         return {"evaluated": False, "provider_ok": True}
                     try:
                         self._observe_daily_block(run_id, user_id, archive_contract, dom_params,
@@ -867,11 +883,13 @@ class BotWorkerRuntime:
                         logger.exception("blocked_trade_observation_failed", extra={"bot_run_id": run_id})
                     return {"evaluated": False, "provider_ok": True}
                 if guard.get("has_open_position"):
+                    route(ticket, "position_open")
                     # Keep the run armed. Position management runs independently
                     # and the next worker pass reads the broker again.
                     return {"evaluated": False, "provider_ok": True}
             from .services.topbot_session import runner_entry_pause_reason
             if runner_entry_pause_reason(now, symbol=archive_contract or "MNQ", trading_hours=trading_hours):
+                route(ticket, "session_paused")
                 # Scheduled downtime is idle, not a rejected BUY/SELL. Keep the
                 # run armed and leave qualifying episodes unconsumed. Position
                 # reconciliation and profit protection still run independently.
@@ -879,16 +897,20 @@ class BotWorkerRuntime:
             from .services.topbot_instrument_pause import entry_pause_reason
             if entry_pause_reason(state.get("instrument_pause"), contract_id=archive_contract,
                                   now=datetime.now(timezone.utc)):
+                route(ticket, "instrument_paused")
                 return {"evaluated": False, "provider_ok": provider_ok}
             # The cycle timestamp predates database/provider I/O. New ticks can
             # arrive during that work; compare their age with the clock read
             # under the feed lock, not with the earlier scheduling timestamp.
             depth = (reclaim.snapshot(user_id, account_id, archive_contract) if wall
                      else feed.snapshot(user_id, archive_contract))
+            if wall and not depth.get("ready"):
+                route(ticket, "expired_before_evaluation")
             roll = state.get("mnq_rollover")
             if roll and roll["contract_id"] == archive_contract and depth.get("episode_at"):
                 # A shared book might already have an episode from before this roll.
                 if datetime.fromisoformat(depth["episode_at"]) <= datetime.fromisoformat(roll["at"]):
+                    route(ticket, "previous_delivery")
                     return {"evaluated": False, "provider_ok": provider_ok}
             # Record each qualifying episode once. Idle decisions retain the
             # existing candle cadence rather than writing depth ticks to SQL.
@@ -897,6 +919,7 @@ class BotWorkerRuntime:
                 and abs(depth.get("imbalance", 0)) >= dom_params.get("imbalance_threshold", .1)
                 and depth.get("persistence_seconds", 0) >= dom_params.get("persistence_seconds", 30))
         if not evaluation_due:
+            route(ticket, "already_evaluated")
             return {"evaluated": False, "provider_ok": provider_ok}
 
         with self.session_factory() as db:
@@ -907,15 +930,19 @@ class BotWorkerRuntime:
                 .one_or_none()
             )
             if row is None:
+                route(ticket, "run_removed")
                 return {"evaluated": False, "provider_ok": provider_ok}
             current_run, current_config = row
             if roll_target and _bot_config_evaluation_snapshot(current_config) != roll_target.version:
+                route(ticket, "settings_changed")
                 return {"evaluated": False, "provider_ok": provider_ok}
             invalid_reason = _run_disarm_reason(current_run, current_config)
             if invalid_reason is not None:
+                route(ticket, invalid_reason)
                 return {"evaluated": False, "provider_ok": provider_ok}
             live_run = not bool(current_run.dry_run)
             if live_run and not _background_live_execution_enabled():
+                route(ticket, "worker_disabled")
                 transition_bot_run(
                     current_run,
                     "blocked",
@@ -992,6 +1019,9 @@ class BotWorkerRuntime:
                     except Exception:
                         logger.exception("forward_results_prepare_failed")
                 commit_started = monotonic()
+                if ticket and ticket[1]:
+                    route_codes = [str(event.code) for event in result.risk_events]
+                    route_id = getattr(result.decision, "id", None)
                 try:
                     db.commit()
                 except Exception:
@@ -1001,6 +1031,8 @@ class BotWorkerRuntime:
                     submit_archive_decision(prepared_archive, committed=False)
                     raise
                 commit_ms = round((monotonic() - commit_started) * 1000, 3)
+                if ticket and ticket[1]:
+                    route(ticket, result.status, codes=route_codes, decision_id=route_id)
                 if halt and not lease_lost:
                     try:
                         from .services.blocked_trades import record_halt
@@ -1043,6 +1075,7 @@ class BotWorkerRuntime:
                 # The evaluator either records a terminal audit or, for an
                 # explicitly classified pre-routing transient, leaves the run
                 # armed in retry_wait. Preserve either durable result.
+                route(ticket, "evaluation_error")
                 try:
                     db.commit()
                 except Exception:
