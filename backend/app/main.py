@@ -31,6 +31,7 @@ from cryptography.fernet import Fernet
 from urllib.parse import urlsplit
 
 from .services.account_refresh_requests import AccountRefreshRequests
+from .services import display_drain
 from .services.readiness_schema import schema_cache
 from .services import mnq_research_jobs as mnq_research
 from .database_errors import install_database_error_handlers
@@ -2907,7 +2908,9 @@ async def stream_projectx_market_depth(
                 if await request.is_disconnected():
                     break
                 try:
-                    event = await asyncio.wait_for(subscription.queue.get(), timeout=15.0)
+                    event = await display_drain.next_event(subscription.queue, timeout=15.0)
+                    if event is None:
+                        break
                 except asyncio.TimeoutError:
                     yield ": keepalive\n\n"
                     continue

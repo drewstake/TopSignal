@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path, PurePosixPath
 import stat
@@ -11,13 +12,14 @@ import zipfile
 def is_link(path: Path) -> bool:
     # Path.is_junction is unavailable on CI's Python 3.11. Detect all Windows
     # reparse points without following them, including directory junctions.
-    return path.is_symlink() or bool(getattr(path.lstat(), "st_file_attributes", 0) & 0x400)
+    info = path.lstat()
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400)
 
 
 def sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as source:
-        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+        for chunk in iter(lambda: source.read(64 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
 
@@ -119,8 +121,14 @@ def extract_bundle(bundle: Path, destination: Path, expected_manifest: str, init
 
 
 def verify_files(root: Path, inventory: dict[str, str]) -> None:
-    for name, checksum in inventory.items():
+    resolved = root.resolve()
+
+    def check(item):
+        name, checksum = item
         safe_name(name)
         path = root / name
-        if is_link(path) or not path.resolve().is_relative_to(root.resolve()) or sha256(path) != checksum:
+        if is_link(path) or not path.resolve().is_relative_to(resolved) or sha256(path) != checksum:
             raise ValueError(f"Release file drift: {name}")
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(check, inventory.items()))

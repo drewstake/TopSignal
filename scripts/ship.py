@@ -4,14 +4,18 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+import http.client
 import json
 import os
 from pathlib import Path
 import re
+import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 import zipfile
@@ -43,6 +47,33 @@ class Timing:
         folder.mkdir(exist_ok=True, parents=True)
         self.path = folder / "timing.json"
         self.data = json.loads(self.path.read_bytes()) if self.path.exists() else {"started": now(), "steps": []}
+        self.start = time.monotonic()
+        self.offset = len(self.data["steps"])
+        self.data["version"] = 2
+        self.history = []
+        # Old receipts used a different pipeline. Only estimate comparable
+        # stages with at least three recent, uninterrupted observations.
+        for path in sorted(folder.parent.glob("*/timing.json"), key=lambda p: p.stat().st_mtime, reverse=True)[:30]:
+            try:
+                row = json.loads(path.read_bytes())
+                if row.get("version") == 2 and row.get("verified") and row.get("attempts") == 1:
+                    self.history.append(row)
+            except (OSError, ValueError):
+                continue
+        self.data["attempts"] = self.data.get("attempts", 0) + 1
+
+    def report(self, message):
+        print(f"[+{time.monotonic()-self.start:.1f}s] {message}", flush=True)
+
+    def estimate(self, stage):
+        if stage == "wait for safe full switch":
+            return ""
+        values = [(datetime.fromisoformat(r["verified"]) - datetime.fromisoformat(s["start"])).total_seconds()
+                  for r in self.history if r.get("route", {}).get("lane") == self.data.get("route", {}).get("lane")
+                  for s in r["steps"] if s["step"] == stage and "error" not in s][:10]
+        if len(values) >= 3 and min(values) > 0 and max(values) <= min(values) * 1.5:
+            return f" (about {statistics.median(values):.0f}s left based on {len(values)} releases)"
+        return ""
 
     def verified(self):
         end = datetime.now(timezone.utc)
@@ -51,11 +82,22 @@ class Timing:
                            ("deploy_requested", "deploy_to_verified_seconds")):
             if key in self.data:
                 self.data[label] = round((end - datetime.fromisoformat(self.data[key])).total_seconds(), 3)
+        elapsed = {step["step"]: step["seconds"] for step in self.data["steps"][self.offset:] if "seconds" in step}
+        self.data["last_invocation"] = {
+            "preparation_seconds": round(sum(elapsed.get(k, 0) for k in (
+                "validate and package full release", "stage full release", "stage exact CI dashboard")), 3),
+            "ci_wait_seconds": elapsed.get("wait for exact-commit CI", 0),
+            "activation_seconds": elapsed.get("guarded full activation", elapsed.get("activate dashboard", 0)),
+            "verification_seconds": sum(v for k, v in elapsed.items() if k.endswith("through viewing connection")),
+        }
         write_atomic(self.path, self.data)
+        self.report("Verification passed. " + json.dumps(self.data["last_invocation"]))
+        if "push_to_verified_seconds" in self.data:
+            self.report(f"Push to verified in {self.data['push_to_verified_seconds']:.1f}s")
 
     @contextlib.contextmanager
     def step(self, name):
-        print(name, flush=True)
+        self.report(name + self.estimate(name))
         start = time.monotonic()
         row = {"step": name, "start": now()}
         self.data["steps"].append(row)
@@ -69,6 +111,58 @@ class Timing:
         finally:
             row.update(end=now(), seconds=round(time.monotonic() - start, 3))
             write_atomic(self.path, self.data)
+            if "error" not in row:
+                self.report(f"Completed {name} in {row['seconds']}s")
+
+
+def availability(samples):
+    """Sum observed failed-to-next-success intervals. Never infer unobserved uptime."""
+    gaps, failed = [], None
+    for at, ok in samples:
+        if not ok and failed is None:
+            failed = at
+        if ok and failed is not None:
+            gaps.append([failed, at])
+            failed = None
+    bounded = bool(samples and samples[0][1] and failed is None)
+    return dict(samples=len(samples), unavailable_seconds=round(sum(b-a for a, b in gaps), 3) if bounded else None,
+                intervals=gaps, bounded=bounded, max_interval_seconds=round(max(
+                    (b[0]-a[0] for a, b in zip(samples, samples[1:])), default=0), 3))
+
+
+@contextlib.contextmanager
+def observe_switch(timing):
+    # Measure the user's actual loopback path. These observations never
+    # substitute for the host's readiness, broker or recording gates.
+    start = time.monotonic()
+    stop = threading.Event()
+    def watch(name, port, path):
+        samples = []
+        while not stop.is_set():
+            at = round(time.monotonic()-start, 3)
+            connection = http.client.HTTPConnection("127.0.0.1", port, timeout=1.5)
+            try:
+                connection.request("GET", path)
+                response = connection.getresponse()
+                ok = response.status == 200 and bool(response.read())
+            except (http.client.HTTPException, OSError):
+                ok = False
+            finally:
+                connection.close()
+            if not samples or samples[-1][1] != ok:
+                timing.report(f"Viewing probe {name} {'available' if ok else 'unavailable'}")
+            samples.append((at, ok))
+            stop.wait(1)
+        return availability(samples)
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        jobs = {name: pool.submit(watch, name, port, path) for name, port, path in (
+            ("api", 8000, "/health"), ("worker", 8000, "/health/worker?require_enabled=true"), ("dashboard", 4173, "/bot"))}
+        try:
+            yield
+        finally:
+            stop.set()
+            timing.data["viewing_availability"] = {name: job.result() for name, job in jobs.items()}
 
 
 # Executed with the running release's interpreter. Only non-secret fields of
@@ -116,7 +210,14 @@ for n,t in c['companion_files'].items():
  b=Path(t).read_bytes()
  companions[n]=hashlib.sha256(b.replace(b'\\r\\n',b'\\n') if n.endswith('.py') else b).hexdigest()
 keys=['runtime_root','credential_script','bot_config_ids','companion_files','staging_root','releases_root']
+log=s/'activation.log'
+steps=[]
+if log.is_file():
+ raw=log.read_bytes()
+ text=raw.decode('utf-16' if raw.startswith(bytes([255,254])) else 'utf-8-sig',errors='replace')
+ steps=[dict(name=n,seconds=float(sec.replace(',','.'))) for n,sec in re.findall(r'Step ([a-z-]+): ([0-9]+[.,][0-9]+)s',text)]
 print(json.dumps(dict(release=str(r),backend=m['git_commit'],publisher=(r/'scripts/dashboard_release.py').is_file(),
+ host_steps=steps,preparation=json.loads((s/'preparation-seconds.json').read_bytes()) if (s/'preparation-seconds.json').exists() else {},
  complete=(s/'task-after.xml').exists() and (s/'recording-verification.json').exists(),
  dashboard_verified=not active or (f/'dashboard-receipts'/(active+'.verified.json')).is_file(),
  config={k:c[k] for k in keys}, companions=companions,files=files,**state)))
@@ -136,7 +237,7 @@ class Host:
         self.identity = """
 $t=Get-ScheduledTask -TaskName 'TopSignal Personal Device'
 $r=$t.Actions[0].WorkingDirectory
-if ($t.State -ne 'Running' -or $t.Actions.Count -ne 1 -or !$t.Actions[0].Arguments.Contains((Join-Path $r 'scripts\\run-production.ps1'))) {throw 'Unexpected running task'}
+if ($t.State -ne 'Running' -or $t.Settings.Priority -ne 4 -or $t.Actions.Count -ne 1 -or !$t.Actions[0].Arguments.Contains((Join-Path $r 'scripts\\run-production.ps1'))) {throw 'Unexpected running task'}
 $py=Join-Path $r 'backend\\.venv\\Scripts\\python.exe'
 """
 
@@ -185,27 +286,40 @@ if ($LASTEXITCODE) {{exit $LASTEXITCODE}}
 """))
 
 
-def ci_status(revision, repo, dashboard):
+def ci_status(revision, repo, dashboard, report=print, stop=None):
     required = {"Frontend tests", "Frontend quality"} if dashboard else {
         "Frontend tests", "Frontend quality", "Backend tests", "Database migrations", "Windows compatibility", "verify"}
     deadline = time.monotonic() + 1800
+    stop = stop or threading.Event()
+    previous = None
     while time.monotonic() < deadline:
+        if stop.is_set():
+            raise RuntimeError("Release stopped while CI was running")
         runs = gh("run", "list", "--repo", repo, "--workflow", "ci.yml", "--branch", "main", "--event", "push",
                   "--commit", revision, "--limit", "1", "--json", "databaseId,headSha")
         if runs and runs[0]["headSha"] == revision:
             run = gh("run", "view", str(runs[0]["databaseId"]), "--repo", repo, "--json",
-                     "attempt,databaseId,createdAt,conclusion,headSha,jobs,url")
-            if run["headSha"] != revision:
-                raise ValueError("CI returned another commit")
+                     "attempt,databaseId,createdAt,conclusion,headSha,jobs,url,event,headBranch")
+            if (run["headSha"] != revision or run["databaseId"] != runs[0]["databaseId"] or
+                    run["event"] != "push" or run["headBranch"] != "main"):
+                raise ValueError("CI returned another commit or event")
             if run["conclusion"] not in ("", "success", None) or any(j["conclusion"] in {
-                    "failure", "cancelled", "timed_out", "action_required"} for j in run["jobs"]):
+                    "failure", "cancelled", "timed_out", "action_required", "startup_failure", "stale"} or
+                    j["name"] in required and j["conclusion"] not in ("", None, "success") for j in run["jobs"]):
+                report("CI blocked the release " + run["url"])
                 raise RuntimeError("CI failed: " + run["url"])
             passed = {j["name"] for j in run["jobs"] if j["conclusion"] == "success"}
+            running = sorted(j["name"] for j in run["jobs"] if j.get("status") == "in_progress")
+            status = (run["attempt"], sorted(passed), running)
+            if status != previous:
+                report(f"CI attempt {run['attempt']} | {len(required & passed)}/{len(required)} gates passed | "
+                       f"{', '.join(running) or run['conclusion'] or 'queued'} | {run['url']}")
+                previous = status
             if required <= passed and (dashboard or run["conclusion"] == "success"):
                 return run
             if run["conclusion"] == "success":
                 raise RuntimeError("Required CI jobs missing: " + run["url"])
-        time.sleep(4)
+        stop.wait(2 if dashboard or not runs else 5)
     raise RuntimeError("Timed out waiting for exact-commit CI")
 
 
@@ -229,15 +343,31 @@ def ci_artifact(folder, revision, repo, run):
     return path, digest
 
 
-def clean_package(folder, revision):
+def verify_dashboard_attempt(repo, run):
+    # A partial rerun can mix successes from older attempts in 'gh run view'.
+    # Require both frontend suites, their aggregate gate and the artifact job
+    # in this attempt, even when unrelated backend jobs are still running.
+    path = f"repos/{repo}/actions/runs/{run['databaseId']}/attempts/{run['attempt']}/jobs?per_page=100"
+    jobs = gh("api", path)["jobs"]
+    for name in ("Frontend suite (1/2)", "Frontend suite (2/2)", "Frontend tests", "Frontend quality"):
+        matches = [j for j in jobs if j["name"] == name]
+        if (len(matches) != 1 or matches[0]["conclusion"] != "success"
+                or matches[0]["head_sha"] != run["headSha"] or matches[0]["run_id"] != run["databaseId"]):
+            raise ValueError(f"Missing successful {name} for this exact CI attempt")
+    if any(j.get("conclusion") not in (None, "success") for j in jobs):
+        raise ValueError("CI attempt has an unsuccessful job")
+
+
+def clean_package(folder, revision, timing=None):
     bundle = folder / "bundle"
     if bundle.exists():
         if verify_bundle(bundle)["git_commit"] != revision:
             raise ValueError("Cached full bundle belongs to another commit")
         return bundle
-    checkout = Path(tempfile.gettempdir()) / "ts-ship" / revision[:16]
-    if not checkout.exists():
-        git("worktree", "add", "--detach", str(checkout), revision)
+    checkout = Path.home() / ".codex" / "worktrees" / ("ship-" + revision[:16]) / "TopSignal"
+    with timing.step("isolated checkout") if timing else contextlib.nullcontext():
+        if not checkout.exists():
+            git("worktree", "add", "--detach", str(checkout), revision)
     if git("rev-parse", "HEAD", cwd=checkout) != revision or git("status", "--porcelain", cwd=checkout):
         raise ValueError("Private release checkout changed")
     env = dict(os.environ, TOPSIGNAL_TEST_PYTHON=sys.executable, PATH=str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"])
@@ -245,8 +375,11 @@ def clean_package(folder, revision):
         raise ValueError("Unexpected private Vite inputs in isolated release build")
     dependency_marker = folder / "installed"
     if not dependency_marker.exists() or not (checkout / "frontend/node_modules/typescript").exists():
-        for location in (checkout, checkout / "frontend"):
-            subprocess.run([NPM, "ci", "--no-audit", "--fund=false"], cwd=location, env=env, check=True)
+        def install(location):
+            subprocess.run([NPM, "ci", "--prefer-offline", "--no-audit", "--fund=false"], cwd=location, env=env, check=True)
+        with timing.step("install locked dependencies") if timing else contextlib.nullcontext():
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                list(pool.map(install, (checkout, checkout / "frontend")))
         dependency_marker.touch()
     # Keep failed attempts and their logs. A completed validation for these
     # exact inputs can be reused even if packaging was interrupted.
@@ -323,7 +456,9 @@ class ResearchWait:
         self.response.unlink(missing_ok=True)
 
     def report(self, sample):
-        if not sample["ready"]:
+        if sample["ready"]:
+            print("Broker and research window checks passed.", flush=True)
+        else:
             print(sample["reason"], flush=True)
         if sample.get("research") and self.approved_commit is None:
             write_atomic(self.path, self.request)
@@ -361,13 +496,17 @@ def main(argv):
     group.add_argument("--commit", help="resume the reviewed commit")
     group.add_argument("--rollback", metavar="COMMIT", help="roll back only this currently displayed dashboard")
     group.add_argument("--approve-research-gaps", metavar="SHA", help="approve early closure for the waiting full release")
-    p.add_argument("--message")
+    messages = p.add_mutually_exclusive_group()
+    messages.add_argument("--message")
+    messages.add_argument("--message-file", type=Path, help="UTF-8 commit subject and Markdown body")
     p.add_argument("--host-config", type=Path, default=ROOT / "tmp/release-host.json")
     p.add_argument("--prepare-only", action="store_true")
     p.add_argument("--install-publisher", action="store_true", help="first full switch after explicit approval")
     p.add_argument("--recover-market-session", action="store_true",
                    help="coordinate an upgraded recorder's confirmed ProjectX 429 with the full switch")
     args = p.parse_args(argv)
+    if args.message_file:
+        args.message = args.message_file.read_text(encoding="utf-8-sig")
     if args.recover_market_session and (args.prepare_only or args.rollback or args.approve_research_gaps):
         p.error("--recover-market-session requires a deployment")
     lock_dir = ROOT / "tmp/releases/ship"
@@ -425,9 +564,9 @@ def ship(args, cleanup):
         state = host.state()
         if not state["complete"]:
             raise ValueError("Current full switch lacks final receipts; inspect activation.log")
+        if state["active"] and not state["dashboard_verified"]:
+            raise ValueError("Dashboard switch lacks its health receipt; inspect or roll it back")
         if (state["active"] or state["backend"]) == revision:
-            if not state["dashboard_verified"]:
-                raise ValueError("Dashboard switch lacks its health receipt; inspect or roll it back")
             verify_page(state["files"], state["active"])
             if "verified" not in timing.data:
                 timing.verified()
@@ -448,10 +587,19 @@ def ship(args, cleanup):
     if args.recover_market_session and fast:
         raise ValueError("Market-session recovery requires a full release")
     repo = config["repository"]
+    # Report progress during preparation. The foreground re-reads the latest
+    # attempt if CI finished earlier, and activation still checks CI afresh.
+    stop_ci = threading.Event()
+    pool = cleanup.enter_context(ThreadPoolExecutor(max_workers=1))
+    cleanup.callback(stop_ci.set)
+    observer = pool.submit(ci_status, revision, repo, fast, timing.report, stop_ci)
     # Re-key full preparation whenever the serving baseline changes.
     if not fast:
         with timing.step("validate and package full release"):
-            bundle = clean_package(folder, revision)
+            bundle = clean_package(folder, revision, timing)
+            timing.data["local_checks"] = json.loads((bundle / "manifest.json").read_bytes())["validation"]["steps"]
+            if observer.done():
+                observer.result()
         with timing.step("stage full release"):
             prefix = f"ship-{revision[:12]}-{Path(state['release']).name[-12:]}-{(state['active'] or 'base')[:12]}"
             # An interrupted extraction has no integrity receipt. Preserve its
@@ -487,16 +635,20 @@ if (Test-Path "$p/ready.json") {{
                 if json.loads(ready) != expected_config:
                     raise ValueError("Prepared host configuration differs from the requested release")
             else:
-                remote(bundle, profile_path, False)
+                remote(bundle, profile_path, False, timing=timing)
         if not args.prepare_only and (state["publisher"] or args.install_publisher):
             research = ResearchWait(folder, revision, full_id)
             cleanup.callback(research.close)
             with timing.step("inspect full switch window while CI runs"):
                 sample = host.window(state["release"], directory, None)
+                timing.data["window"] = sample
                 research.report(sample)
                 sampled_at = time.monotonic()
     with timing.step("wait for exact-commit CI"):
-        run = ci_status(revision, repo, fast)
+        already_done = observer.done()
+        run = observer.result()
+        if already_done and not fast:
+            run = ci_status(revision, repo, fast, timing.report)
         timing.data["ci"] = {k:run[k] for k in ("url", "createdAt", "attempt")}
         timing.data["ci"]["jobs"] = [{k:j[k] for k in ("name","startedAt","completedAt","conclusion")} for j in run["jobs"]]
         completed = max(j["completedAt"] for j in run["jobs"] if not fast or j["name"] in {"Frontend quality", "Frontend tests"})
@@ -506,6 +658,7 @@ if (Test-Path "$p/ready.json") {{
         name = "dashboard-" + revision
         directory = host.staging + "/" + name
         with timing.step("stage exact CI dashboard"):
+            verify_dashboard_attempt(repo, run)
             archive, digest = ci_artifact(folder, revision, repo, run)
             files = inspect_artifact(archive, revision)
             existing = host.ps(f"""
@@ -540,6 +693,10 @@ $files=if (Test-Path -LiteralPath $receipt) {{Get-Content -Raw -LiteralPath $rec
             verify_page(state["files"], state["active"])
     if fast:
         with timing.step("activate dashboard"):
+            latest = ci_status(revision, repo, True, timing.report)
+            if (latest["databaseId"], latest["attempt"]) != (run["databaseId"], run["attempt"]):
+                raise ValueError("CI run or attempt changed while staging the dashboard")
+            verify_dashboard_attempt(repo, latest)
             ci_path = folder / "dashboard-ci.json"
             write_atomic(ci_path, dict(commit=revision, run=run["databaseId"], attempt=run["attempt"],
                                        digest=digest, verified_at=time.time()))
@@ -549,16 +706,18 @@ $files=if (Test-Path -LiteralPath $receipt) {{Get-Content -Raw -LiteralPath $rec
             try:
                 verify_page(files, revision)
             except Exception:
-                after = host.state()
-                if after["release"] == state["release"] and after["active"] == revision:
-                    host.dashboard("rollback", after, name, state["active"], "-")
-                    verify_page(state["files"], state["active"])
+                # The host rechecks release, current and previous pointers under
+                # the lock. Never require a successful fetch of the failed page
+                # as a prerequisite for that compare-and-swap rollback.
+                host.dashboard("rollback", dict(state, active=revision), name, state["active"], "-")
+                verify_page(state["files"], state["active"])
                 raise
     else:
         with timing.step("wait for safe full switch"):
             while not sample["ready"] or time.monotonic() - sampled_at > 15:
                 research.consume()
                 sample = host.window(state["release"], directory, research.approved_commit)
+                timing.data["window"] = sample
                 research.report(sample)
                 if sample["ready"]:
                     break
@@ -566,11 +725,13 @@ $files=if (Test-Path -LiteralPath $receipt) {{Get-Content -Raw -LiteralPath $rec
                     time.sleep(1)
                     if research.consume():
                         break
-        with timing.step("guarded full activation"):
+        with timing.step("guarded full activation"), observe_switch(timing):
             remote(bundle, profile_path, True, prepared=True, research_gap_commit=research.approved_commit,
-                   recover_market_session=args.recover_market_session)
+                   recover_market_session=args.recover_market_session, timing=timing)
         with timing.step("verify full release through viewing connection"):
             after = host.state()
+            timing.data["host_steps"] = after.get("host_steps", [])
+            timing.data["host_preparation_seconds"] = after.get("preparation", {})
             if after["backend"] != revision or after["active"] is not None or not after["complete"]:
                 raise ValueError("Unexpected serving identity after full switch")
             verify_page(after["files"], None)

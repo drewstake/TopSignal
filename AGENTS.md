@@ -7,6 +7,17 @@ Follow [the runbook](docs/releasing.md), preserve unrelated work and keep the lo
 app closed. Verify the served page before telling the user to refresh peteamdpc.
 Report the release lane and timing.
 
+For display changes, run focused regressions and `npm run preview:release`
+before shipping. Inspect the relevant screenshots in the reported folder.
+This builds production assets in isolation, uses fixture data in headless
+Chromium and leaves the local app closed. See [the runbook](docs/releasing.md)
+for setup, safe OHLCV samples and the scope of the browser checks.
+Keep display edits separate from unrelated changes. Let `ship` compare both
+serving commits and select the lane. Never force a fast publication, bypass a
+gate, auto-approve a research gap or rearm trading. For a dashboard release,
+report when backend CI is still running and check its eventual result. Report
+push-to-verified time separately from waits, retries and measured downtime.
+
 For every push or deployment, use the following PR template. Put it in the PR
 description when using a PR. For a direct push, including `release -- ship`,
 put it in the commit body after a short subject and a blank line. Fill in each

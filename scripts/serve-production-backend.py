@@ -25,11 +25,14 @@ def stop_requested(*paths: Path | None) -> bool:
     return False
 
 
-async def serve_until_stopped(server, shutdown_file: Path, poll_seconds: float = 0.5, stop_file: Path | None = None) -> None:
+async def serve_until_stopped(server, shutdown_file: Path, poll_seconds: float = 0.5,
+                              stop_file: Path | None = None, *, drain_viewers=None) -> None:
     async def watch_shutdown() -> None:
         while not server.should_exit:
             if stop_requested(shutdown_file, stop_file):
                 server.should_exit = True
+                if drain_viewers is not None:
+                    drain_viewers()
                 return
             await asyncio.sleep(poll_seconds)
 
@@ -59,13 +62,15 @@ def main() -> int:
     os.environ["TOPSIGNAL_DEPTH_RECORDER_STATUS"] = str(Path(args.stop_file).parent / "depth-recorder/status.json")
     sys.path.insert(0, str(Path(args.app_dir).resolve()))
     import uvicorn
+    from app.services import display_drain
 
     server = uvicorn.Server(uvicorn.Config(
         "app.main:app", host=args.host, port=args.port, workers=1,
         log_config=args.log_config, timeout_graceful_shutdown=30,
         limit_concurrency=100, timeout_keep_alive=5,
     ))
-    asyncio.run(serve_until_stopped(server, Path(args.shutdown_file), stop_file=Path(args.stop_file)))
+    asyncio.run(serve_until_stopped(server, Path(args.shutdown_file), stop_file=Path(args.stop_file),
+                                    drain_viewers=display_drain.request))
     return 0
 
 

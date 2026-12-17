@@ -8,6 +8,17 @@ function Assert-Equal($Actual, $Expected) {
 Assert-Equal (Test-PrivateEnvironmentFile '.env.example') $false
 Assert-Equal (Test-PrivateEnvironmentFile '.env') $true
 Assert-Equal (Test-PrivateEnvironmentFile '.env.production.local') $true
+
+# Direct FileSystemInfo reads must produce the same SID masks as Get-Acl.
+foreach ($target in @($PSScriptRoot, $PSCommandPath)) {
+    $item = Get-Item -LiteralPath $target
+    $provider = Get-AllowRightsBySid $item.FullName
+    $direct = Get-AllowRightsBySid $item.FullName $item
+    Assert-Equal $direct.OwnerSid $provider.OwnerSid
+    Assert-Equal $direct.Protected $provider.Protected
+    Assert-Equal $direct.Rights.Count $provider.Rights.Count
+    foreach ($sid in $provider.Rights.Keys) { Assert-Equal $direct.Rights[$sid] $provider.Rights[$sid] }
+}
 Assert-Equal (Test-PrivateEnvironmentFile 'main.py') $false
 
 # Exercise real SID descriptors, including an identity Windows cannot resolve.

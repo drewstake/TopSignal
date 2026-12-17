@@ -496,9 +496,13 @@ jobs:
         # PostgreSQL migration/concurrency acceptance stays in its serial job.
         run: python -m pytest -q -n 4 --dist=loadfile --durations=20
 
-  frontend_tests:
-    name: Frontend tests
+  frontend_shards:
+    name: Frontend suite (${{ matrix.shard }}/2)
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@v4
 
@@ -509,10 +513,18 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
 
       - name: Install frontend dependencies
-        run: npm --prefix frontend ci --no-audit --fund=false
+        run: npm --prefix frontend ci --prefer-offline --no-audit --fund=false
 
       - name: Run frontend tests
-        run: npm --prefix frontend test
+        run: npm --prefix frontend test -- --shard=${{ matrix.shard }}/2
+
+  frontend_tests:
+    name: Frontend tests
+    needs: frontend_shards
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "${{ needs.frontend_shards.result }}" = "success"
 
   frontend_quality:
     name: Frontend quality
@@ -528,9 +540,6 @@ jobs:
             backend/requirements.txt
             backend/requirements-test.txt
 
-      - name: Install backend dependencies for offline startup regression
-        run: python -m pip install --disable-pip-version-check -r backend/requirements-test.txt
-
       - uses: actions/setup-node@v4
         with:
           node-version: 20
@@ -539,26 +548,25 @@ jobs:
             package-lock.json
             frontend/package-lock.json
 
-      - name: Install frontend dependencies
-        run: npm --prefix frontend ci --no-audit --fund=false
-
-      - name: Frontend lint
-        run: npm --prefix frontend run lint -- --max-warnings=0
-
-      - name: Deployment script regressions
-        run: npm run test:dev-scripts
-
-      - name: Frontend production build
+      - name: Build, lint, audit and run deployment regressions
         env:
           VITE_API_BASE_URL: http://127.0.0.1:8000
           VITE_DEMO_MODE: "false"
           VITE_LOCAL_AUTH_ENABLED: "true"
-        run: npm --prefix frontend run build -- --base=/dashboard-builds/${{ github.sha }}/
-
-      - name: Dependency audits
         run: |
-          npm audit
-          node scripts/audit-frontend.cjs
+          python -m pip install --disable-pip-version-check -r backend/requirements-test.txt & deps=$!
+          npm --prefix frontend ci --prefer-offline --no-audit --fund=false
+          npm --prefix frontend run build -- --base=/dashboard-builds/${{ github.sha }}/ & build=$!
+          unset VITE_API_BASE_URL VITE_DEMO_MODE VITE_LOCAL_AUTH_ENABLED
+          npm --prefix frontend run lint -- --max-warnings=0 & lint=$!
+          (npm audit && node scripts/audit-frontend.cjs) & audits=$!
+          wait "$deps"
+          npm run test:dev-scripts & scripts=$!
+          failed=0
+          for pid in "$build" "$lint" "$audits" "$scripts"; do
+            wait "$pid" || failed=1
+          done
+          exit "$failed"
 
       - uses: actions/upload-artifact@v4
         if: github.event_name == 'push'
@@ -574,12 +582,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - group: bot
-            selection: bot
-          - group: remaining
-            selection: not bot
+        group: [1, 2, 3]
     env:
+      UV_CACHE_DIR: ${{ github.workspace }}\.uv-cache
       AUTH_REQUIRED: "true"
       TOPSIGNAL_DB_SCHEMA_INIT: skip
       DATABASE_URL: "sqlite+pysqlite:///:memory:"
@@ -594,15 +599,25 @@ jobs:
             backend/requirements.txt
             backend/requirements-test.txt
 
-      - name: Install backend dependencies
-        run: python -m pip install --disable-pip-version-check -r backend/requirements-test.txt
+      - uses: actions/cache@v4
+        with:
+          path: ${{ env.UV_CACHE_DIR }}
+          key: windows-uv-0.10.9-py311-${{ hashFiles('backend/requirements*.txt') }}
+
+      - name: Install and validate backend test dependencies
+        run: |
+          python -m pip install --disable-pip-version-check uv==0.10.9
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          uv pip install --python (Get-Command python).Source -r backend/requirements-test.txt
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -m pip check
 
       - name: Run backend tests with standard Windows paths
         working-directory: backend
         timeout-minutes: 10
         # Keep every test and standard Windows paths; isolate files across four
         # processes. PostgreSQL safety tests retain their separate serial lane.
-        run: python -m pytest -q -x -n 4 --dist=loadfile -k "${{ matrix.selection }}" -o faulthandler_timeout=60 --durations=30 --junitxml=windows-tests.xml
+        run: python -m pytest -q -x -n 4 --dist=loadfile --no-loadscope-reorder -p windows_shards --windows-shard=${{ matrix.group }} -o faulthandler_timeout=60 --durations=30 --junitxml=windows-tests.xml
 
       - name: Preserve Windows test evidence
         if: ${{ always() }}
@@ -613,22 +628,22 @@ jobs:
           retention-days: 14
 
       - uses: actions/setup-node@v4
-        if: matrix.group == 'bot'
+        if: matrix.group == 1
         with:
           node-version: 24
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
       - name: Install frontend dependencies
-        if: matrix.group == 'bot'
-        run: npm --prefix frontend ci --no-audit --fund=false
+        if: matrix.group == 1
+        run: npm --prefix frontend ci --prefer-offline --no-audit --fund=false
 
       - name: Run portable frontend dependency audit
-        if: matrix.group == 'bot'
+        if: matrix.group == 1
         run: node scripts/audit-frontend.cjs
 
       - name: Windows deployment script regressions
-        if: matrix.group == 'bot'
+        if: matrix.group == 1
         run: npm run test:dev-scripts
 
   windows_compatibility:

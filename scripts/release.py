@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
@@ -82,8 +83,9 @@ def validate(output: Path, workers: int, resume: Path | None = None) -> dict:
                TOPSIGNAL_BOT_WORKER_ALLOW_LIVE_EXECUTION="false")
     env.pop("PYTEST_ADDOPTS", None)
     env.pop("TOPSIGNAL_TEST_POSTGRES_URL", None)
+    order = ["-p", "windows_shards", "--no-loadscope-reorder"] if os.name == "nt" else []
     commands = [
-        ("backend", [sys.executable, "-m", "pytest", "-q", "-n", str(workers), "--dist=loadfile",
+        ("backend", [sys.executable, "-m", "pytest", "-q", "-n", str(workers), "--dist=loadfile", *order,
                      "-o", "faulthandler_timeout=60", f"--junitxml={output / 'backend.xml'}"], ROOT / "backend"),
         # Bound Vitest as well as pytest when running both suites together.
         ("frontend", [NPM, "--prefix", "frontend", "test", "--", f"--maxWorkers={workers}"], ROOT),
@@ -105,7 +107,7 @@ def validate(output: Path, workers: int, resume: Path | None = None) -> dict:
     # Reuse only completed test lanes from the same intact private checkout.
     commands.append(("production-build", [NPM, "--prefix", "frontend", "run", "build"], ROOT))
     rows, errors = [], []
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    with ThreadPoolExecutor(max_workers=5) as pool:
         jobs = []
         for name, command, cwd in commands:
             if name in cached and name in {"backend", "frontend", "lint", "scripts"}:
@@ -183,7 +185,8 @@ def check_ci(commit: str, repository: str) -> dict:
     if not re.fullmatch(r"[\w.-]+/[\w.-]+", repository):
         raise ValueError("Invalid GitHub repository")
     runs = json.loads(capture(["gh", "run", "list", "--repo", repository, "--commit", commit,
-                               "--workflow", "ci.yml", "--limit", "20", "--json", "databaseId,headSha,status,conclusion"]))
+                               "--workflow", "ci.yml", "--branch", "main", "--event", "push",
+                               "--limit", "20", "--json", "databaseId,headSha,status,conclusion"]))
     # Use the newest run, never an older success hiding a newer failure.
     if not runs or runs[0]["headSha"] != commit or runs[0]["conclusion"] != "success":
         raise RuntimeError("Latest CI run for this exact commit has not succeeded; candidate may be staged, not activated")
@@ -197,7 +200,7 @@ def check_ci(commit: str, repository: str) -> dict:
 
 
 def remote(bundle: Path, config_path: Path, activate: bool, *, prepared: bool = False,
-           research_gap_commit: str | None = None, recover_market_session: bool = False) -> None:
+           research_gap_commit: str | None = None, recover_market_session: bool = False, timing=None) -> None:
     manifest = verify_bundle(bundle)
     config = json.loads(config_path.read_text(encoding="utf-8"))
     required = {"host", "key", "staging_root", "releases_root", "previous_release", "runtime_root", "release_id", "repository", "credential_script", "bot_config_ids", "companion_files"}
@@ -217,7 +220,8 @@ def remote(bundle: Path, config_path: Path, activate: bool, *, prepared: bool = 
         subprocess.run([*ssh, "powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], check=True)
 
     def activate_candidate() -> None:
-        ci = check_ci(manifest["git_commit"], config["repository"])
+        with timing.step("recheck full CI before activation") if timing else contextlib.nullcontext():
+            ci = check_ci(manifest["git_commit"], config["repository"])
         if recover_market_session:
             ci["market_session_recovery_commit"] = manifest["git_commit"]
         if research_gap_commit is not None:
@@ -267,9 +271,10 @@ Set-Acl -LiteralPath $path -AclObject $acl
     for private in ("key", "host", "repository"):
         host_config.pop(private)
     (bootstrap / "host.json").write_text(json.dumps(host_config), encoding="utf-8")
-    subprocess.run(["scp", *ssh[1:-1], *[str(bundle / n) for n in ("source.zip", "frontend.zip", "manifest.json")],
-                    *[str(bootstrap / n) for n in ("release-host.ps1", "release-host.py", "release_lib.py", "host.json")],
-                    config["host"] + ":" + stage + "/"], check=True)
+    with timing.step("transfer archives and verified bootstrap") if timing else contextlib.nullcontext():
+        subprocess.run(["scp", *ssh[1:-1], *[str(bundle / n) for n in ("source.zip", "frontend.zip", "manifest.json")],
+                        *[str(bootstrap / n) for n in ("release-host.ps1", "release-host.py", "release_lib.py", "host.json")],
+                        config["host"] + ":" + stage + "/"], check=True)
     invoke(f"& {ps_quote(stage + '/release-host.ps1')} -Phase Prepare -Stage {ps_quote(stage)}; if (-not $?) {{ exit 1 }}")
     if activate:
         activate_candidate()

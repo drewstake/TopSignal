@@ -4,6 +4,7 @@ import asyncio
 from typing import Any, Mapping
 
 from .projectx_market_trades import MarketTradePublisher, MarketTradeQueue
+from . import display_drain
 from .projectx_order_book import (
     ProjectXMarketDepthSession,
     _depth_entries,
@@ -164,9 +165,9 @@ async def stream_market_prices(
         next_heartbeat = loop.time() + heartbeat_seconds
         while not await request.is_disconnected():
             try:
-                event = await asyncio.wait_for(
-                    subscription.queue.get(), timeout=max(0.0, next_heartbeat - loop.time()),
-                )
+                event = await display_drain.next_event(subscription.queue, next_heartbeat - loop.time())
+                if event is None:
+                    break
             except asyncio.TimeoutError:
                 next_heartbeat = loop.time() + heartbeat_seconds
                 yield _heartbeat_event(subscription)  # None falls back to an SSE comment

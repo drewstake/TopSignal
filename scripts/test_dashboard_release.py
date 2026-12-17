@@ -9,7 +9,7 @@ import unittest
 from urllib.request import urlopen
 import zipfile
 
-from dashboard_release import inspect_artifact, pointer, sha256, stage, switch, verify_page
+from dashboard_release import compare_continuity, inspect_artifact, pointer, sha256, stage, switch, verify_page
 from release_lib import companion_digest
 
 
@@ -100,6 +100,35 @@ def rehearsal(scratch, probe=lambda: {}, compare=lambda before, after: None, bro
 
 
 class DashboardTests(unittest.TestCase):
+    def test_process_or_recorder_drift_reverts_pointer_and_rechecks_old_assets(self):
+        host = load("release-host")
+        baseline = dict(pid=5, capture_id="stream", durable_events=10, rejected_events=0, errors=0,
+                        listeners=["4173/21/1", "8000/25/1"])
+        for change in (dict(pid=6), dict(durable_events=9), dict(errors=1), dict(rejected_events=2),
+                       dict(listeners=["4173/21/1", "8000/25/2"])):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as scratch:
+                root = Path(scratch)
+                (root / "dist").mkdir()
+                (root / "dist/index.html").write_text("old")
+                manifest = {"dist_sha256": {"frontend/dist/index.html": sha256(root / "dist/index.html")}}
+                revision = "a"*40
+                archive = root / "ci.zip"
+                prefix = "/dashboard-builds/"+revision+"/assets/view-12345678."
+                with zipfile.ZipFile(archive, "w") as out:
+                    out.writestr("index.html", f'<link href="{prefix}css"><script src="{prefix}js"></script>')
+                    out.writestr("assets/view-12345678.css", "css")
+                    out.writestr("assets/view-12345678.js", "js")
+                stage(root, archive, revision, sha256(archive))
+                checks = []
+                samples = iter([baseline, dict(baseline, **change)])
+                with self.assertRaises(ValueError):
+                    switch(root, None, revision, manifest, lambda: next(samples),
+                           lambda before, after: compare_continuity(host, before, after),
+                           lambda files, active: checks.append(active))
+                self.assertEqual(checks, [revision, None])
+                self.assertIsNone(pointer(root)["active"])
+                self.assertFalse((root/"dashboard-receipts"/(revision+".verified.json")).exists())
+
     def test_stage_failure_switch_old_tab_rollback_and_full_supersession(self):
         with tempfile.TemporaryDirectory() as scratch:
             rehearsal(Path(scratch))

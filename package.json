@@ -3,11 +3,13 @@
   "version": "1.0.0",
   "private": true,
   "devDependencies": {
-    "concurrently": "^9.2.5"
+    "concurrently": "^9.2.5",
+    "playwright": "1.62.1"
   },
   "scripts": {
     "start": "node scripts/dev.cjs --offline --topstep --pull-ledgers --open",
     "release": "node scripts/release.cjs",
+    "preview:release": "node scripts/preview-release.cjs",
     "db:init": "node scripts/db-init.cjs",
     "db:adopt-current": "node scripts/db-migrate.cjs --adopt-current --acknowledge-populated-database",
     "db:baseline": "node scripts/db-migrate.cjs --baseline",

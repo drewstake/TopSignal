@@ -1,0 +1,212 @@
+// Production assets in a fresh, network-isolated browser. No dev server,
+// local API, real sign-in, provider connection, account or persisted session.
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const { execFileSync } = require("node:child_process");
+const { pathToFileURL } = require("node:url");
+const { parseArgs } = require("node:util");
+
+const root = path.resolve(__dirname, "..");
+const frontend = path.join(root, "frontend");
+const origin = "http://127.0.0.1:45819";
+const api = "http://127.0.0.1:8000";
+const id = "CON.F.US.MNQ.H27";
+const contract = { name: "MNQH27", id, tick_size: 0.25, symbol_id: "F.US.MNQ", active_contract: true };
+
+function readBars(file) {
+  if (!file) return [];
+  if (fs.statSync(file).size > 1024 * 1024) throw Error("Use a small de-identified OHLCV sample");
+  const bars = JSON.parse(fs.readFileSync(file, "utf8"));
+  if (!Array.isArray(bars) || !bars.length || bars.length > 2000 ||
+      !bars.every(row => Array.isArray(row) && row.length === 5 && row.every(Number.isFinite) &&
+        Math.min(...row) >= 0 && row[1] >= Math.max(row[0],row[2],row[3]) && row[2] <= Math.min(row[0],row[3]))) {
+    throw Error("Expected chronological numeric [open, high, low, close, volume] rows only");
+  }
+  return bars;
+}
+
+function candles(params, sample) {
+  const now = Date.now(), unit_number = Number(params.unit_number);
+  const step = unit_number * (params.unit === "hour" ? 3600000 : 60000);
+  const end = Math.floor(Date.parse(params.end)/step)*step;
+  const rows = [];
+  for (let i = Math.min(700, Number(params.limit)+1); i >= 0; i--) {
+    const t = end-i*step;
+    if (t < Date.parse(params.start) || (t+step > now && params.include_partial_bar !== "true")) continue;
+    const open = 26143+Math.round((Math.sin(i/8)*13+Math.sin(i/3)*3-i*.18)*4)/4;
+    const close = open+Math.round(Math.sin(i*6.85)*16)/4;
+    const bar = sample.at(-1-i) ?? [open, Math.max(open,close)+2, Math.min(open,close)-2,
+      close, Math.round(1500+1100*Math.sin(i*1.4))];
+    rows.push({ id: null, contract_id: params.contract_id, symbol: params.symbol, unit: params.unit, unit_number,
+      live: false, timestamp: new Date(t).toISOString(), open: bar[0], high: bar[1], low: bar[2], close: bar[3],
+      volume: bar[4], is_partial: t+step > now, fetched_at: new Date(now).toISOString() });
+  }
+  return rows.slice(-Number(params.limit));
+}
+
+function options(status) {
+  const now = Date.now()/1000;
+  const expiry = new Date().toISOString().slice(0,10);
+  const series = [], walls = [], totals = { C: 0, P: 0 };
+  for (const side of ["C","P"]) {
+    for (let i = -15; i <= 15; i++) {
+      const exposure = Math.round(120000000/(1+Math.abs(i-(side === "C" ? 1 : -2))));
+      series.push({ side, strike: 630+i/4, price: 26145+Math.round(i*41.5)/4, volume: 700,
+        oi: 12000, exposure, expiry, iv: .24, delta: .34, gamma: .002 });
+      totals[side] += exposure;
+    }
+    series.filter(r => r.side === side).sort((a,b) => b.exposure-a.exposure).slice(0,5)
+      .forEach((r,i) => walls.push({ ...r, rank: i+1, expirations: [expiry], strength: r.exposure/totals[side], quoted: now-4 }));
+  }
+  return { series, dates: [expiry], scope: "today", status, server_time: now, expires: now+60,
+    close: now+500, snapshot: { contract: id, qqq: 630, future: 26145, ratio: 41.5, qqq_at: now-2,
+      available: now-1, oldest: now-5, net: totals.C-totals.P, totals, coverage: { webull: 45 }, walls,
+      flip: { price: 26136, strike: 629.8 }, zero: { net: 100500000, share: .5 }, duration: 4,
+      expirations: [expiry], regime: "balanced" } };
+}
+
+// Installed before the production bundle. Keep real readers, parsing, chart
+// updates, unsubscribe behavior and reconnect UI, substituting only the bytes.
+function marketStreams(apiOrigin) {
+  const fallback = window.fetch;
+  window.fetch = async (url, init) => {
+    const u = new URL(url instanceof Request ? url.url : url, location.href);
+    if (u.origin !== apiOrigin || !/^\/api\/projectx\/market-(price|depth|trades)\/stream$/.test(u.pathname) ||
+        (init?.method ?? "GET") !== "GET") return fallback(url, init);
+    const contract_id = u.searchParams.get("contract_id");
+    let timer, sequence = 0;
+    const body = new ReadableStream({
+      start(controller) {
+        const send = (event, data) => controller.enqueue(new TextEncoder().encode(
+          "event: "+event+"\ndata: "+JSON.stringify({ contract_id, ...data })+"\n\n"));
+        const state = () => send("state", { state: window.offline ? "disconnected" : "connected" });
+        state();
+        timer = setInterval(() => {
+          if (window.offline) return state();
+          const timestamp = new Date().toISOString(), price = 26143+Math.round(3*Math.sin(++sequence*.35))*.25;
+          if (u.pathname.includes("depth")) {
+            const rows = side => Array.from({ length: 48 }, (_, i) => ({
+              price: 26143+side*(i+(side<0 ? 0 : 1))*.25, size: 3+((i*77+234+30*side+sequence)%19)+(i===2 ? 22 : 0) }));
+            send("snapshot", { sequence, timestamp, bids: rows(-1), asks: rows(1) });
+          } else if (u.pathname.includes("trades")) {
+            send("trades", { dropped: 0, trades: [{ id: "trade"+sequence, timestamp, price, volume: sequence%21+1,
+              side: sequence%3 ? "buy" : "sell" }] });
+          } else send("price", { price, timestamp, symbol: u.searchParams.get("symbol") });
+        }, 175);
+        init?.signal?.addEventListener("abort", () => { clearInterval(timer); controller.close(); }, { once: true });
+      },
+      cancel() { clearInterval(timer); },
+    });
+    return new Response(body, { headers: { "content-type": "text/event-stream" } });
+  };
+}
+
+async function preview() {
+  const { chromium } = require("playwright");
+  const { values } = parseArgs({ options: { candles: { type: "string" }, dist: { type: "string" } } });
+  const bars = readBars(values.candles);
+  const folder = path.join(root, "tmp", "release-preview", String(Date.now()));
+  fs.mkdirSync(folder, { recursive: true });
+  const dist = values.dist ? path.resolve(values.dist) : path.join(folder, "dist");
+  console.log("Preview evidence", folder);
+  if (!values.dist) {
+    for (const key of Object.keys(process.env)) if (key.startsWith("VITE_")) delete process.env[key];
+    Object.assign(process.env, { VITE_API_BASE_URL: api, VITE_DEMO_MODE: "false", VITE_LOCAL_AUTH_ENABLED: "true" });
+    process.chdir(frontend);
+    const { build } = await import(pathToFileURL(require.resolve("vite", { paths: [frontend] })));
+    execFileSync(process.execPath, ["node_modules/typescript/bin/tsc", "-b"], { stdio: "inherit" });
+    await build({ envDir: false, build: { outDir: dist, emptyOutDir: false }, logLevel: "warn" });
+  }
+  const errors = [], captures = [];
+  let status = "live";
+  const browser = await chromium.launch({ headless: true, args: ["--proxy-server=http://127.0.0.1:0", "--proxy-bypass-list=<-loopback>"] });
+  try {
+    const context = await browser.newContext({ serviceWorkers: "block", viewport: { width: 1920, height: 1080 } });
+    await context.routeWebSocket("**/*", socket => { errors.push("Unexpected WebSocket"); return socket.close(); });
+    await context.route("**/*", async route => {
+      const request = route.request(), u = new URL(request.url()), p = u.pathname;
+      const params = Object.fromEntries(u.searchParams);
+      const json = data => route.fulfill({ json: data, headers: { "access-control-allow-origin": origin } });
+      // Never continue, proxy, log headers or read a real session.
+      if (u.origin === origin && request.method() === "GET") {
+        const file = p.replace(/^\/(?:dashboard-builds\/[a-f0-9]{40}\/)?/, "");
+        if (/^(?:assets\/[\w.-]+\.(?:js|css|woff2|png|svg)|topsignal\.svg)$/.test(file))
+          return route.fulfill({ path: path.join(dist, file) });
+        if (request.isNavigationRequest()) return route.fulfill({ path: path.join(dist, "index.html") });
+      }
+      if (u.origin === api) {
+        if (p === "/auth/local/device" && request.method() === "POST")
+          return json({ access_token: "fixture", user: { id: "fixture" }, expires_at: Date.now()/1000+3600 });
+        if (request.method() === "GET") {
+          if (p === "/auth/local/status") return json({ enabled: true, mode: "trusted_device" });
+          if (p === "/auth/local/session") return json({ user: { id: "fixture" }, expires_at: Date.now()/1000+3600 });
+          if (p.endsWith("/contracts/search")) return json([contract]);
+          if (p.endsWith("/candles")) return json(candles(params, bars));
+          if (p.endsWith("/nasdaq-gex/terminal")) return json(options(status));
+          if (p.startsWith("/api/")) return json([]);
+        }
+      }
+      errors.push("Blocked unexpected "+request.method()+" "+p);
+      return route.abort();
+    });
+    await context.addInitScript(marketStreams, api);
+    const page = await context.newPage();
+    page.setDefaultTimeout(10000);
+    page.on("pageerror", error => errors.push(error.message));
+    page.on("console", message => { if (message.type() === "error") errors.push(message.text()); });
+    async function capture(name) {
+      await page.evaluate(() => document.fonts.ready);
+      await page.screenshot({ path: path.join(folder, name+".png"), animations: "disabled" });
+      const layout = await page.evaluate(() => ({
+        width: innerWidth, height: innerHeight, scroll: document.documentElement.scrollWidth,
+        panels: [...document.querySelectorAll(".tm-pane:not([hidden])")].map(p => [p.clientWidth,p.clientHeight]),
+      }));
+      captures.push({ name, ...layout });
+      assert.ok(layout.scroll <= layout.width + 1, "Horizontal viewport overflow at "+name);
+      assert.ok(layout.panels.length && layout.panels.every(([w,h]) => w > 0 && h > 0), "Collapsed panel at "+name);
+    }
+    await page.goto(origin+"/terminal");
+    await page.locator(".tm-book .best").first().waitFor();
+    await page.locator(".tm-level").filter({ hasText: "QQQ Call wall" }).first().waitFor();
+    for (const [width,height] of [[1366,768],[2560,1440],[3440,1440],[1920,1080]]) {
+      await page.setViewportSize({ width, height });
+      await page.waitForTimeout(350);
+      await capture("terminal-"+width);
+    }
+    await page.getByRole("tab", { name: "GEX", exact: true }).click();
+    await page.locator(".tm-strike").first().waitFor();
+    await capture("gex");
+    const divider = page.getByRole("separator", { name: "Chart width" });
+    const before = await divider.getAttribute("aria-valuenow");
+    await divider.press("ArrowLeft");
+    const after = await divider.getAttribute("aria-valuenow");
+    assert.notEqual(after, before);
+    await page.getByRole("button", { name: /Measure price/ }).click();
+    await page.getByText("Choose start", { exact: true }).waitFor();
+    await page.keyboard.press("Escape");
+    status = "stale";
+    await page.reload();
+    assert.equal(await divider.getAttribute("aria-valuenow"), after);
+    await page.locator(".tm-source").getByText("Stale", { exact: true }).first().waitFor();
+    await capture("stale");
+    await page.evaluate(() => { window.offline = true; });
+    await page.getByText(/disconnected|reconnecting/i).first().waitFor();
+    await capture("disconnected");
+    status = "live";
+    await page.getByRole("link", { name: "Bot", exact: true }).click();
+    await page.waitForURL("**/bot**");
+    await page.getByRole("link", { name: "Terminal", exact: true }).click();
+    await page.evaluate(() => { window.offline = false; });
+    await page.locator(".tm-book .best").first().waitFor();
+    await capture("recovered");
+    assert.deepEqual(errors, []);
+    console.log("Preview passed", captures.length, "captures");
+  } finally {
+    await browser.close();
+    fs.writeFileSync(path.join(folder, "report.json"), JSON.stringify({ captures, errors }, null, 2));
+  }
+}
+
+if (require.main === module) preview().catch(error => { console.error(error); process.exitCode = 1; });
+module.exports = { readBars, candles };

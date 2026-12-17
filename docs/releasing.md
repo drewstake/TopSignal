@@ -7,7 +7,20 @@ tells you when the served page is verified and ready to refresh. Say “local on
 to keep the work in the checkout, or specify where to stop. Leave the local app closed.
 
 ```powershell
-npm run release -- ship --paths frontend/src/styles/workspace.css --message "Adjust dashboard spacing"
+$message = @'
+Adjust dashboard spacing
+
+## What changed
+Align the dashboard chart columns at laptop widths.
+## Why
+The final column clipped its units.
+## Impact
+Only the chart grid changes.
+## Validation
+Focused chart tests and isolated browser preview passed. Push CI and host verification pending.
+'@
+$message | Set-Content -Encoding UTF8 tmp/release-message.md
+npm run release -- ship --paths frontend/src/styles/workspace.css --message-file tmp/release-message.md
 ```
 
 Use exact tracked paths for whole-file edits. For partial files or new files,
@@ -19,15 +32,65 @@ Never stash, reset, add all files, or include another local commit to ship.
 
 The command pushes to main, overlaps CI with preparation, and reports the lane
 and reason. The running task, verified source, served HTML and both deployed
-revisions determine eligibility. Reviewed dashboard and chart components can
-ship JSX text, classes and literal SVG paint changes. Existing CSS presentation
-values can use the same lane. Changes to executable
-expressions, selectors, API/authentication, orders, dependencies, release
-tooling, backend or unrecognized files use the full lane. Frontend checks still
-run on the full push CI workflow. Dashboard publication needs both frontend
-jobs and the digest-verified production artifact for that push and run attempt.
+revisions determine eligibility. Every push still runs the complete CI workflow.
+Dashboard publication requires both frontend shards, the aggregate frontend
+gate, quality checks and a digest-verified production artifact from the same
+main push and attempt. Partial reruns with mixed attempts cannot publish.
+Unrelated jobs can finish in parallel. A known failed check blocks publication.
+Check the final run result even if the dashboard was already verified.
 The full lane requires every CI gate, isolated local validation and broker,
 research, migration, recorder, ACL and integrity gates.
+
+## Automatic routing
+
+The running backend's classifier compares regular Git blobs with both the
+backend and displayed dashboard. Accumulated changes must be safe in both
+comparisons. The candidate cannot widen its own permissions. Examples include
+
+- Scoped chart, Terminal, navigation and analytics spacing, typography, grid
+  and color rules, including supported media queries. Theme RGB values and
+  six-digit palette swatches can change. Selectors and declarations outside
+  the reviewed grammar must stay fixed.
+- Literal JSX text, classes and SVG paint in named components. A restricted
+  TypeScript expression grammar also covers display calculations, chart
+  measurements, panel sizing, ordering and appearance defaults in audited
+  leaves. Read-only expressions may vary inside existing slots. Imports,
+  arbitrary event handlers, side effects, account/session bindings, storage
+  access, network calls and data contracts stay fixed.
+- New or appended tests for reviewed components. The production build excludes
+  test content from Tailwind and rejects test modules in the import graph.
+  Changing an existing assertion or removing a test requires full validation.
+
+Other changes use the full lane, including new runtime modules, ambiguous
+syntax, trading controls, account management, API/auth, dependencies, migrations,
+release tooling and mixed changes. Pending migrations still block routine
+activation. Never weaken the classifier to publish a specific commit.
+For a diagnostic comparison, from the repository root run
+`node scripts/dashboard-eligibility.cjs <backend> <dashboard> <candidate>`
+using exact local Git revisions. Only ship's deployed classifier is authoritative.
+
+## Isolated visual preview
+
+After `npm ci` and `npm --prefix frontend ci`, install the matching browser once
+with `npx playwright install chromium --only-shell`. Run `npm run preview:release`
+for frontend work. It type-checks, builds with production loopback settings and
+private Vite inputs disabled, and tests a clean headless browser without a
+listening server or live account. Every request is intercepted. WebSockets,
+unexpected writes and outside requests fail the check. Only the synthetic
+device sign-in can POST. The market fixtures provide candles, depth, prices,
+trades and options, including stale, disconnected and recovered states.
+
+Inspect PNGs and `report.json` under the printed `tmp/release-preview` directory.
+Coverage includes Terminal at 1366×768, 1920×1080, 2560×1440 and 3440×1440,
+GEX, measurement mode, divider persistence, Bot navigation and console errors.
+Add a focused regression or preview action for changes outside those flows.
+Review affected screens visually. Dimensions alone cannot detect every overlap.
+Use `-- --dist <unpacked-build>` to inspect existing release assets. With
+`-- --candles <file>`, supply a previously approved, de-identified read-only
+sample of up to 2,000 chronological numeric [open, high, low, close, volume]
+rows in JSON. Timestamps are simulated. Live production data requests are
+excluded because some reads refresh provider caches. Never supply private
+configuration, user data or full recording archives.
 
 If you ask to prepare a change and hold it for “okay deploy”, the agent adds
 `--prepare-only` to the normal ship command. This pushes, tests and stages the
@@ -55,6 +118,19 @@ activation.log before another switch. For a dashboard rollback run
 `npm run release -- ship --rollback <currently-displayed-dashboard-sha>`.
 The target for the first real dashboard shipment is 2–3 minutes from push
 through verified viewing bytes. Record actual wall time and CI job timestamps.
+
+Each invocation prints elapsed time, stages, CI jobs, blockers, research status
+and verification. Remaining-time estimates require three or more comparable
+single-attempt observations with a maximum/minimum ratio at most 1.5. Treat
+safe-window waits as unbounded. Version 2 timing receipts include CI gate
+duration versus residual waiting, local checks, checkout, install, transfer,
+host preparation, activation and viewing verification. Child steps overlap
+parent steps. Never sum the whole list. During full activation, independent
+one-second viewing probes estimate API, worker health and dashboard outages
+from first failure to next success. Unbounded samples report null. Intervals
+include connection effects and are separate from host graceful stop and startup.
+Dashboard continuity uses the before/after listener identities and independent
+recorder samples. A receipt cannot resolve an interruption on its own.
 
 **One-time installation.** Prepare with `ship --commit <sha> --prepare-only`.
 Ask before the first production switch. On this PC, port 4173 has a separate
@@ -161,13 +237,31 @@ on shutdown, retaining received bars and its old cursor for an idempotent retry.
 Both archive producers are asked to drain even if either one times out; a failed
 drain still prevents the worker from releasing its lease as a clean shutdown.
 
-Both Linux and Windows offline CI suites run all tests with four isolated
-workers. PostgreSQL safety acceptance remains in its separate serial lane.
+Long-lived browser SSE readers observe the existing shutdown request and
+close subscriptions through their normal cleanup. The worker, archive and
+recorder drains and Uvicorn's 30-second grace limit remain intact.
+Post-start integrity hashing runs inside the first recording observation
+interval. Both ten-second minimum intervals and all three samples are required.
+
+Linux runs four isolated offline workers. Each of three Windows runners uses
+four workers, keeping each file together. The plugin assigns every collected
+file to exactly one group, longest estimated work first, with a reserve for
+Windows script checks. New files receive a default weight. The local full
+suite uses the same ordering without partitioning. Update the estimates in
+`backend/windows-durations.json` from recent Windows JUnit file totals when
+job times drift. Cached uv downloads speed up fresh Windows test installs
+and pip checks the resulting environment. Production still uses its own
+verified dependencies. PostgreSQL safety acceptance remains serial.
 Manual-order tests copy a closed, empty schema into a fresh SQLite file for each
 test; real transactions, disk persistence and separate observer connections are
 preserved.
 
 ## Benchmarking
+
+See the [December 16 baseline and isolated comparisons](audits/2026-12-16/release-performance.md).
+The command `backend/.venv/Scripts/python scripts/benchmark-display-drain.py`
+compares four idle SSE viewers on a disposable loopback fixture with identical
+grace periods. It never launches the application or trading worker.
 
 ```powershell
 backend/.venv/Scripts/python scripts/benchmark-backend-tests.py --workers 2 4 --repeat 2 --output tmp/windows-benchmark

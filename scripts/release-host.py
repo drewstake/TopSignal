@@ -109,6 +109,15 @@ def copy_environment(source: Path, destination: Path) -> None:
 
 
 def prepare(stage: Path, config: dict, candidate: Path, previous: Path) -> None:
+    timings = {}
+    started = time.monotonic()
+
+    def mark(name):
+        nonlocal started
+        end = time.monotonic()
+        timings[name] = round(end - started, 3)
+        started = end
+
     manifest = verify_bundle(stage, config["manifest_sha256"])
     if manifest["git_commit"] != config["git_commit"]:
         raise ValueError("Unexpected commit in bundle")
@@ -127,6 +136,7 @@ def prepare(stage: Path, config: dict, candidate: Path, previous: Path) -> None:
 
     extract_bundle(stage, candidate, config["manifest_sha256"], initialize=protect_new_directory)
     check_companions(config, candidate)
+    mark("verify_baseline_and_extract")
     environment = previous / "backend/.env"
     if not environment.is_file():
         raise ValueError("Previous private environment missing")
@@ -152,6 +162,7 @@ def prepare(stage: Path, config: dict, candidate: Path, previous: Path) -> None:
     unchanged = ((previous / "backend/requirements.txt").read_bytes().replace(b"\r\n", b"\n")
                  == (candidate / "backend/requirements.txt").read_bytes().replace(b"\r\n", b"\n"))
     target_venv = candidate / "backend/.venv"
+    mark("private_configuration")
     if unchanged:
         source_venv = (previous / "backend/.venv").resolve()
         copy_environment(source_venv, target_venv)
@@ -159,24 +170,36 @@ def prepare(stage: Path, config: dict, candidate: Path, previous: Path) -> None:
         subprocess.run([sys.executable, "-m", "venv", str(target_venv)], check=True)
         subprocess.run([str(target_venv / "Scripts/python.exe"), "-m", "pip", "install", "--disable-pip-version-check",
                         "-r", str(candidate / "backend/requirements.txt")], check=True)
+    mark("copy_environment" if unchanged else "install_environment")
     python = str(target_venv / "Scripts/python.exe")
     subprocess.run([python, "-m", "pip", "check"], check=True)
     prefix = subprocess.check_output([python, "-c", "import sys; print(sys.prefix)"], text=True).strip()
     if Path(prefix).resolve() != target_venv.resolve():
         raise ValueError("Candidate Python resolves outside its own environment")
-    if unchanged and inventory(target_venv) != inventory(source_venv):
-        raise ValueError("Copied Python environment differs from the immutable source")
+    mark("validate_environment")
     spec = importlib.util.spec_from_file_location("preserve_assets", candidate / "scripts/preserve-frontend-assets.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     module.preserve_assets(candidate / "frontend/dist", previous / "frontend/dist")
+    mark("preserve_assets")
     verify_files(previous, baseline)
+    # Compare the exact inventories being sealed. Each later verification
+    # independently reopens both environments after ACL setup and at switch.
+    dependencies = inventory(target_venv)
+    previous_dependencies = inventory((previous / "backend/.venv").resolve())
+    if unchanged and dependencies != previous_dependencies:
+        raise ValueError("Copied Python environment differs from the immutable source")
+    candidate_files = inventory(candidate)
+    if any(candidate_files.get(name) != digest for group in ("source_sha256", "dist_sha256")
+           for name, digest in manifest[group].items()):
+        raise ValueError("Installed files differ from verified bundle")
+    mark("compare_installed_files")
+    write_json(stage / "preparation-seconds.json", timings)
     write_json(stage / "prepared.json", {"manifest_sha256": config["manifest_sha256"],
                "previous": str(previous), "candidate": str(candidate), "previous_files": baseline,
-               "candidate_files": inventory(candidate), "dependencies_reused": unchanged,
+               "candidate_files": candidate_files, "dependencies_reused": unchanged,
                "config_sha256": sha256(stage / "host.json"),
-               "dependency_files": inventory(target_venv),
-               "previous_dependency_files": inventory((previous / "backend/.venv").resolve())})
+               "dependency_files": dependencies, "previous_dependency_files": previous_dependencies})
 
 
 def verify(stage: Path, candidate: Path, previous: Path) -> None:
@@ -536,7 +559,7 @@ def check_independent_recording(before: dict, after: dict) -> None:
         raise ValueError("Independent recording durability regressed")
 
 
-def monitor_recording(stage: Path) -> None:
+def monitor_recording(stage: Path, integrity_check=None) -> None:
     config = json.loads((stage / "host.json").read_text(encoding="utf-8"))
     latest = json.loads((stage / "broker-latest.json").read_text(encoding="utf-8"))
     # A deliberately disarmed bot has no application capture. The independent
@@ -547,13 +570,25 @@ def monitor_recording(stage: Path) -> None:
     independent = [independent_recording(config)]
     check_independent_recording(baseline, independent[0])
     samples = [recording(accounts)] if accounts else []
-    for _ in range(2):
-        time.sleep(10)
+    integrity_seconds = None
+    for index in range(2):
+        if index == 0 and integrity_check is not None:
+            # Fill only the idle portion of the first observation interval.
+            # Never shorten either interval or issue a receipt after drift.
+            start = time.monotonic()
+            integrity_check()
+            integrity_seconds = time.monotonic() - start
+            print(f"Post-start integrity verified in {integrity_seconds:.3f}s", flush=True)
+            time.sleep(max(0, 10 - integrity_seconds))
+        else:
+            time.sleep(10)
         independent.append(independent_recording(config))
         check_independent_recording(baseline, independent[-1])
+        check_independent_recording(independent[-2], independent[-1])
         if accounts:
             samples.append(recording(accounts))
             check_recording(samples[0], samples[-1])
+            check_recording(samples[-2], samples[-1])
     studies = study_freshness(latest["configs"])
     if (stage / "recorder-session-restored.json").exists():
         settled = market_recovery_reading(config)
@@ -562,7 +597,7 @@ def monitor_recording(stage: Path) -> None:
             raise ValueError("Recovered MNQ recording stopped advancing after the switch")
         independent.append(settled)
     write_json(stage / "recording-verification.json", {"study_freshness": studies, "samples": samples, "active_accounts": accounts,
-               "independent_samples": independent, "verified": True})
+               "independent_samples": independent, "integrity_seconds": integrity_seconds, "verified": True})
 
 
 def migration_check(root: Path) -> None:
@@ -576,7 +611,8 @@ def migration_check(root: Path) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["prepare", "verify", "gate", "window", "health", "recording", "recover-market", "migration-check"])
+    parser.add_argument("command", choices=["prepare", "verify", "gate", "window", "health", "recording",
+                                           "verify-recording", "recover-market", "migration-check"])
     parser.add_argument("--stage", required=True, type=Path)
     parser.add_argument("--previous", action="store_true")
     parser.add_argument("--record", action="store_true")
@@ -615,6 +651,8 @@ def main() -> None:
         print(json.dumps(health(config, root)))
     elif args.command == "migration-check":
         migration_check(root)
+    elif args.command == "verify-recording":
+        monitor_recording(stage, lambda: verify(stage, candidate, previous))
     else:
         monitor_recording(stage)
 

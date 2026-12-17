@@ -101,7 +101,10 @@ def test_backend_shutdown_file_gracefully_stops_and_drains_watcher(tmp_path):
 
     async def exercise():
         server = Server()
-        await asyncio.wait_for(module.serve_until_stopped(server, marker, 0.001), 1)
+        requests = []
+        await asyncio.wait_for(module.serve_until_stopped(server, marker, 0.001,
+                                                         drain_viewers=lambda: requests.append(server.should_exit)), 1)
+        assert requests == [True]
         assert server.entered and server.drained
         assert len(asyncio.all_tasks()) == 1
         # A preexisting stop request never starts a server.

@@ -71,9 +71,13 @@ function Resolve-PowerShellExecutable {
     return (Get-Command $hostName -ErrorAction Stop).Source
 }
 
-function Get-AllowRightsBySid([string]$Path) {
+function Get-AllowRightsBySid([string]$Path, $Item) {
     $rights = @{}
-    $acl = Get-Acl -LiteralPath $Path
+    # On Windows PowerShell 5.1 the enumerated FileSystemInfo can read a
+    # fresh descriptor directly, without resolving a provider path per file.
+    $acl = if ($null -ne $Item -and $PSVersionTable.PSEdition -eq 'Desktop') {
+        $Item.GetAccessControl([Security.AccessControl.AccessControlSections]'Access,Owner')
+    } else { Get-Acl -LiteralPath $Path }
     # Request SIDs directly: resolving every ACE to a name and back is expensive
     # across thousands of files and can silently omit unresolvable identities.
     foreach ($rule in $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
@@ -191,7 +195,7 @@ function Assert-HardenedDeployment(
         }
         # One fresh OS read per item per validation pass, shared by all checks.
         # Nothing is cached across preparation, activation or later invocations.
-        $access = Get-AllowRightsBySid $item.FullName
+        $access = Get-AllowRightsBySid $item.FullName $item
         Assert-RequiredRights -Path $item.FullName -Sid $ServiceSid -RequiredRights $requiredRights -ForbidWrite -Access $access
         Assert-NoBroadWrite -Path $item.FullName -Access $access
         if ($privateEnvironment) { Assert-PrivateDataAcl -Path $item.FullName -ServiceSid $ServiceSid -Access $access }

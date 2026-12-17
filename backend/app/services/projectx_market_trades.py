@@ -9,6 +9,7 @@ from time import time_ns
 from uuid import uuid4
 
 from .projectx_order_book import _json_number, _parse_decimal
+from . import display_drain
 
 
 def _loss_data(dropped, times):
@@ -95,7 +96,9 @@ async def stream_market_trades(request, subscription, *, interval_seconds: float
                        "observed_at_ms": time_ns() // 1_000_000}}
         while not await request.is_disconnected():
             try:
-                first = await asyncio.wait_for(subscription.queue.get(), timeout=15)
+                first = await display_drain.next_event(subscription.queue, timeout=15)
+                if first is None:
+                    break
             except asyncio.TimeoutError:
                 yield None
                 continue

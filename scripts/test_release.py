@@ -226,6 +226,7 @@ class ReleaseTests(unittest.TestCase):
                 for name, value in dict(ROOT=self.root, Host=lambda _: target, git=lambda *args: revision,
                                         select_commit=lambda *args: revision, ci_status=lambda *args: run,
                                         ci_artifact=lambda *args: (self.bundle, "hash"), inspect_artifact=lambda *args: files,
+                                        verify_dashboard_attempt=lambda *args: None,
                                         output=lambda *args, **kwargs: b'{"lane":"dashboard","reason":"label"}').items():
                     stack.enter_context(patch.object(ship, name, value))
                 view = stack.enter_context(patch.object(ship, "verify_page"))
@@ -233,6 +234,22 @@ class ReleaseTests(unittest.TestCase):
                 self.assertEqual([c.args[0] for c in target.dashboard.call_args_list], actions)
                 view.assert_called_with(files, revision)
                 self.assertEqual(target.upload.call_count, 1 + (staged["digest"] != "hash"))
+
+    def test_interrupted_switch_cannot_stage_another_release(self):
+        from argparse import Namespace
+        revision = "a"*40
+        config = self.root / "connection.json"
+        config.write_text(json.dumps(dict(key="fixture", host="viewer@host", repository="owner/repo",
+                                          staging_root="C:/staging")))
+        for state in (dict(complete=False), dict(complete=True, active="b"*40, dashboard_verified=False)):
+            with self.subTest(state=state), contextlib.ExitStack() as stack:
+                target = Mock()
+                target.state.return_value = state
+                with patch.multiple(ship, ROOT=self.root, Host=lambda _: target, git=lambda *args: revision,
+                                    select_commit=lambda *args: revision), self.assertRaisesRegex(ValueError, "lacks"):
+                    ship.ship(Namespace(host_config=config, rollback=None), stack)
+                target.dashboard.assert_not_called()
+                target.upload.assert_not_called()
 
     def test_recording_gate_rejects_loss_restart_missing_state_and_durability_regression(self):
         first = {"1": {"state": "recording", "capture_id": "same", "durable_events": 10, "dropped_events": 0}}
@@ -352,6 +369,18 @@ class ReleaseTests(unittest.TestCase):
             application.assert_not_called()
             study.assert_called_once()
         self.assertTrue(json.loads((self.bundle / "recording-verification.json").read_text())["verified"])
+        receipt = self.bundle / "recording-verification.json"
+        receipt.unlink()
+        with patch.object(host, "independent_recording", return_value=sample), patch.object(host, "study_freshness", return_value=[]), \
+                patch.object(host.time, "sleep") as sleep, patch.object(host.time, "monotonic", side_effect=[0, 6, 8]):
+            with self.assertRaisesRegex(ValueError, "drift"):
+                host.monitor_recording(self.bundle, Mock(side_effect=ValueError("drift")))
+            self.assertFalse(receipt.exists())
+            verified = Mock()
+            host.monitor_recording(self.bundle, verified)
+            verified.assert_called_once()
+            self.assertEqual([c.args[0] for c in sleep.call_args_list], [8, 10])
+        self.assertEqual(json.loads(receipt.read_text())["integrity_seconds"], 2)
 
     def test_ci_requires_all_jobs_and_exact_commit_and_latest_success(self):
         jobs = [{"name": name, "conclusion": "success"} for name in
@@ -367,6 +396,78 @@ class ReleaseTests(unittest.TestCase):
             with patch.object(release, "capture", side_effect=[json.dumps(listing), json.dumps(changed)]):
                 with self.assertRaises(RuntimeError):
                     release.check_ci("a" * 40, "owner/repo")
+
+    def test_dashboard_gate_waits_for_frontend_and_rejects_failed_or_wrong_push(self):
+        revision = "a"*40
+        listing = [dict(databaseId=12, headSha=revision)]
+        detail = dict(databaseId=12, headSha=revision, attempt=1, event="push", headBranch="main",
+                      url="ci", conclusion="", jobs=[dict(name=name, conclusion="success")
+                      for name in ("Frontend quality", "Frontend tests")] +
+                      [dict(name="Windows tests (1)", status="in_progress", conclusion="")])
+        def observed(run, dashboard=True):
+            with patch.object(ship, "gh", side_effect=[listing, run]):
+                return ship.ci_status(revision, "owner/repo", dashboard, lambda _: None)
+        self.assertEqual(observed(detail), detail)
+        for run in (dict(detail, databaseId=11), dict(detail, event="pull_request"),
+                    dict(detail, headSha="b"*40), dict(detail, headBranch="dev")):
+            with self.assertRaises(ValueError):
+                observed(run)
+        for run in (dict(detail, conclusion="failure"), dict(detail, conclusion="success", jobs=detail["jobs"][:1]),
+                    dict(detail, jobs=[*detail["jobs"][:2], dict(name="Backend tests", conclusion="failure")]),
+                    dict(detail, jobs=[dict(name="Frontend tests", conclusion="skipped")])):
+            with self.assertRaises(RuntimeError):
+                observed(run)
+        with self.assertRaises(RuntimeError):
+            observed(dict(detail, conclusion="success"), dashboard=False)
+
+    def test_partial_rerun_or_unrelated_failure_blocks_publication(self):
+        run = dict(databaseId=12, headSha="a"*40, attempt=2)
+        jobs = [dict(name=name, head_sha=run["headSha"], run_id=12, conclusion="success") for name in
+                ("Frontend suite (1/2)", "Frontend suite (2/2)", "Frontend tests", "Frontend quality")]
+        with patch.object(ship, "gh", return_value=dict(jobs=jobs)) as fetch:
+            ship.verify_dashboard_attempt("owner/repo", run)
+            self.assertIn("/12/attempts/2/", fetch.call_args.args[-1])
+        for stale in (jobs[1:], jobs+jobs, jobs+[dict(name="Backend", conclusion="failure")],
+                      [dict(jobs[0], head_sha="b"*40), *jobs[1:]]):
+            with patch.object(ship, "gh", return_value=dict(jobs=stale)), self.assertRaises(ValueError):
+                ship.verify_dashboard_attempt("owner/repo", run)
+
+    def test_dashboard_artifact_pins_attempt_commit_run_and_digest(self):
+        revision = "a"*40
+        run = dict(databaseId=12, attempt=2)
+        path = self.root / "dashboard.zip"
+        path.write_bytes(b"verified")
+        item = dict(id=1, name=f"dashboard-{revision}-2", expired=False, digest="sha256:"+sha256(path),
+                    workflow_run=dict(head_sha=revision, id=12))
+        def load(items):
+            with patch.object(ship, "gh", return_value=dict(artifacts=items)):
+                return ship.ci_artifact(self.root, revision, "owner/repo", run)
+        self.assertEqual(load([item]), (path, sha256(path)))
+        for items in ([item, item], [dict(item, expired=True)], [dict(item, name=f"dashboard-{revision}-1")],
+                      [dict(item, workflow_run=dict(head_sha=revision, id=11))], [dict(item, digest=None)]):
+            with self.assertRaises(ValueError):
+                load(items)
+        path.write_bytes(b"tampered")
+        with patch.object(ship.subprocess, "run"), self.assertRaisesRegex(ValueError, "digest mismatch"):
+            load([item])
+
+    def test_availability_never_reports_unbounded_gaps_as_uptime(self):
+        for samples in ([], [(0, False), (5, True)], [(1, True), (3, False)]):
+            self.assertIsNone(ship.availability(samples)["unavailable_seconds"])
+        self.assertEqual(ship.availability([(1, True), (3, False), (4, False), (7, True),
+                                            (8, False), (9, True)])["unavailable_seconds"], 5)
+
+    def test_windows_shards_cover_every_file_once_including_new_tests(self):
+        path = Path(__file__).resolve().parents[1] / "backend/windows_shards.py"
+        spec = importlib.util.spec_from_file_location("schedule", path)
+        plugin = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(plugin)
+        paths = [*path.parent.glob("tests/test_*.py"), Path("tests/test_future.py")]
+        weights = json.loads(path.with_name("windows-durations.json").read_bytes())
+        plan = plugin.schedule(paths, weights)
+        self.assertEqual(plugin.schedule(reversed(paths), weights), plan)
+        self.assertEqual(set(plan.values()), {1, 2, 3})
+        self.assertCountEqual([p for i in (1,2,3) for p in plan if plan[p] == i], paths)
 
     def test_benchmark_rejects_missing_skipped_or_duplicate_tests(self):
         from collections import Counter

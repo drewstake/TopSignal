@@ -88,7 +88,7 @@ function Set-ReleaseAcl([string]$Release, [string]$ServiceSid) {
         if (Test-PrivateEnvironmentFile $item.Name) { $kind = 'private-' + $kind }
         # Persisting a descriptor can clear its modified flags. Use a fresh
         # object for every item, including consecutive files of the same kind.
-        $acl = if ($item.PSIsContainer) { New-Object Security.AccessControl.DirectorySecurity } else { New-Object Security.AccessControl.FileSecurity }
+        $acl = if ($item.PSIsContainer) { [Security.AccessControl.DirectorySecurity]::new() } else { [Security.AccessControl.FileSecurity]::new() }
         $acl.SetSecurityDescriptorSddlForm($descriptors[$kind])
         Set-Acl -LiteralPath $item.FullName -AclObject $acl
     }
@@ -278,9 +278,10 @@ try {
     } -VerifyCandidate {
         Wait-ReleaseHealth { Invoke-ReleaseTool $python $tool 'health' $Stage }
         Invoke-ReleaseTool $python $tool 'gate' $Stage @('--allow-exposure', '--allow-restart-disarm')
-        Invoke-ReleaseTool $python $tool 'verify' $Stage
         Assert-Sidecars
-        Invoke-ReleaseTool $python $tool 'recording' $Stage
+        Invoke-ReleaseTool $python $tool 'verify-recording' $Stage
+        Assert-Sidecars
+        Invoke-ReleaseTool $python $tool 'health' $Stage
         Log 'Candidate frontend, API, worker, broker configuration and sidecars verified.'
     } -CanRollback {
         Invoke-ReleaseTool $python $tool 'verify' $Stage
