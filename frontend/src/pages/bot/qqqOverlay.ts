@@ -1,4 +1,10 @@
-import type { IPrimitivePaneRenderer, IPrimitivePaneView, ISeriesPrimitive, MouseEventParams, SeriesAttachedParameter, Time } from "lightweight-charts";
+import type { IPrimitivePaneRenderer, IPrimitivePaneView, ISeriesPrimitive, ITimeScaleApi, MouseEventParams, SeriesAttachedParameter, Time } from "lightweight-charts";
+
+// Allow a full level badge and a short length of its line at any candle spacing.
+export const levelSpace = (width: number) => Math.min(200, width/4);
+export function returnToLive(scale: ITimeScaleApi<Time>) {
+  scale.scrollToPosition(levelSpace(scale.width()) / scale.options().barSpacing, true);
+}
 
 type Side = "C" | "P";
 interface Wall {
@@ -67,6 +73,7 @@ export interface QqqLine {
   id?: string;
   selected?: boolean;
   width?: number;
+  zone?: { low: number; high: number };
   band?: boolean;
   freshness?: string;
   source?: string;
@@ -124,12 +131,25 @@ export function chartLines(data: QqqSnapshot, prefs: Settings, status: Status, c
   return lines.sort((a, b) => Number(a.secondary) - Number(b.secondary));
 }
 
-export interface Placement { line: QqqLine; y: number; labelY: number | null }
+export interface Placement {
+  line: QqqLine; y: number; labelY: number | null;
+  zone?: { top: number; bottom: number };
+}
 export function layout(lines: QqqLine[], coordinate: (price: number) => number | null, height: number, occupied: number[]) {
   const items: Placement[] = [];
   for (const line of lines) {
     const y = coordinate(line.price);
-    if (y == null || !Number.isFinite(y) || y < 0 || y > height) continue;
+    if (y == null || !Number.isFinite(y)) continue;
+    let zone: Placement["zone"];
+    if (line.zone) {
+      const a = coordinate(line.zone.high), b = coordinate(line.zone.low);
+      if (a != null && b != null && Number.isFinite(a) && Number.isFinite(b))
+        zone = { top: Math.min(a,b), bottom: Math.max(a,b) };
+    }
+    if (y < 0 || y > height) {
+      if (zone && zone.top < height && zone.bottom > 0) items.push({line, y, labelY: null, zone});
+      continue;
+    }
     const anchor = Math.max(12, Math.min(y, height-12));
     let labelY = null;
     for (let step = 0; step <= 54; step += 3) {
@@ -141,7 +161,7 @@ export function layout(lines: QqqLine[], coordinate: (price: number) => number |
         break;
       }
     }
-    items.push({line, y, labelY});
+    items.push({line, y, labelY, zone});
   }
   return items;
 }
@@ -149,6 +169,10 @@ export function layout(lines: QqqLine[], coordinate: (price: number) => number |
 // Price coordinates are obtained on each pane draw. No data series or autoscale
 // contribution, and the canvas never takes pointer capture from chart tools.
 export class QqqOverlay implements ISeriesPrimitive {
+  // Terminal projects current observations into the space after the last bar.
+  // The standalone Bot chart keeps its existing full-width reference levels.
+  private readonly currentBar?: () => Time | undefined;
+  constructor(currentBar?: () => Time | undefined) { this.currentBar = currentBar; }
   onSelect?: (line: QqqLine) => void;
   profile: { price: number; fraction: number; poc: boolean }[] = [];
   reference: number | null = null;
@@ -160,12 +184,14 @@ export class QqqOverlay implements ISeriesPrimitive {
   private placements: Placement[] = [];
   private hover?: QqqLine;
   private width = 0;
+  private left = 0;
   private labels = new Map<QqqLine, number>();
 
   private hit = ({point, paneIndex}: MouseEventParams<Time>) => {
-    const items = point && !paneIndex ? this.placements : [];
+    const items = point && !paneIndex && point.x >= this.left ? this.placements : [];
     const item = point && (items.find(p => p.labelY !== null && point.x > (this.labels.get(p.line) ?? this.width) &&
-      Math.abs(point.y-p.labelY) <= 10) ?? items.find(p => Math.abs(point.y-p.y) <= 5));
+      Math.abs(point.y-p.labelY) <= 10) ?? items.find(p => Math.abs(point.y-p.y) <= 5) ??
+      items.find(p => p.zone && point.y >= p.zone.top && point.y <= p.zone.bottom));
     return item?.line;
   };
   private click = (param: MouseEventParams<Time>) => {
@@ -201,28 +227,35 @@ export class QqqOverlay implements ISeriesPrimitive {
     draw: target => target.useMediaCoordinateSpace(({context: ctx, mediaSize: {width, height}}) => {
       this.width = width;
       this.placements = [];
-      if (!this.api || (!this.lines.length && !this.profile.length)) return;
-      const {series} = this.api;
+      if (!this.api || (!this.currentBar && !this.lines.length && !this.profile.length)) return;
+      const {series, chart} = this.api;
       const y = (p: number) => series.priceToCoordinate(p);
-      const band = this.lines.filter(l => l.band).map(l => y(l.price));
-      if (band.length === 2 && band[0] != null && band[1] != null) {
-        ctx.fillStyle = "rgba(115,171,245,.085)";
-        ctx.fillRect(0, band[0], width, band[1]-band[0]);
-      }
       for (const bin of this.profile) {
         const top = y(bin.price + .125), bottom = y(bin.price - .125);
         if (top == null || bottom == null || top > height || bottom < 0) continue;
         ctx.fillStyle = bin.poc ? "rgba(243,189,95,.85)" : "rgba(111,172,236,.35)";
         ctx.fillRect(0, top, bin.fraction * width * .14, Math.max(bin.poc ? 2 : 1, bottom-top));
       }
-      const reserved = series.priceLines().flatMap(l => {
-        const opts = l.options();
+      if (this.currentBar) {
+        const time = this.currentBar();
+        const x = time == null ? null : chart.timeScale().timeToCoordinate(time);
+        if (x == null || !Number.isFinite(x) || x < 0 || x >= width) return;
+        this.left = x;
+      }
+      const span = width-this.left;
+      const band = this.lines.filter(l => l.band).map(l => y(l.price));
+      if (band.length === 2 && band[0] != null && band[1] != null) {
+        ctx.fillStyle = "rgba(115,171,245,.085)";
+        ctx.fillRect(this.left, band[0], span, band[1]-band[0]);
+      }
+      const levels = series.priceLines().map(l => l.options());
+      const reserved = levels.flatMap(opts => {
         const v = y(opts.price);
         return opts.axisLabelVisible && opts.title && v != null ? [Number(v)] : [];
       });
       this.placements = layout(this.lines, y, height, reserved);
       const painted = new Set<number>();
-      for (const {line, y} of [...this.placements].reverse()) {
+      for (const {line, y, zone} of [...this.placements].reverse()) {
         ctx.beginPath();
         ctx.globalAlpha = line.selected ? 1 : (line.secondary ? .52 : .85) * (line.muted ? .55 : 1);
         ctx.strokeStyle = line.color;
@@ -233,8 +266,34 @@ export class QqqOverlay implements ISeriesPrimitive {
         ctx.setLineDash(shared ? [8, 8] : line.dashed ? [6, 5] : []);
         ctx.lineDashOffset = shared ? 8 : 0;
         painted.add(line.price);
-        ctx.moveTo(0, y);
+        if (line.zone) {
+          if (!zone || zone.bottom <= zone.top) continue;
+          // Strength changes the tint, never the price boundaries.
+          const alpha = ctx.globalAlpha;
+          ctx.fillStyle = line.color;
+          ctx.globalAlpha = alpha * (line.selected ? .32 : .12 + .05 * (line.width ?? 1));
+          ctx.fillRect(this.left, zone.top, span, zone.bottom-zone.top);
+          ctx.globalAlpha = alpha;
+          ctx.lineWidth = line.selected ? 2 : 1;
+          ctx.strokeRect(this.left, zone.top, span, zone.bottom-zone.top);
+          continue;
+        }
+        ctx.moveTo(this.left, y);
         ctx.lineTo(width, y);
+        ctx.stroke();
+      }
+      const live = this.currentBar && levels.find(l => l.id === "terminal-live");
+      if (live) {
+        const at = y(live.price);
+        if (at == null || at < 0 || at > height) return;
+        ctx.beginPath();
+        ctx.globalAlpha = 1;
+        ctx.strokeStyle = live.color;
+        ctx.lineWidth = live.lineWidth;
+        ctx.setLineDash([4, 4]);
+        ctx.lineDashOffset = 0;
+        ctx.moveTo(this.left, at);
+        ctx.lineTo(width, at);
         ctx.stroke();
       }
     }),
@@ -248,7 +307,10 @@ export class QqqOverlay implements ISeriesPrimitive {
       ctx.font = "600 11px Segoe UI, sans-serif";
       for (const {line, y, labelY} of this.placements) {
         if (labelY === null) continue;
-        const text = line.label + "   " + price(line.price);
+        const value = price(line.price);
+        const text = [line.label + "   " + value, line.label, value]
+          .find(t => ctx.measureText(t).width + 20 <= right-this.left);
+        if (!text) continue;
         const left = right-ctx.measureText(text).width-16;
         this.labels.set(line, left);
         ctx.globalAlpha = line.secondary || line.muted ? .84 : .98;

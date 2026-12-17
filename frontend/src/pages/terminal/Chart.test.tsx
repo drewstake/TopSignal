@@ -2,7 +2,9 @@
 import { useEffect } from "react";
 import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
+import type { IPrimitivePaneRenderer, SeriesAttachedParameter, UTCTimestamp } from "lightweight-charts";
 import type { ChartWorkspace } from "../bot/BotSignalChart";
+import { QqqOverlay } from "../bot/qqqOverlay";
 import { Chart } from "./Chart";
 import { overview } from "./layout";
 import { createDesk } from "./market";
@@ -22,7 +24,7 @@ const line = {};
 const handles = [
   { applyOptions: vi.fn(), subscribeClick: click, unsubscribeClick: unclick,
     subscribeCrosshairMove: move, unsubscribeCrosshairMove: unmove,
-    timeScale: () => ({ scrollToPosition: scroll }) },
+    timeScale: () => ({ scrollToPosition: scroll, width: () => 1200, options: () => ({barSpacing: 10}) }) },
   { applyOptions: vi.fn(), coordinateToPrice: (y: number) => y, createPriceLine: () => line,
     removePriceLine: removeLine, priceScale: () => ({ setAutoScale: autoScale }) },
   { setSelect: vi.fn(), update: vi.fn(), setProfile: vi.fn(), setReference: vi.fn() },
@@ -96,4 +98,62 @@ it("ignores volume-pane clicks and cleans up an unfinished measurement on naviga
   expect(removeLine).toHaveBeenCalledExactlyOnceWith(line);
   expect(unclick).toHaveBeenCalledExactlyOnceWith(select);
   expect(unmove).toHaveBeenCalledExactlyOnceWith(hover);
+});
+
+it("projects walls, 5m VWAP and the live price from the newest candle and limits hit testing to that space", () => {
+  let current = 300 as UTCTimestamp;
+  const overlay = new QqqOverlay(() => current);
+  const timeToCoordinate = vi.fn((): number | null => 600);
+  const chart = {timeScale: () => ({timeToCoordinate}), subscribeCrosshairMove: vi.fn(), subscribeClick: vi.fn()};
+  const live = {id:"terminal-live",price:175,color:"white",lineWidth:2,axisLabelVisible:true,title:"Live"};
+  const series = {priceToCoordinate: (p: number) => 300-p, priceLines: () => [{options: () => live}]};
+  overlay.attached({chart, series, requestUpdate: vi.fn()} as unknown as SeriesAttachedParameter);
+  const select = vi.fn();
+  overlay.setSelect(select);
+  const wall = {label:"QQQ Put wall",price:100,zone:{low:70,high:120},color:"green",
+    secondary:false,dashed:false,muted:false,clockOffset:0,quoted:0,detail:[]};
+  const vwap = {...wall,label:"5m VWAP",price:150,zone:undefined,dashed:true};
+  overlay.update([wall,vwap]);
+  const ctx = {
+    beginPath: vi.fn(), moveTo: vi.fn(), lineTo: vi.fn(), setLineDash: vi.fn(), stroke: vi.fn(),
+    fillRect: vi.fn(), strokeRect: vi.fn(), fill: vi.fn(), roundRect: vi.fn(),
+    measureText: () => ({width: 120}), fillText: vi.fn(),
+  };
+  const target = {
+    useMediaCoordinateSpace: (draw: (args: unknown) => void) => draw({context: ctx, mediaSize: {width:800,height:300}}),
+  } as unknown as Parameters<IPrimitivePaneRenderer["draw"]>[0];
+  const draw = () => overlay.paneViews().forEach(view => view.renderer()?.draw(target));
+  draw();
+  expect(timeToCoordinate).toHaveBeenCalledWith(current);
+  expect(ctx.fillRect).toHaveBeenCalledExactlyOnceWith(600,180,200,50);
+  expect(ctx.strokeRect).toHaveBeenCalledExactlyOnceWith(600,180,200,50);
+  expect(ctx.moveTo.mock.calls.slice(0,2)).toEqual([[600,150],[600,125]]);
+  expect(ctx.lineTo.mock.calls.slice(0,2)).toEqual([[800,150],[800,125]]);
+  const pick = (x: number,y: number) => chart.subscribeClick.mock.calls[0][0]({point:{x,y},paneIndex:0});
+  pick(599,200);
+  pick(200,150);
+  expect(select).not.toHaveBeenCalled();
+  pick(610,224);
+  expect(select).toHaveBeenCalledExactlyOnceWith(wall);
+  pick(610,150);
+  expect(select).toHaveBeenLastCalledWith(vwap);
+
+  current = 600 as UTCTimestamp;
+  timeToCoordinate.mockReturnValue(740);
+  ctx.fillText.mockClear();
+  draw();
+  expect(timeToCoordinate).toHaveBeenLastCalledWith(current);
+  expect(ctx.fillRect).toHaveBeenLastCalledWith(740,180,60,50);
+  expect(ctx.fillText).not.toHaveBeenCalled();
+  for (const x of [810, null]) {
+    timeToCoordinate.mockReturnValue(x);
+    ctx.moveTo.mockClear();
+    ctx.fillRect.mockClear();
+    select.mockClear();
+    draw();
+    pick(751,200);
+    expect(ctx.moveTo).not.toHaveBeenCalled();
+    expect(ctx.fillRect).not.toHaveBeenCalled();
+    expect(select).not.toHaveBeenCalled();
+  }
 });

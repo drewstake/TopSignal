@@ -2,10 +2,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ProjectXMarketCandle } from "../../lib/types";
 import type { Snapshot } from "../bot/NasdaqGexPanel";
+import type { Feed } from "../bot/qqqOverlay";
 import { OrderBookStore } from "../bot/orderBook";
 import { grid, loadLayouts, overview, panels } from "./layout";
 import { flowStats, observeDepth, profile, summarize, TradeTape } from "./market";
-import { groupStrikes, nativeView, showLine, type Series } from "./options";
+import { groupStrikes, nativeView, qqqView, showLine, type Series } from "./options";
 
 const id = "CON.F.US.MNQ.H27";
 const now = Date.parse("2026-12-16T15:01:00Z");
@@ -79,6 +80,35 @@ describe("Terminal market context", () => {
   });
 });
 describe("Terminal model and layout isolation", () => {
+  it("bounds native zones by the mapped ladder, including unranked strikes and duplicate expirations", () => {
+    const base = {delivery:"NQH27",expiry:"2026-12-16",oi:10};
+    const series: Series[] = [
+      {...base,side:"C",price:20003,strike:20000,exposure:200},
+      {...base,side:"C",price:20003,strike:20000,exposure:20,expiry:"2026-12-17"},
+      {...base,side:"P",price:20003,strike:20000,exposure:120},
+      {...base,side:"C",price:20013,strike:20010,exposure:0},
+      {...base,side:"P",price:19978,strike:19975,exposure:10},
+    ];
+    const result = nativeView({source:"Test",mode:"daily",major:[],flips:[],series} as unknown as Snapshot,"all",now);
+    expect(result.lines.map(l => l.zone)).toEqual([
+      {low:19990.5,high:20008}, {low:19990.5,high:20008}, {low:19978,high:19990.5},
+    ]);
+    expect(result.lines[0].detail[0]).toContain("19,990.50 – 20,008.00");
+    const single = nativeView({source:"Test",mode:"daily",major:[],flips:[],series:series.slice(0,1)} as unknown as Snapshot,"all",now);
+    expect(single.lines[0].zone).toEqual({low:20003,high:20003});
+    expect(single.lines[0].detail[0]).toContain("No neighboring strikes");
+  });
+  it("uses the filtered QQQ chain before ranked walls and identifies summary-only bounds", () => {
+    const base = {side:"C" as const,oi:10,expiry:"2026-12-17",exposure:30};
+    const feed = {status:"closed",server_time:now,snapshot:{coverage:{},totals:{C:60},walls:
+      [26000,26040,26120].map((price,i) => ({...base,rank:i+1,expirations:[base.expiry],strike:625+i,price}))}} as unknown as Feed;
+    const series = [26030,26040,26060].map((price,i) => ({...base,strike:626+i/4,price}));
+    const full = qqqView({...feed,series},"today",now).lines[1];
+    expect(full).toMatchObject({price:26040,zone:{low:26035,high:26050},secondary:true,muted:true});
+    const summary = qqqView(feed,"today",now).lines[1];
+    expect(summary.zone).toEqual({low:26020,high:26080});
+    expect(summary.detail[0]).toContain("reported wall midpoints");
+  });
   it("ranks native sides independently on mapped prices, preserving unknown volume", () => {
     const base = {strike:20300,delivery:"NQH27",expiry:"2026-12-16",price:20303,oi:10};
     const series: Series[] = [{...base,side:"C",exposure:100},{...base,side:"C",exposure:10,expiry:"2026-12-17"},

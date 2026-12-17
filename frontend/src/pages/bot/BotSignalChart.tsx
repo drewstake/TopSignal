@@ -63,7 +63,7 @@ import { BotChartStateOverlay, BotChartStatus } from "./BotChartStatus";
 import { FootprintPanel } from "./FootprintPanel";
 import { NasdaqGexPanel, type GexLine } from "./NasdaqGexPanel";
 import { QqqLevelsPanel } from "./QqqLevelsPanel";
-import { QqqOverlay, type QqqLine } from "./qqqOverlay";
+import { levelSpace, QqqOverlay, returnToLive, type QqqLine } from "./qqqOverlay";
 import {
   ChartToolButton,
   ClearDrawingsIcon,
@@ -139,6 +139,7 @@ import {
   PrioritizedRequestScheduler,
   getViewportRestoreRange,
   invalidateChartRequestLanes,
+  isViewportAtLiveEdge,
   runChartContextLoadsInParallel,
   type ChartViewportMutation,
   type RequestPriority,
@@ -420,7 +421,7 @@ export function BotSignalChart({ workspace, monitorOnly = false, monitorDecision
   const requestTimeoutIdsRef = useRef<Set<number>>(new Set());
   const pendingViewportRestoreRef = useRef<LogicalRange | null>(null);
   const viewportMemoryRef = useRef(new LogicalViewportMemory<string>());
-  const timeframeViewportRef = useRef<{ key: string; range: { from: Time; to: Time } } | null>(null);
+  const timeframeViewportRef = useRef<{ key: string; range: { from: Time; to: Time }; live: boolean } | null>(null);
   const [historyViewportReadyKey, setHistoryViewportReadyKey] = useState<string | null>(null);
   const viewportRestoreFrameRef = useRef<number | null>(null);
   const pendingLiveStreamPriceRef = useRef<ProjectXMarketPrice | null>(null);
@@ -1825,6 +1826,7 @@ export function BotSignalChart({ workspace, monitorOnly = false, monitorDecision
       },
       timeScale: {
         barSpacing: 6 * appScale,
+        rightOffsetPixels: embedded ? levelSpace(container.clientWidth) : undefined,
         borderColor: theme.border,
         timeVisible: true,
         secondsVisible: true,
@@ -1885,7 +1887,7 @@ export function BotSignalChart({ workspace, monitorOnly = false, monitorDecision
     panes[0]?.setStretchFactor(4);
     panes[1]?.setStretchFactor(1);
     const markers = createSeriesMarkers(candleSeries);
-    const optionsOverlay = new QqqOverlay();
+    const optionsOverlay = new QqqOverlay(embedded ? () => chartCandlesRef.current.at(-1)?.time : undefined);
     candleSeries.attachPrimitive(optionsOverlay);
     optionsOverlayRef.current = optionsOverlay;
     chartHandlesRef.current = { chart, candleSeries, volumeSeries, fastSeries, slowSeries, vwapSeries, markers };
@@ -2852,17 +2854,27 @@ export function BotSignalChart({ workspace, monitorOnly = false, monitorDecision
 
     // A live partial-bar request may finish before history. Only establish the
     // viewport once history is ready, and transfer dates rather than bar indexes.
-    const timeframeViewport = timeframeViewportRef.current;
-    if (timeframeViewport?.key === chartViewportKey) {
+    const scale = handles.chart.timeScale();
+    const timeframeViewport = timeframeViewportRef.current?.key === chartViewportKey ? timeframeViewportRef.current : null;
+    if (timeframeViewport) {
       if (viewportRestoreFrameRef.current !== null) {
         window.cancelAnimationFrame(viewportRestoreFrameRef.current);
         viewportRestoreFrameRef.current = null;
       }
       pendingViewportRestoreRef.current = null;
-      handles.chart.timeScale().setVisibleRange(timeframeViewport.range);
       timeframeViewportRef.current = null;
+    }
+    if (timeframeViewport && !timeframeViewport.live) {
+      scale.setVisibleRange(timeframeViewport.range);
     } else if (embedded) {
-      handles.chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, closedChartCandles.length - 125), to: closedChartCandles.length + 20 });
+      // Time ranges end at the last actual bar and discard the space for
+      // projections. Preserve the left date and add that space in logical bars.
+      const last = chartCandlesRef.current.length - 1;
+      const first = timeframeViewport && scale.timeToIndex(timeframeViewport.range.from, true);
+      const from = first ?? Math.max(0, last - 124);
+      const width = Math.max(1, scale.width());
+      const spacing = (width-levelSpace(width)) / (last-from+1);
+      scale.setVisibleLogicalRange({ from, to: last + levelSpace(width)/spacing });
     } else if (monitorOnly) {
       handles.chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, closedChartCandles.length - 100), to: closedChartCandles.length + 3 });
     } else {
@@ -2886,11 +2898,12 @@ export function BotSignalChart({ workspace, monitorOnly = false, monitorDecision
     }
 
     const priceLineOptions = {
+      id: embedded ? "terminal-live" : undefined,
       price: livePrice,
       color: livePriceIsStale ? "rgb(245,158,11)" : embedded ? chartThemeColors.label : "rgb(56,189,248)",
       lineWidth: 2 as const,
       lineStyle: LineStyle.Dashed,
-      lineVisible: embedded,
+      lineVisible: false,
       axisLabelVisible: true,
       title: feedStatus.pricePrefix,
       axisLabelColor: livePriceIsStale ? "rgb(217,119,6)" : embedded ? chartThemeColors.label : "rgb(8,145,178)",
@@ -3333,7 +3346,8 @@ export function BotSignalChart({ workspace, monitorOnly = false, monitorDecision
       }
       if (event.key === "End") {
         event.preventDefault();
-        handles.chart.timeScale().scrollToRealTime();
+        if (embedded) returnToLive(handles.chart.timeScale());
+        else handles.chart.timeScale().scrollToRealTime();
         const latestRow = chartCandlesRef.current[chartCandlesRef.current.length - 1];
         if (latestRow) {
           handles.chart.setCrosshairPosition(latestRow.close, latestRow.time, handles.candleSeries);
@@ -3351,7 +3365,7 @@ export function BotSignalChart({ workspace, monitorOnly = false, monitorDecision
         setDrawingTool("cursor");
       }
     },
-    [fitPriceScaleToVisibleRange],
+    [embedded, fitPriceScaleToVisibleRange],
   );
   const activeOhlcCandle = hoveredCandle ?? latestOhlcCandle;
   const warning = error || (dataIsStale ? "Stale candles" : gapChipTitle);
@@ -3477,9 +3491,11 @@ export function BotSignalChart({ workspace, monitorOnly = false, monitorDecision
                     aria-label={`Show ${option.label} candles`}
                     onClick={() => {
                       if (active) return;
-                      const range = chartHandlesRef.current?.chart.timeScale().getVisibleRange();
+                      const scale = chartHandlesRef.current?.chart.timeScale();
+                      const range = scale?.getVisibleRange();
+                      const live = embedded && isViewportAtLiveEdge(scale?.getVisibleLogicalRange() ?? null, chartCandlesRef.current.length);
                       timeframeViewportRef.current = range
-                        ? { key: `${warmContractKey}:${option.id}`, range: { ...range } }
+                        ? { key: `${warmContractKey}:${option.id}`, range: { ...range }, live }
                         : null;
                       setTimeframeSelection({ key: botTimeframeSelectionKey, id: option.id });
                       workspace?.changeFrame(option.id);

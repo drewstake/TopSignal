@@ -2,7 +2,7 @@ import { memo, useCallback, useEffect, useState } from "react";
 import type { MouseEventParams, Time } from "lightweight-charts";
 import { BotSignalChart, type ChartWorkspace } from "../bot/BotSignalChart";
 import { readBotChartThemeColors } from "../bot/botChartTheme";
-import type { QqqLine } from "../bot/qqqOverlay";
+import { returnToLive, type QqqLine } from "../bot/qqqOverlay";
 import { APP_THEME_CHANGED_EVENT } from "../../lib/theme";
 import { NumberField, Popup, Tool } from "./controls";
 import { layers, type Change, type Layer, type Layout } from "./layout";
@@ -35,7 +35,7 @@ function Settings({layout: l, change}: {layout: Layout; change: Change}) {
       <NumberField label="Fast" value={l.fast} max={500} set={fast => change({fast})}/>
       <NumberField label="Slow" value={l.slow} max={500} set={slow => change({slow})}/>
     </div>
-    <p>VWAP uses the chart’s loaded bars and resets at 18:00 ET. The header uses five-minute bars. Volume profile uses observed trades since connection.</p>
+    <p>Wall zones extend halfway to neighboring strikes. Hover for the range and source. The VWAP curve uses chart bars. The right-side VWAP uses five-minute bars. Both reset at 18:00 ET. Volume profile uses observed trades since connection.</p>
   </Popup>;
 }
 
@@ -103,7 +103,7 @@ function ChartTools({handles, layout, change, desk}: {handles: Handles | null; l
     if (!handles) return;
     desk.selection.set(null);
     handles[1].priceScale().setAutoScale(true);
-    handles[0].timeScale().scrollToPosition(20, true);
+    returnToLive(handles[0].timeScale());
   }, [handles,desk]);
   useEffect(() => {
     const key = (e: KeyboardEvent) => {

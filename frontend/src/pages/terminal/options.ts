@@ -53,14 +53,31 @@ function common(view: OptionView) {
   return { clockOffset: view.clockOffset, quoted: view.at!, source: view.name,
     muted: view.status !== "Live", freshness: view.status+" · ", secondary: false, dashed: false };
 }
+// A wall owns the prices closer to its mapped strike than to either neighbor.
+// At the end of the ladder, stop at the last observed price.
+function wallZone(view: OptionView, price: number) {
+  const levels = view.strikes.length ? view.strikes : view.qqq?.snapshot?.walls ?? [];
+  let lower = -Infinity, upper = Infinity;
+  for (const level of levels) {
+    if (level.price < price) lower = Math.max(lower, level.price);
+    if (level.price > price) upper = Math.min(upper, level.price);
+  }
+  return {
+    low: Number.isFinite(lower) ? (price+lower)/2 : price,
+    high: Number.isFinite(upper) ? (price+upper)/2 : price,
+  };
+}
 function wall(view: OptionView, side: Side, rank: number, strike: string, price: number,
   exposure: number, oi: number, strength: number, dates: string[], quoted?: number): QqqLine {
   const source = label(view.source);
-  return { ...common(view), id: view.source+":"+side+":"+strike, price, color: wallColor[side],
+  const zone = wallZone(view, price);
+  const basis = view.strikes.length ? "strike midpoints" : "reported wall midpoints";
+  return { ...common(view), id: view.source+":"+side+":"+strike, price, zone, color: wallColor[side],
     secondary: rank > 1, dashed: rank > 1, quoted: quoted ?? view.at!,
     label: source+(side === "C" ? " Call" : " Put")+" wall"+(rank > 1 ? " #"+rank : ""),
     width: 1 + Math.min(2, strength*4),
-    detail: [source+" "+strike+" · Rank "+rank+" · "+usd(exposure)+" / 1%", "OI "+count(oi)+" · "+pct(strength)+" of side",
+    detail: [zone.low < zone.high ? "Zone "+px(zone.low)+" – "+px(zone.high)+" · "+basis : "No neighboring strikes for a zone",
+      source+" "+strike+" · Rank "+rank+" · "+usd(exposure)+" / 1%", "OI "+count(oi)+" · "+pct(strength)+" of side",
       dates.length <= 2 ? dates.join(" · ") : dates[0]+" – "+dates.at(-1)+" ("+dates.length+" expirations)"] };
 }
 export function qqqView(feed: Feed & Chain, scope: string, start: number): OptionView {
