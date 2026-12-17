@@ -102,3 +102,39 @@ describe("Terminal model and layout isolation", () => {
     expect(grid({...overview,max:"Chart"}).visible).toEqual([true,false,false,false]);
   });
 });
+
+describe("Terminal layouts across monitor changes", () => {
+  it("restores the reordered panes and only the dividers for visible neighbors", () => {
+    localStorage.setItem("desk", JSON.stringify({ current: {
+      order: ["Analytics", "Order book", "Chart", "Key levels"],
+      hidden: ["Order book"], width: 68, height: 64, split: 60,
+    } }));
+    const layout = loadLayouts("desk").current;
+    expect(layout.order).toEqual(["Analytics", "Order book", "Chart", "Key levels"]);
+    const restored = grid(layout);
+    expect(restored).toMatchObject({
+      visible: [true, false, true, true], across: true, down: true, side: false,
+    });
+    expect(restored.style.gridTemplateRows).toBe("0fr 0 64fr 7px 36fr");
+    expect(restored.style.gridTemplateColumns).toBe("minmax(0,68fr) 7px minmax(min(310px,42%),32fr)");
+    expect(grid({ ...layout, max: "Chart" })).toMatchObject({
+      visible: [false, false, true, false], across: false, down: false, side: false,
+      style: { gridTemplateColumns: "0 0 1fr", gridTemplateRows: "0fr 0 100fr 0 0fr" },
+    });
+    expect(grid(layout)).toEqual(restored);
+  });
+
+  it("bounds saved divider sizes and rejects a maximized pane that is hidden", () => {
+    localStorage.setItem("desk", JSON.stringify({
+      current: { hidden: ["Chart"], max: "Chart", width: -20, height: 120, split: -5 },
+      saved: [{ width: 98, height: 8, split: 110 }],
+    }));
+    const { current, saved } = loadLayouts("desk");
+    expect(current).toMatchObject({ width: 35, height: 84, split: 20, max: null });
+    expect(saved[0]).toMatchObject({ width: 85, height: 32, split: 80 });
+    expect(grid(current)).toMatchObject({
+      visible: [false, true, true, true], across: false, down: true, side: true,
+    });
+    expect(loadLayouts("other").current).toEqual(overview);
+  });
+});
