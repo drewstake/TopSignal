@@ -209,3 +209,23 @@ def test_timeout_and_partial_approach_survive_a_worker_shutdown(db_session, moni
     stopped, timed = history(db_session)
     assert timed["reason"] == "timeout" and stopped["reason"] == "worker_shutdown"
     assert "simulation" not in timed and "simulation" not in stopped
+
+
+def test_idle_statistics_keep_real_worker_capture_and_drops_visible(db_session, monitored, monkeypatch):
+    from app.services import topbot, topbot_runner
+    detector, step, _, _, config = monitored
+    monkeypatch.setattr(topbot, "monitored_topbot", lambda *a, **k: config)
+    book = feed.streams[str(USER_A), CONTRACT_ID]["state"]
+    status = dict(state="recording", durable_events=20, dropped_events=0)
+    book.capture = SimpleNamespace(status=lambda: status.copy())
+    book.evidence = dict(capture_id="a"*32, event_index=20)
+    step(0, 8)
+    for durable, dropped in [(20, 0), (45, 0), (60, 1)]:
+        status.update(durable_events=durable, dropped_events=dropped)
+        depth = topbot_runner.statistics(db_session, user_id=USER_A, account_id=9001)["depth"]
+        assert not depth["ready"] and not detector.signal
+        assert depth["evidence"]["capture_id"] == "a"*32
+        assert depth["evidence"]["recording"] == status
+    book.capture = None
+    assert wall.snapshot(USER_A, 9001, CONTRACT_ID)["evidence"]["recording"]["state"] == "unavailable"
+    assert "evidence" not in wall.snapshot(USER_A, 9002, CONTRACT_ID)

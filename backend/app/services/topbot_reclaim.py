@@ -290,7 +290,10 @@ def snapshot(owner, account, contract, *, now=None, original=False):
         book = stream["state"]
         quote = detector.valid(book, now)
         if not quote or not detector.released:
-            return {**empty, "reason": detector.reason if not detector.released else "Reclaim expired"}
+            # Capture health is independent of entry readiness. Keep the
+            # current worker evidence visible between setups and after hours.
+            return {**empty, "reason": detector.reason if not detector.released else "Reclaim expired",
+                    "evidence": book.evidence_snapshot()}
         if original:
             return dict(detector.released)
         return {**detector.released, **quote, "evidence": book.evidence_snapshot()}
