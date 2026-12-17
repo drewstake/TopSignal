@@ -352,7 +352,7 @@ def sweep(monkeypatch, *, fail_front=False, fail_wide=False):
     monkeypatch.setattr(reclaim, "time", lambda: AT)
     monkeypatch.setattr(feed, "collector", collector)
     monkeypatch.setattr(feed, "time", SimpleNamespace(time=lambda: AT, time_ns=lambda: int(AT*1e9),
-                                                       monotonic=time.monotonic))
+                                                       monotonic=time.monotonic, sleep=time.sleep))
     release = asyncio.Event()
     async def active():
         return [DAY, NEXT]
@@ -811,3 +811,38 @@ def test_failure_in_optional_comparison_does_not_suppress_live_wall(tmp_path, mo
         assert c.comparison.latest["status"] == "unavailable"
         assert c.committed is c.latest["today"] and c.committed is not None
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("partition", ["front", "wide"])
+def test_first_wall_write_retries_busy_partition_with_identical_clocks(tmp_path, monkeypatch, partition):
+    c, client, release = sweep(monkeypatch)
+    path = tmp_path/"levels.sqlite3"
+    original = feed._insert
+    attempts = []
+
+    def busy_once(path, data, payload):
+        if data["partition"] == partition:
+            attempts.append(payload)
+            if len(attempts) == 1:
+                error = sqlite3.OperationalError("database is locked")
+                error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+                raise error
+        original(path, data, payload)
+
+    monkeypatch.setattr(feed, "_insert", busy_once)
+
+    async def exercise():
+        try:
+            await c.cycle(client, None, tmp_path, path)
+        finally:
+            release.set()
+            await c.wide_task
+            await asyncio.gather(*c.public_writes)
+        assert c.committed is c.latest["today"] and c.committed["available"] == AT
+        assert feed.health.publications == {"today": 1, "wide": 1}
+
+    asyncio.run(exercise())
+    assert len(attempts) == 2 and attempts[0] == attempts[1]
+    with closing(history.readonly(path)) as db:
+        assert db.execute("SELECT available FROM levels").fetchall() == [(AT,)]
+        assert db.execute("SELECT available FROM wide_levels").fetchall() == [(AT,)]
