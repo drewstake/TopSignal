@@ -1,0 +1,665 @@
+"""Offline load, clock and publication regressions for Webull Basic + Public."""
+import asyncio
+from collections import Counter, defaultdict
+from contextlib import closing
+from dataclasses import replace
+from datetime import date, datetime, timedelta, timezone
+import json
+import sqlite3
+from threading import Event, Thread
+import time
+from types import SimpleNamespace
+import zlib
+
+import pytest
+
+from app.services import public_qqq as public, qqq_chain as chain, qqq_collector as feed
+from app.services import qqq_health as metrics, qqq_history as history, webull_chain as webull
+from app.services import webull_tape as tape, topbot_reclaim as reclaim
+from app.services.qqq_levels import Option, Quote, session, trading
+from app.services.qqq_writer import SnapshotWriter
+from app.services.terminal_options import qqq_detail, qqq_inputs
+from app.services.webull_rotation import PriorityRotation
+
+DAY = date(2026, 12, 17)
+NEXT = DAY + timedelta(days=1)
+AT = session(DAY)[0]+300
+OWNER = "1"*64
+CONTRACT = "CON.F.US.MNQ.H27"
+ROW = Option("C", DAY, 641, 500, .075, .32, AT-1, volume=100, bid=1.1, ask=1.2)
+OPRA = replace(ROW, source="webull")
+CODE = chain.symbol(ROW)
+PUT = chain.symbol(replace(ROW, side="P"))
+
+
+@pytest.fixture(autouse=True)
+def clean(monkeypatch):
+    chain.book.cache_clear()
+    tape.quotes.reset(None)
+    monkeypatch.setattr(chain, "capacity", lambda _: None)
+    monkeypatch.setattr(feed.shutil, "disk_usage", lambda _: SimpleNamespace(free=20*1024**3))
+    monkeypatch.setattr(feed, "health", metrics.Health())
+    yield
+    chain.book.cache_clear()
+    tape.quotes.reset(None)
+
+
+class SimulatedClock:
+    now = 1000.
+
+    def monotonic(self):
+        return self.now
+
+    def time(self):
+        return self.now+AT
+
+    def wait(self, delay):
+        self.now += delay
+        return False
+
+
+@pytest.mark.parametrize("limit,target", [(300, 270), (60, 48)])
+def test_shared_endpoint_sustained_rolling_budget_recovery_and_no_burst(monkeypatch, limit, target):
+    clock = SimulatedClock()
+    monkeypatch.setattr(metrics, "time", clock)
+    gate = metrics.Endpoint(limit, target)
+    other = metrics.Endpoint(300, 270)
+    starts = []
+    for n in range(12*target):
+        if n == 2*target:
+            gate.finish(clock.now, "http_429", 71)
+            assert other.admit(clock)
+            assert gate.snapshot(clock.now)["retry"] == 71
+        if n == 4*target:
+            clock.wait(17)
+        assert gate.admit(clock)
+        starts.append(clock.now)
+        gate.finish(clock.now)
+        if n >= target:
+            assert starts[n]-starts[n-target] >= 60-1e-8
+        if n:
+            assert starts[n]-starts[n-1] >= 60/target-1e-8
+    assert starts[2*target]-starts[2*target-1] >= 71
+    assert gate.snapshot(clock.now)["throttles"] == 1
+    assert gate.snapshot(clock.now)["rpm"] <= target
+    assert gate.total == 12*target and len(gate.durations) == 120
+
+
+def inventory():
+    front = {f"QQQ261217{side}{k*1000:08d}": DAY for side in "CP" for k in range(545,738)}
+    later = {f"QQQ261218{side}{k*1000:08d}": NEXT for side in "CP" for k in range(500,900)}
+    state = chain.Book(DAY)
+    state.install(front | later)
+    return state, front, later
+
+
+def test_dynamic_walls_and_spot_move_fairness_under_sustained_load():
+    state, front, later = inventory()
+    state.anchor = Quote(641, AT)
+    walls = ("QQQ261217C00660000", "QQQ261217P00615000", "QQQ261217C00661000", "QQQ261217P00612000")
+    state.walls = walls
+    high = replace(OPRA, strike=686, gamma=.25, oi=15000)
+    state.observe("webull", {chain.symbol(high): high}, AT)
+    schedule = PriorityRotation()
+    times = defaultdict(list)
+    for i in range(320):
+        now = i*60/270
+        if i == 20:
+            state.anchor = Quote(650, AT+now)
+            state.walls = ("QQQ261217P00668000",)
+        codes = schedule.next(state, OWNER, now, AT+now)
+        assert len(codes) == len(set(codes)) == 20
+        if not i:
+            assert {CODE, PUT} <= set(codes[:2])
+            assert set(walls) | {chain.symbol(high)} <= set(codes)
+        if i in (20, 21) and "QQQ261217C00650000" in codes:
+            assert set(state.walls) <= set(codes)
+        for code in codes:
+            times[code].append(now)
+        schedule.complete(codes, codes, DAY)
+    assert set(times) == front.keys() | later.keys()
+    assert min(times["QQQ261217P00668000"]) <= 21*60/270
+    near = [t for t in times["QQQ261217C00650000"] if t >= 20*60/270]
+    assert max(b-a for a, b in zip(near, near[1:])) <= 3
+    assert schedule.passes >= 8 and schedule.duration <= 10
+    assert sum(len(times[k]) for k in later) >= .25*320*20
+
+
+def test_stalled_request_partial_repair_and_no_duplicate_in_flight():
+    state, front, later = inventory()
+    state.anchor = Quote(641, AT)
+    rotation = PriorityRotation()
+    first = rotation.next(state, OWNER, 0, AT)
+    seen = set()
+    for i in range(1, 90):
+        codes = rotation.next(state, OWNER, i*.5, AT+i*.5)
+        assert not set(codes).intersection(first)
+        seen.update(codes)
+        rotation.complete(codes, codes, DAY)
+    assert set(front)-set(first) <= seen
+    assert len(seen & later.keys()) >= 400
+    rotation.complete(first, first[1:], DAY)
+    assert first[0] in rotation.repair
+    for i in range(90, 95):
+        codes = rotation.next(state, OWNER, i*.5, AT+i*.5)
+        rotation.complete(codes, set(codes)-{first[0]}, DAY)
+        if first[0] in codes:
+            break
+    assert first[0] not in rotation.repair
+
+
+def test_receipt_cutoff_and_late_snapshot_cannot_rewind_activity():
+    state = chain.Book(DAY)
+    state.observe("webull", {CODE: OPRA}, AT, started=3)
+    state.observe("webull", {CODE: replace(OPRA, gamma=1, volume=500)}, AT+1, started=2)
+    assert state.webull[CODE] == OPRA and state.receipts["webull"][CODE] == AT
+    backup = public.ChainBatch()
+    backup[DAY] = ([ROW], Counter(C=1))
+    backup.receipts[DAY] = int((AT-1)*1e9)
+    assert state.merge([DAY], backup, AT-.25)[1][DAY][0] == [ROW]
+    assert state.merge([DAY], backup, AT)[1][DAY][0] == [OPRA]
+    assert not state.merge([DAY], backup, AT-1.1)[1]
+    state.observe("webull", {CODE: replace(OPRA, oi=None)}, AT+2, started=4)
+    assert state.merge([DAY], backup, AT+2)[1][DAY][0] == [ROW]
+    assert not state.merge([DAY], {}, AT+2)[1]
+
+
+def test_memory_pairs_are_owner_and_connection_scoped_and_never_skip_bad_latest(tmp_path):
+    tape.quotes.reset(OWNER)
+    for delay in (5, 3, 2, 1, .5):
+        tape.quotes.append(OWNER, ("641", "641.10", (AT-delay)*1000, int((AT-delay+.1)*1e9)))
+    quote = chain.midpoint(tmp_path, OWNER, AT, AT-2.1)
+    assert quote.at == AT-2 and quote.received == pytest.approx(AT-1.9)
+    assert not tape.quotes.recent("2"*64)
+    with pytest.raises(ValueError):
+        chain.midpoint(tmp_path, OWNER, AT+7, AT-2)
+    tape.quotes.append(OWNER, ("654", "641", AT*1000, int(AT*1e9)))
+    with pytest.raises(ValueError):
+        chain.midpoint(tmp_path, OWNER, AT, AT-1)
+    tape.quotes.reset(OWNER)
+    assert not tape.quotes.recent(OWNER)
+
+
+def test_silent_quotes_despite_prints_and_shortened_equity_session():
+    start, end = session(date(2026, 12, 24))
+    assert not trading(start-.01) and trading(start) and not trading(end)
+    assert session(date(2026, 12, 25)) is None
+    with pytest.raises(tape.FeedFailure, match="quotes_silent"):
+        tape.check_activity({"last_tick_ns": int((start+20)*1e9)}, start, start+20)
+    tape.check_activity({}, start, end-900)
+    assert chain.book(OWNER, DAY) is not chain.book(OWNER, NEXT)
+
+
+def test_archive_backlog_does_not_block_valuation_or_rewrite_receipts(tmp_path, monkeypatch):
+    entered, release = Event(), Event()
+    original = chain.persist
+    def hold(*args):
+        entered.set()
+        assert release.wait(4)
+        original(*args)
+    monkeypatch.setattr(chain, "persist", hold)
+    ns = int(AT*1e9)
+    with SnapshotWriter(tmp_path) as writer:
+        try:
+            for i in range(10):
+                writer.submit(ns+i, [CODE, PUT], {CODE: OPRA})
+            assert entered.wait(3)
+            assert writer.queue.qsize() and writer.saved == 0
+            state = chain.Book(DAY)
+            state.observe("webull", {CODE: OPRA}, AT)
+            assert state.merge([DAY], {DAY: ([ROW], Counter(C=1))}, AT)[1][DAY][0] == [OPRA]
+        finally:
+            release.set()
+    assert writer.saved == 10 and writer.failed == 0
+    with closing(sqlite3.connect(tmp_path/"webull.sqlite3")) as db:
+        rows = db.execute("SELECT received_ns,payload FROM batches ORDER BY received_ns").fetchall()
+        assert [t for t, _ in rows] == list(range(ns, ns+10))
+        assert all(json.loads(zlib.decompress(blob))["missing"] == [PUT] for _, blob in rows)
+
+
+def test_sqlite_contention_retries_identical_record(tmp_path):
+    with closing(chain.connect(tmp_path, "webull")) as db, closing(sqlite3.connect(
+            tmp_path/"webull.sqlite3", check_same_thread=False)) as blocker:
+        db.execute("PRAGMA busy_timeout=100")
+        blocker.execute("BEGIN IMMEDIATE")
+        done = Event()
+        def unlock():
+            done.wait(.125)
+            blocker.rollback()
+        thread = Thread(target=unlock)
+        thread.start()
+        batch = chain.encode("session", int(AT*1e9), [CODE], {CODE: OPRA})
+        try:
+            chain.persist(db, tmp_path, [batch])
+        finally:
+            done.set()
+            thread.join()
+        assert db.execute("SELECT * FROM batches").fetchall() == [batch]
+
+
+def sweep(monkeypatch, *, fail_front=False, fail_wide=False):
+    collector = feed.Collector()
+    collector.owner = OWNER
+    collector.delivery = CONTRACT
+    monkeypatch.setattr(reclaim, "time", lambda: AT)
+    monkeypatch.setattr(feed, "collector", collector)
+    monkeypatch.setattr(feed, "time", SimpleNamespace(time=lambda: AT, time_ns=lambda: int(AT*1e9),
+                                                       monotonic=time.monotonic))
+    release = asyncio.Event()
+    async def active():
+        return [DAY, NEXT]
+    async def front(day, batch, *, front):
+        assert front and day == DAY
+        if fail_front:
+            raise public.FeedError("Public connection interrupted")
+        batch[DAY] = ([ROW, replace(ROW, side="P")], Counter(C=1, P=1))
+        batch.receipts[DAY] = int((AT-.5)*1e9)
+    async def tail(days, *, separate_front):
+        assert separate_front and days == [NEXT]
+        await release.wait()
+        if fail_wide:
+            raise public.FeedError("Public rate limit", 60)
+        result = public.ChainBatch()
+        result[NEXT] = ([replace(ROW, day=NEXT, side=side) for side in "CP"], Counter(C=1, P=1))
+        result.receipts[NEXT] = int((AT-.1)*1e9)
+        return result
+    async def paired(*args):
+        return Quote(641, AT-1, AT-.5), CONTRACT, Quote(26145, AT-1.1, AT-.8, AT-.3)
+    monkeypatch.setattr(collector, "paired", paired)
+    return collector, SimpleNamespace(active=active, chain=front, chains=tail, front_ms=123, paused=None), release
+
+
+@pytest.mark.parametrize("tail_down", [False, True])
+def test_independent_front_commit_survives_late_or_failed_broad_sweep(tmp_path, monkeypatch, tail_down):
+    c, client, release = sweep(monkeypatch, fail_wide=tail_down)
+    state = chain.book(OWNER, DAY)
+    state.observe("webull", {CODE: OPRA}, AT-.5)
+    path = history.location(tmp_path, OWNER)
+    now = datetime.fromtimestamp(AT+.5, timezone.utc)
+
+    async def exercise():
+        await asyncio.wait_for(c.cycle(client, None, tmp_path, path), 3)
+        front = c.committed
+        assert front and set(front["scopes"]) == {"today", "nearest"}
+        assert front["qqq_received"] == AT-.5 and front["recorder_at"] == AT-.3
+        assert front["scopes"]["today"]["coverage"]["webull"] == 1
+        assert c.view(OWNER, CONTRACT, "auto", AT+.1)["status"] == "live"
+        assert c.view("wrong", CONTRACT, "auto", AT+.1).get("health") is None
+        assert len(qqq_detail(*qqq_inputs(c, OWNER, CONTRACT, "auto", AT+.1))["series"]) == 2
+        assert reclaim.primary_walls(OWNER, CONTRACT, now)
+        assert not c.wide_task.done()
+        release.set()
+        await c.wide_task
+        await asyncio.gather(*c.public_writes)
+        assert c.committed is front and c.latest["today"] is front
+        assert len(c.basis.pairs) == 1
+        assert reclaim.primary_walls(OWNER, CONTRACT, now)
+        assert not reclaim.primary_walls(OWNER, CONTRACT, now+timedelta(seconds=20))
+        if tail_down:
+            assert "all" not in c.latest and c.public_retry > time.monotonic()+55
+        else:
+            assert set(c.latest["all"]["scopes"]) == {"all", "week"}
+            assert c.view(OWNER, CONTRACT, "all", AT+.1)["status"] == "live"
+            assert len(qqq_detail(*qqq_inputs(c, OWNER, CONTRACT, "all", AT+.1))["series"]) == 4
+            assert len(qqq_detail(*qqq_inputs(c, OWNER, CONTRACT, "next", AT+.1))["series"]) == 2
+            assert len(qqq_detail(*qqq_inputs(c, OWNER, CONTRACT, "today", AT+.1))["series"]) == 2
+    asyncio.run(exercise())
+    with closing(history.readonly(path)) as db:
+        assert not history.context(db, CONTRACT, AT-.01)
+        assert history.context(db, CONTRACT, AT+.5)["available"] == AT
+        assert db.execute("SELECT count(*) FROM levels").fetchone() == (1,)
+    with closing(history.readonly(tmp_path/chain.STORE/OWNER/"public.sqlite3")) as db:
+        batches = db.execute("SELECT received_ns,payload FROM batches").fetchall()
+        assert len(batches) == 1
+        clocks = json.loads(zlib.decompress(batches[0][1]))["receipts_ns"]
+        assert clocks[str(DAY)] == int((AT-.5)*1e9)
+        assert batches[0][0] == max(clocks.values())
+    assert len(feed.last_observations(path, AT+.5)) == (1 if tail_down else 2)
+
+
+def test_public_front_outage_needs_complete_inventory_and_ninety_percent(tmp_path, monkeypatch):
+    c, client, release = sweep(monkeypatch, fail_front=True)
+    state = chain.book(OWNER, DAY)
+    state.install({CODE: DAY, PUT: DAY})
+    state.observe("webull", {CODE: OPRA, PUT: replace(OPRA, side="P", oi=None)}, AT-1)
+    async def exercise():
+        release.set()
+        with pytest.raises(feed.FeedError):
+            await c.cycle(client, None, tmp_path, tmp_path/"levels.sqlite3")
+        await c.wide_task
+        assert not c.committed
+        state.observe("webull", {PUT: replace(OPRA, side="P")}, AT)
+        await c.cycle(client, None, tmp_path, tmp_path/"levels.sqlite3")
+        await c.wide_task
+        await asyncio.gather(*c.public_writes)
+        assert c.committed["scopes"]["today"]["coverage"]["webull"] == 2
+    asyncio.run(exercise())
+
+
+def test_recovery_requires_new_valid_pair_and_distinguishes_invalid_samples(monkeypatch, tmp_path):
+    c = feed.Collector()
+    c.owner = OWNER
+    future = Quote(26145, AT-.4)
+    monkeypatch.setattr(feed, "time", SimpleNamespace(time=lambda: AT, monotonic=time.monotonic))
+    async def latest(*args):
+        return Quote(641, AT-.25), CONTRACT, future
+    monkeypatch.setattr(c, "read_pair", latest)
+    status = tmp_path/"status.json"
+    status.write_text(json.dumps(dict(at=datetime.fromtimestamp(AT-5.25, timezone.utc).isoformat())))
+    result = asyncio.run(c.synchronized(status, tmp_path, feed.PairUnavailable("recorder_quality"),
+                                       None, time.monotonic()))
+    assert result[2] == future and len(c.basis.pairs) == 1
+    assert feed.health.recoveries == {"recorder_quality": 1}
+    with pytest.raises(feed.PairUnavailable) as fault:
+        asyncio.run(c.synchronized(status, tmp_path, (Quote(641, AT-3), CONTRACT, future),
+                                   None, time.monotonic()))
+    assert fault.value.phase == "basis" and len(c.basis.pairs) == 1
+
+
+def test_public_rate_limit_stops_other_routes_and_connect_does_not_clear_pause(monkeypatch):
+    calls = []
+    def denied(*args):
+        calls.append(args[0])
+        raise public.FeedError("Public rate limit", 67)
+    client = public.PublicQQQ("fixture", denied)
+    client.path, client.renew = "sample/", float("inf")
+    monkeypatch.setattr(public, "trading", lambda _: True)
+    async def exercise():
+        with pytest.raises(public.FeedError):
+            await client.chains([DAY, NEXT])
+        with pytest.raises(public.FeedError) as error:
+            await client.connect()
+        assert error.value.retry >= 65
+        with pytest.raises(public.FeedError):
+            await client.spot()
+    asyncio.run(exercise())
+    assert calls == ["sample/option-chain"]
+
+
+def test_webull_uses_one_shared_contract_budget_and_independent_ticks():
+    from app.services import webull_options
+    assert webull.listing is webull_options.directory
+    assert webull_options.ticks is not webull.snapshots
+    assert (webull.listing.limit, webull.snapshots.limit, webull_options.ticks.limit) == (60, 300, 300)
+    assert webull.listing.target == 48
+
+
+def test_windows_shared_status_is_bounded_and_replaced_atomically(tmp_path):
+    path = tmp_path/"health.json"
+    path.write_text('{"ok": true}')
+    assert metrics.status_json(path) == {"ok": True}
+    path.write_bytes(b" "*262145)
+    with pytest.raises(ValueError):
+        metrics.status_json(path)
+
+
+def test_missing_responses_cannot_starve_quiet_series_or_fake_a_complete_receipt():
+    state, front, _ = inventory()
+    rotation = PriorityRotation()
+    state.anchor = Quote(641, AT)
+    seen = set()
+    for i in range(150):
+        t = i*60/270
+        codes = rotation.next(state, OWNER, t, AT+t)
+        seen.update(codes)
+        rotation.complete(codes, set(codes)-{CODE}, DAY, t+.25)
+    assert not front.keys()-seen
+    assert rotation.unreceived == {CODE}
+    assert rotation.stats()["front_seconds"] is None
+    for i in range(150, 200):
+        t = i*60/270
+        codes = rotation.next(state, OWNER, t, AT+t)
+        rotation.complete(codes, codes, DAY, t+.25)
+        if CODE in codes:
+            break
+    assert rotation.stats()["front_seconds"] >= 150*60/270
+
+
+def test_pipeline_real_workers_out_of_order_paced_reused_and_drained(tmp_path, monkeypatch):
+    # The first response waits for two other requests. No lock is held across I/O.
+    owner = OWNER
+    state, front, _ = inventory()
+    state.end = time.time()+30
+    state.anchor = Quote(641, time.time())
+    gate = metrics.Endpoint(300, 270)
+    monkeypatch.setattr(webull, "snapshots", gate)
+    monkeypatch.setattr(webull, "owner_hash", lambda root: owner)
+    monkeypatch.setattr(webull, "health", metrics.Health())
+    stop, allow_first = Event(), Event()
+    begin, finish, sessions, closed = [], [], set(), set()
+
+    class Reply:
+        status_code = 200
+        def __init__(self, codes, index):
+            self.codes, self.index = codes, index
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            pass
+        def json(self):
+            if not self.index:
+                assert allow_first.wait(5)
+            if self.index == 2:
+                allow_first.set()
+            if self.index >= 6:
+                stop.set()
+            finish.append(self.index)
+            return [dict(symbol=c, delay_minutes=0, strike_price=str(int(c[-8:])/1000),
+                         open_interest="200", gamma=".11", bid="1.4", ask="1.5",
+                         quote_time=int(time.time()*1000)) for c in self.codes]
+
+    class Http:
+        def __enter__(self):
+            sessions.add(self)
+            return self
+        def __exit__(self, *args):
+            closed.add(self)
+        def get(self, url, params, **kwargs):
+            assert url == "https://"+webull.HOST+webull.PATH
+            assert not kwargs["allow_redirects"] and not self.trust_env
+            codes = params["symbols"].split(",")
+            assert len(set(codes)) == len(codes) == 20
+            index = len(begin)
+            begin.append((time.monotonic(), codes))
+            return Reply(codes, index)
+
+    monkeypatch.setattr(webull.requests, "Session", Http)
+    folder = tmp_path/"snapshots"
+    folder.mkdir()
+    receipts = dict(batches=0, missing=0, failures=0, returned=0)
+    try:
+        webull.pipeline(stop, tmp_path, owner, state, dict(app_key="app", app_secret="fixture"), folder, receipts)
+    finally:
+        allow_first.set()
+    assert finish[0] == 1 and 0 in finish
+    assert 2 <= len(sessions) <= 3 and closed == sessions
+    assert all(b[0]-a[0] >= .20 for a,b in zip(begin, begin[1:]))
+    assert not set(begin[0][1]) & set(begin[1][1]+begin[2][1])
+    assert gate.total == len(finish) == receipts["recorded"] == receipts["batches"]
+    assert not receipts["archive_lost"] and not receipts["failures"]
+    assert state.webull.keys() & front.keys()
+    with closing(history.readonly(tmp_path/"webull.sqlite3")) as db:
+        assert db.execute("SELECT count(*) FROM batches").fetchone() == (len(finish),)
+
+
+def test_tape_busy_commit_preserves_real_time_quotes_and_durable_counts(tmp_path, monkeypatch):
+    monkeypatch.setattr(tape, "MIN_FREE", 0)
+    health = dict(quote=0, tick=0, rejected=0, uncommitted=0)
+    batch = tape.Batch(health, OWNER)
+    tape.quotes.reset(OWNER)
+    message = tape.MESSAGES["Quote"](basic=dict(symbol="QQQ", timestamp=str(int(time.time()*1000))),
+                                     bids=[dict(price="641", size="5")], asks=[dict(price="641.1", size="7")])
+    payload = SimpleNamespace(topic="quote", payload=message.SerializeToString())
+    path = tmp_path/"qqq.sqlite3"
+    with closing(sqlite3.connect(path, check_same_thread=False)) as db, closing(sqlite3.connect(path)) as blocked:
+        tape.prepare(db, tmp_path)
+        with tape.ThreadPoolExecutor(max_workers=1) as worker:
+            blocked.execute("BEGIN IMMEDIATE")
+            try:
+                batch.receive(None, None, payload)
+                batch.submit(db, worker)
+                batch.receive(None, None, payload)
+                assert chain.midpoint(tmp_path, OWNER, time.time()+.05).price == pytest.approx(641.05)
+                assert not health["quote"] and len(batch.pending) == 1
+            finally:
+                blocked.rollback()
+            batch.submit(db, worker, drain=True)
+        assert health["quote"] == 2 and health["uncommitted"] == 0
+        assert db.execute("SELECT count(*) FROM events").fetchone() == (2,)
+
+
+def test_idle_wal_handle_allows_checkpoint_and_never_creates_new_stores(tmp_path):
+    path = tmp_path/"webull.sqlite3"
+    with closing(chain.connect(tmp_path, "webull")):
+        pass
+    absent = tmp_path/"no.sqlite3"
+    handles = feed.hold_archives((path, absent))
+    try:
+        assert len(handles) == 1 and not handles[0].in_transaction and not absent.exists()
+        chain.save(tmp_path, "webull", "session", 3, [CODE], {CODE: OPRA})
+        assert (tmp_path/"webull.sqlite3-wal").is_file()
+        with closing(chain.connect(tmp_path, "webull")) as db:
+            assert db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
+    finally:
+        for db in handles:
+            db.close()
+
+
+def test_simultaneous_snapshot_completions_wait_for_actual_windows_clock(monkeypatch):
+    ticks = iter([100, 100, 100, 112])
+    delays = []
+    monkeypatch.setattr(webull, "time", SimpleNamespace(time_ns=lambda: next(ticks), sleep=delays.append))
+    clock = webull.ReceiptClock()
+    assert clock() == 100 and clock() == 112 and len(delays) == 2
+    monkeypatch.setattr(webull.time, "time_ns", lambda: 20)
+    with pytest.raises(tape.FeedFailure, match="local_clock"):
+        clock()
+
+
+
+def test_small_universe_deduplicates_partial_wide_refills():
+    state = chain.Book(DAY)
+    state.anchor = Quote(641, AT)
+    state.install({CODE: DAY, PUT: DAY, chain.symbol(replace(ROW, day=NEXT)): NEXT})
+    rotation = PriorityRotation()
+    for i in range(25):
+        codes = rotation.next(state, OWNER, i*1.5, AT+i*1.5)
+        assert set(codes) == set(state.directory)
+        assert len(codes) == 3
+        rotation.complete(codes, codes, DAY, i*1.5+.3)
+
+
+def test_public_account_budget_across_concurrent_routes_and_receipt_before_parse(monkeypatch):
+    starts = []
+    def transport(path, payload, token):
+        starts.append(time.monotonic())
+        return {"receipt": time.time_ns()}
+    monkeypatch.setattr(public, "trading", lambda _: True)
+    monkeypatch.setattr(public, "public_account", metrics.Endpoint(600, 420))
+    client = public.PublicQQQ("fixture", transport)
+    client.renew = float("inf")
+    async def exercise():
+        paths = ["quotes", "option-chain", "option-expirations"]*4
+        answers = await asyncio.gather(*(client.request(f"fixture/{p}", timed=True) for p in paths))
+        assert all(value["receipt"] <= clock for value, clock in answers)
+    asyncio.run(exercise())
+    assert len(starts) == 12
+    assert all(b-a >= .14 for a,b in zip(starts, starts[1:]))
+    assert public.public_account.peak_second(time.monotonic()) <= 7
+
+
+def test_public_tail_after_seven_seconds_uses_fresh_local_pair_without_an_extra_vote(tmp_path, monkeypatch):
+    c, client, release = sweep(monkeypatch)
+    async def exercise():
+        await c.cycle(client, None, tmp_path, tmp_path/"levels.sqlite3")
+        old = c.committed
+        votes = list(c.basis.pairs)
+        assert old and len(votes) == 1
+        monkeypatch.setattr(feed.time, "time", lambda: AT+8)
+        monkeypatch.setattr(feed, "recorder", lambda *args: (CONTRACT, Quote(26145, AT+7.8)))
+        monkeypatch.setattr(chain, "midpoint", lambda *args: Quote(641, AT+7.75))
+        release.set()
+        await c.wide_task
+        await asyncio.gather(*c.public_writes)
+        assert c.latest["all"]["valued"] == AT+8 and c.latest["all"]["qqq_at"] == AT+7.75
+        assert c.committed is old and list(c.basis.pairs) == votes
+        assert feed.health.recoveries["wide_expiry"] == 1
+    asyncio.run(exercise())
+
+
+def test_full_sweep_can_progress_while_first_wall_waits_for_durability(tmp_path, monkeypatch):
+    c, client, release = sweep(monkeypatch)
+    entered, resume = Event(), Event()
+    original = feed.archive
+    def blocked(path, data):
+        if data.get("partition") == "front":
+            entered.set()
+            assert resume.wait(5)
+        return original(path, data)
+    monkeypatch.setattr(feed, "archive", blocked)
+    async def exercise():
+        path = tmp_path/"levels.sqlite3"
+        task = asyncio.create_task(c.cycle(client, None, tmp_path, path))
+        try:
+            assert await asyncio.to_thread(entered.wait, 3)
+            release.set()
+            await asyncio.wait_for(c.wide_task, 3)
+            assert c.latest["all"]["partition"] == "wide"
+            assert not c.committed and not feed.as_of(path, AT+1)
+            assert not reclaim.primary_walls(OWNER, CONTRACT, datetime.fromtimestamp(AT+1, timezone.utc))
+        finally:
+            resume.set()
+            await task
+            await asyncio.gather(*c.public_writes)
+        assert c.committed and c.committed["partition"] == "front"
+        assert len(feed.health.commits) == 1
+    asyncio.run(exercise())
+
+
+def test_failed_front_without_directory_still_archives_later_series(tmp_path, monkeypatch):
+    c, client, release = sweep(monkeypatch, fail_front=True)
+    async def exercise():
+        release.set()
+        with pytest.raises(public.FeedError):
+            await c.cycle(client, None, tmp_path, tmp_path/"levels.sqlite3")
+        await c.wide_task
+        await asyncio.gather(*c.public_writes)
+        assert not c.committed and not c.latest and feed.health.publications["wide_failed"] == 1
+    asyncio.run(exercise())
+    with closing(history.readonly(tmp_path/chain.STORE/OWNER/"public.sqlite3")) as db:
+        assert db.execute("SELECT returned FROM batches").fetchall() == [(2,)]
+
+
+
+def test_transport_outage_does_not_fan_out_or_consume_the_reserved_slot(monkeypatch):
+    monkeypatch.setattr(public, "trading", lambda _: True)
+    calls = []
+    def transport(path, payload, token):
+        calls.append(payload["expirationDate"])
+        if calls[-1] != DAY.isoformat():
+            raise public.TransportError("Public connection interrupted")
+        return {"baseSymbol": "QQQ"}
+    client = public.PublicQQQ("fixture", transport)
+    client.path, client.renew = "fixture/", float("inf")
+    async def exercise():
+        with pytest.raises(public.FeedError):
+            await client.chains([DAY+timedelta(days=i) for i in range(1, 31)], separate_front=True)
+        assert len(calls) == 3
+        assert await client.request("fixture/option-chain", {"expirationDate": DAY.isoformat()}, front=True)
+    asyncio.run(exercise())
+    assert len(calls) == 4 and calls[-1] == DAY.isoformat()
+
+
+def test_failure_in_optional_comparison_does_not_suppress_live_wall(tmp_path, monkeypatch):
+    c, client, release = sweep(monkeypatch)
+    def damaged(*args):
+        raise ValueError("invalid sample")
+    monkeypatch.setattr(c.comparison, "observed", damaged)
+    async def exercise():
+        release.set()
+        await c.cycle(client, None, tmp_path, tmp_path/"levels.sqlite3")
+        await c.wide_task
+        await asyncio.gather(*c.public_writes)
+        assert c.comparison.latest["status"] == "unavailable"
+        assert c.committed is c.latest["today"] and c.committed is not None
+    asyncio.run(exercise())

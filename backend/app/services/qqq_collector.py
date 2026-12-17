@@ -1,6 +1,7 @@
 """One production API lifespan task, independent of bot, accounts and browsers."""
 import asyncio
 from contextlib import closing
+from copy import deepcopy
 from datetime import date, datetime
 import json
 import logging
@@ -17,7 +18,8 @@ from cryptography.fernet import Fernet
 from ..bot_diagnostics import event as diagnostic
 from .nasdaq_gex_import import timestamp
 from .probabilistic_shadow import cache_root
-from .public_qqq import SPACING, FeedError, PublicQQQ
+from .public_qqq import SPACING, ChainBatch, FeedError, PublicQQQ
+from .qqq_health import RELEASE, health, row_health, status_json
 from .qqq_intelligence import Intelligence
 from .qqq_history import location, prepare
 from .webull_qqq import Comparison
@@ -49,6 +51,10 @@ class PairUnavailable(Exception):
         self.phase = phase
 
 
+class CoverageUnavailable(FeedError):
+    """A valuation miss does not imply a transport outage."""
+
+
 def credential(status):
     # Provisioned separately under the protected runtime ACL. The encrypted
     # binding prevents routing one person's market data to another recorder.
@@ -62,12 +68,8 @@ def credential(status):
 
 
 def recorder(status, root, owner, at=None):
-    def read(path):
-        with path.open("rb") as stream:
-            return json.loads(stream.read(256*1024))
-
-    h = read(root/"depth-recordings-v1/recording-health.json")
-    s = read(status)
+    h = status_json(root/"depth-recordings-v1/recording-health.json")
+    s = status_json(status)
     if at is None:
         at = time.time()
     contract = s["contract_id"]
@@ -76,19 +78,30 @@ def recorder(status, root, owner, at=None):
     if (h["owner_hash"] != owner or s["data_live"] is not False
             or not CONTRACT.fullmatch(contract) or ".MNQ." not in contract
             or not s["pid"] or s["pid"] != h["pid"] or s["started_at"] != h["started_at"]
-            or any(r["state"] != "recording" or not 0 <= at-timestamp(r["at"]) <= 8 for r in (s, h))
-            or not recording["run_id"] or sample["source_capture_id"] != recording["run_id"]
-            or sample["quality_flags"]):
+            or not recording["run_id"] or sample["source_capture_id"] != recording["run_id"]):
         raise ValueError("Recorder unavailable")
+    if any(r["state"] != "recording" or not 0 <= at-timestamp(r["at"]) <= 8 for r in (s, h)):
+        raise RecorderDelay("recorder_publication")
+    if sample["quality_flags"]:
+        raise RecorderDelay("recorder_quality")
     bid, ask = number(sample["best_bid"], 1e7), number(sample["best_ask"], 1e7)
-    ages = [number(sample["provider_age_ms"][side], 2000, zero=True) for side in ("bid", "ask")]
+    try:
+        ages = [number(sample["provider_age_ms"][side], 2000, zero=True) for side in ("bid", "ask")]
+    except ValueError:
+        raise RecorderDelay("recorder_provider_age") from None
     received = timestamp(sample["received_at"])
-    if not 0 < ask-bid <= 2 or not 0 <= at-received <= 7:
-        raise ValueError("Invalid futures midpoint")
-    return contract, Quote((bid+ask)/2, received-max(ages)/1000)
+    if not 0 < ask-bid <= 2:
+        raise RecorderDelay("recorder_spread")
+    if not 0 <= at-received <= 7:
+        raise RecorderDelay("recorder_sample")
+    return contract, Quote((bid+ask)/2, received-max(ages)/1000, received, timestamp(s["at"]))
 
 
-def build(days, chains, spot, contract, future, ratio, at, intelligence=None):
+class RecorderDelay(ValueError):
+    """Controlled labels only. Never pass file or provider errors into diagnostics."""
+
+
+def build(days, chains, spot, contract, future, ratio, at, intelligence=None, *, partition=None):
     if not trading(at):
         raise ValueError("Session ended")
     scopes = expirations(days, at)
@@ -97,6 +110,8 @@ def build(days, chains, spot, contract, future, ratio, at, intelligence=None):
     intelligence.begin(contract, at, scopes)
     by_dates, results = {}, {}
     for scope, dates in scopes.items():
+        if partition and (scope in ("today", "nearest")) != (partition == "front"):
+            continue
         if not dates or any(day not in chains for day in dates):
             continue
         key = tuple(dates)
@@ -107,9 +122,10 @@ def build(days, chains, spot, contract, future, ratio, at, intelligence=None):
                 continue
         results[scope] = by_dates[key]
     if not results:
-        raise FeedError("No fresh two-sided QQQ coverage")
+        raise CoverageUnavailable("No fresh two-sided QQQ coverage")
     return dict(model=MODEL, contract=contract, qqq=spot.price, qqq_at=spot.at,
                 future=future.price, future_at=future.at, ratio=ratio, valued=at,
+                qqq_received=spot.received, future_received=future.received, recorder_at=future.published,
                 available_expirations=len(scopes["all"]), received_expirations=len(chains),
                 has_today=bool(scopes["today"]),
                 scopes=results)
@@ -138,8 +154,16 @@ def _insert(path, snapshot, payload):
         # A late partial sweep must not erase the last successful close for
         # other filters. Only these four pointers change. History stays immutable.
         db.execute("CREATE TABLE IF NOT EXISTS latest(scope TEXT PRIMARY KEY, available REAL NOT NULL)")
-        db.execute("INSERT INTO levels VALUES (?,?)", (snapshot["available"], payload))
-        db.executemany("INSERT OR REPLACE INTO latest VALUES (?,?)",
+        # A later broad calculation is not a new automatic-scope decision.
+        # Keep it out of the existing levels index used by historical lookups,
+        # event linking and fixed research. Never fall through a failed front.
+        if snapshot.get("partition") == "wide":
+            db.execute("CREATE TABLE IF NOT EXISTS wide_levels(available REAL PRIMARY KEY, payload BLOB NOT NULL)")
+            db.execute("INSERT INTO wide_levels VALUES (?,?)", (snapshot["available"], payload))
+        else:
+            db.execute("INSERT INTO levels VALUES (?,?)", (snapshot["available"], payload))
+        db.executemany("INSERT INTO latest VALUES (?,?) ON CONFLICT(scope) DO UPDATE "
+                       "SET available=excluded.available WHERE excluded.available>latest.available",
                        [(key, snapshot["available"]) for key in snapshot["scopes"]])
 
 
@@ -156,14 +180,38 @@ def as_of(path, cutoff):
     return None
 
 
+def hold_archives(paths):
+    """Avoid a last-handle WAL checkpoint on every sweep. No read transaction."""
+    handles = []
+    for path in paths:
+        try:
+            db = sqlite3.connect(path.resolve().as_uri()+"?mode=rw", uri=True, timeout=.25,
+                                 check_same_thread=False)
+        except (OSError, sqlite3.Error):
+            continue
+        try:
+            if db.execute("PRAGMA journal_mode").fetchone()[0] == "wal":
+                handles.append(db)
+                continue
+        except sqlite3.Error:
+            pass
+        db.close()
+    return handles
+
+
 def last_observations(path, cutoff):
     if not path.exists():
         return []
     with closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro", uri=True, timeout=1)) as db:
-        rows = db.execute("SELECT payload FROM levels WHERE available IN (SELECT available FROM latest) "
-                          "AND available<=? ORDER BY available", (cutoff,))
-        snapshots = [json.loads(zlib.decompress(row[0])) for row in rows]
-    return [s for s in snapshots if s["model"] in READABLE_MODELS]
+        tables = ["levels"]
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='wide_levels'").fetchone():
+            tables.append("wide_levels")
+        snapshots = []
+        for table in tables:
+            rows = db.execute(f"SELECT payload FROM {table} WHERE available IN (SELECT available FROM latest) "
+                              "AND available<=?", (cutoff,))
+            snapshots.extend(json.loads(zlib.decompress(row[0])) for row in rows)
+    return sorted((s for s in snapshots if s["model"] in READABLE_MODELS), key=lambda s: s["available"])
 
 
 class Collector:
@@ -189,20 +237,42 @@ class Collector:
         self.fresh_scopes = set()
         # One immutable publication for read-only strike inspection. Never archived.
         self.display_chain = None
+        self.display_front = None
+        self.wide_intelligence = Intelligence()
+        self.wide_task = None
+        self.wide_problem = None
+        self.wide_storage_warning = False
+        self.public_writes = set()
 
     def publish(self, data, chains=None):
+        partition = data.get("partition")
         if self.delivery != data["contract"]:
             self.latest.clear()
+            self.fresh_scopes.clear()
+            self.display_chain = self.display_front = None
+            self.published_leaders.clear()
         self.delivery = data["contract"]
-        self.problem = None
-        self.fresh_scopes = set(data["scopes"])
+        if partition != "wide":
+            self.problem = None
+            self.fresh_scopes.difference_update({"today", "nearest"})
+        if partition != "front":
+            self.wide_problem = None
+            self.fresh_scopes.difference_update({"week", "all"})
+        self.fresh_scopes.update(data["scopes"])
         # The next build replaces entries on a pool thread. Keep the immutable
         # lists for this publication until the next one is ready for display.
-        self.published_leaders = self.intelligence.leaders.copy()
-        self.display_chain = (data, chains, self.intelligence.prior.copy()) if chains else None
-        for key in data["scopes"]:
+        analysis = self.wide_intelligence if partition == "wide" else self.intelligence
+        display = (data, chains, analysis.prior.copy()) if chains else None
+        if partition != "front":
+            self.display_chain = display
+        if partition != "wide":
+            self.display_front = display
+        for key, result in data["scopes"].items():
+            if "flow" in result:
+                dates = tuple(date.fromisoformat(day) for day in result["expirations"])
+                self.published_leaders[key] = analysis.leaders.get(dates, (None, []))
             self.latest[key] = data
-        if not data["has_today"]:
+        if not data["has_today"] and partition != "wide":
             self.latest.pop("today", None)
 
     def view(self, owner, contract, scope, now):
@@ -211,15 +281,17 @@ class Collector:
             return dict(empty, reason="No QQQ feed for this user")
         if self.delivery and CONTRACT.fullmatch(self.delivery)[1] != CONTRACT.fullmatch(contract)[1]:
             return dict(empty, reason="Recorder is on "+self.delivery.split(".")[-1]+" delivery")
+        empty["health"] = health.view()
         if scope == "auto":
             scope = "today" if "today" in self.latest else "nearest"
         data = self.latest.get(scope)
+        broad = scope in ("week", "all") and (not data or data.get("partition") == "wide")
+        reason = self.wide_problem if broad else self.problem
         if data is None:
-            return dict(empty, reason=self.problem or "No coverage for this expiration filter")
+            return dict(empty, reason=reason or "No coverage for this expiration filter")
         result = data["scopes"][scope]
         close = session(datetime.fromtimestamp(data["valued"], TRADING_TZ).date())[1]
         expires = min(data["qqq_at"]+20, data["future_at"]+20, result["oldest"]+30, close)
-        reason = self.problem
         if not reason and scope not in self.fresh_scopes:
             reason = "Incomplete refresh for this expiration filter"
         if not trading(now):
@@ -231,26 +303,29 @@ class Collector:
             status = "live"
         snapshot = {k: v for k, v in data.items() if k != "scopes"}
         if "flow" in result:
-            key = tuple(date.fromisoformat(day) for day in result["expirations"])
-            clock, leaders = self.published_leaders.get(key, (None, []))
+            clock, leaders = self.published_leaders.get(scope, (None, []))
             result = dict(result, flow=dict(result["flow"], leaders=leaders if clock == data["valued"] else []))
         return dict(scope=scope, status=status, reason=reason, server_time=now, expires=expires,
                     archive_failures=self.archive_failures,
                     observation_warning=self.observation_warning, attempts=self.attempts, complete=self.complete,
                     webull=dict(self.comparison.latest, attempts=self.comparison.attempts, responses=self.comparison.responses,
                                 matches=self.comparison.success),
-                    close=close, storage_warning=self.storage_warning or self.chain_warning, snapshot={**snapshot, **result})
+                    close=close, health=empty["health"],
+                    storage_warning=self.storage_warning or self.chain_warning or self.wide_storage_warning,
+                    snapshot={**snapshot, **result})
 
     async def paired(self, status, root, client, count):
         # Schedule near a recorder publication during the sweep. Account for
         # Public's second-resolution clock and a short queue at the pacer.
         def publication():
-            return timestamp(json.loads(status.read_bytes())["at"])
+            return timestamp(status_json(status)["at"])
+        if count == 0:
+            return await self.read_pair(status, root, client)
         try:
             last = await asyncio.to_thread(publication)
             now = time.time()
             if not 0 <= now-last <= 8:
-                raise ValueError("Stalled recorder")
+                raise PairUnavailable("recorder_publication")
             delay, self.phase_adjustment = pair_schedule(now-last, count)
             await asyncio.sleep(delay)
         except (ValueError, KeyError, OSError, TypeError):
@@ -274,22 +349,28 @@ class Collector:
                 self.spot_source = "public"
             if self.delivery and self.delivery != contract:
                 self.latest.clear()
+                self.fresh_scopes.clear()
+                self.display_front = self.display_chain = self.committed = None
             self.delivery = contract
             if abs(spot.at-future.at) > 1.5:
                 raise PairUnavailable("synchronization")
             return spot, contract, future
+        except RecorderDelay as exc:
+            raise PairUnavailable(str(exc)) from None
         except (ValueError, KeyError, OSError, TypeError):
             raise PairUnavailable(phase) from None
 
     async def archive_public(self, root, chains, received_ns):
         started = time.monotonic()
         try:
-            await asyncio.to_thread(qqq_chain.public_sweep, root, self.owner, chains, received_ns)
+            extra = (chains.receipts,) if isinstance(chains, ChainBatch) else ()
+            await asyncio.to_thread(qqq_chain.public_sweep, root, self.owner, chains, received_ns, *extra)
             self.chain_warning = False
         except Exception:
             self.chain_warning = True
             self.archive_failures += 1
         elapsed = time.monotonic()-started
+        health.archive("public", elapsed, max(0, len(self.public_writes)-1), self.chain_warning)
         if elapsed >= 2:
             diagnostic(logger, "qqq_public_archive_slow", duration_ms=round(elapsed*1000))
 
@@ -307,12 +388,206 @@ class Collector:
             at = time.time()
             if at-min(spot.at, future.at) > 7:
                 raise PairUnavailable("expired_during_sweep")
+            health.recoveries["expired_during_sweep"] += 1
         try:
             # Only the pair used for valuation contributes to the median.
             ratio = self.basis.update(contract, spot, future, at)
         except ValueError:
             raise PairUnavailable("basis") from None
         return spot, contract, future, ratio, at
+
+    async def synchronized(self, status, root, pair, client, start):
+        """One bounded retry for a missed recorder publication, never a wider tolerance."""
+        try:
+            return await self.valuation_pair(status, root, pair)
+        except PairUnavailable as exc:
+            if not isinstance(pair, BaseException):
+                # A pair expiring during the sweep already had its single
+                # local-only retry. Do not add another read or a Public call.
+                raise
+            reason = exc.phase
+            if reason not in {"recorder", "recorder_publication", "recorder_quality", "recorder_sample",
+                              "recorder_provider_age", "recorder_spread", "midpoint", "synchronization"}:
+                raise
+        # A failure around t+5s often needs the publication just after t+10s.
+        # Bound this one retry, letting the regular cycle absorb a short overrun.
+        remaining = min(5.75, INTERVAL+2.5-(time.monotonic()-start))
+        if remaining < .15:
+            raise PairUnavailable(reason)
+        try:
+            last = timestamp((await asyncio.to_thread(status_json, status))["at"])
+            wait = max(.15, min(5.45, last+5.45-time.time()))
+        except (ValueError, KeyError, OSError, TypeError):
+            wait = .35
+        delivery = self.delivery
+        await asyncio.sleep(min(wait, remaining))
+        retry = await self.read_pair(status, root, client)
+        if delivery and delivery != retry[1]:
+            raise PairUnavailable("delivery")
+        result = await self.valuation_pair(status, root, retry)
+        health.recoveries[reason] += 1
+        return result
+
+    async def record_batch(self, root, batch):
+        if not batch:
+            return
+        # A single writer, plus one waiting sweep. Retain the actual receipt,
+        # even when the recorder is unavailable or a later write is slow.
+        while len(self.public_writes) >= 2:
+            await asyncio.wait(self.public_writes, return_when=asyncio.FIRST_COMPLETED)
+        prior = next(iter(self.public_writes), None)
+        received = max(batch.receipts.values())
+
+        async def store():
+            if prior:
+                await prior
+            await self.archive_public(root, batch, received)
+
+        task = asyncio.create_task(store())
+        self.public_writes.add(task)
+        health.public_pending = len(self.public_writes)
+
+        def finished(write):
+            self.public_writes.discard(write)
+            health.public_pending = len(self.public_writes)
+
+        task.add_done_callback(finished)
+
+    async def front_rows(self, client, today, delay):
+        await asyncio.sleep(delay)
+        batch = ChainBatch()
+        for attempt in range(2):
+            try:
+                await client.chain(today, batch, front=True)
+                batch.repairs = attempt
+                return batch
+            except (FeedError, KeyError, TypeError, ValueError):
+                if attempt or client.paused:
+                    raise
+                await asyncio.sleep(.2)
+
+    async def finish_wide(self, job, front, valuation, state, days, root, path, start, source, front_ms, status):
+        """Publish broad scopes independently. Never mutate the automatic scope or its basis."""
+        batch = ChainBatch()
+        try:
+            if job is not None:
+                try:
+                    batch = await job
+                except Exception as exc:
+                    if getattr(exc, "retry", 0):
+                        self.public_retry = max(self.public_retry, time.monotonic()+exc.retry)
+            batch.update(front)
+            batch.receipts.update(front.receipts)
+            batch.repairs += front.repairs
+            await self.record_batch(root, batch)
+            if not valuation:
+                raise FeedError("Waiting for synchronized QQQ and MNQ quotes")
+            spot, contract, future, ratio, _ = valuation
+            at = time.time()
+            if self.delivery != contract or not state.start <= at < state.end:
+                raise FeedError("Full chain arrived outside the synchronized window")
+            if at-min(spot.at, future.at) > 7:
+                # One fresh local pair for research only. Never vote twice
+                # in the primary delivery basis or reuse an expired pair.
+                delivery, future = await asyncio.to_thread(recorder, status, root, self.owner)
+                if delivery != contract:
+                    raise PairUnavailable("delivery")
+                spot = await asyncio.to_thread(qqq_chain.midpoint, root, self.owner, time.time(), future.at)
+                at = time.time()
+                ratio = deepcopy(self.basis).update(contract, spot, future, at)
+                source = "webull"
+                health.recoveries["wide_expiry"] += 1
+            dates, chains = await asyncio.to_thread(state.merge, days, batch, at)
+            data = await asyncio.to_thread(build, dates, chains, spot, contract, future, ratio, at,
+                                           self.wide_intelligence, partition="wide")
+            if contract != self.delivery or not state.start <= time.time() < state.end:
+                raise FeedError("Delivery or session changed during the full refresh")
+            data.update(available=time.time(), duration=round(time.monotonic()-start, 3),
+                        repairs=batch.repairs, spot_source=source, public_front_ms=front_ms, partition="wide")
+            health.wide = dict(available=data["available"], duration=data["duration"],
+                               received=len(chains), expected=data["available_expirations"],
+                               complete="all" in data["scopes"])
+            self.complete += int("all" in data["scopes"])
+            self.publish(data, chains)
+            clock = time.monotonic()
+            try:
+                await asyncio.to_thread(archive, path, data)
+                self.wide_storage_warning = False
+                health.publications["wide"] += 1
+            except (OSError, sqlite3.Error, ValueError):
+                self.wide_storage_warning = True
+                self.archive_failures += 1
+            health.archive("wide", time.monotonic()-clock, 0, self.wide_storage_warning)
+        except Exception:
+            if (not valuation or self.delivery == valuation[1]) and time.time() < state.end:
+                self.fresh_scopes.difference_update({"week", "all"})
+                self.wide_problem = "Waiting for a complete, synchronized full sweep"
+            health.publications["wide_failed"] += 1
+
+    async def split_cycle(self, client, status, root, path, start, state, days):
+        # Reserve the fourth chain slot for 0DTE. No second broad sweep may
+        # overtake one already in flight. Start close to the five-second sample.
+        busy = self.wide_task is not None and not self.wide_task.done()
+        job = None if busy else asyncio.create_task(client.chains(days[1:], separate_front=True))
+        count = len(days) if self.committed and self.committed["valued"] >= state.start else 0
+        delay = min(4., max(0., (count-4)*SPACING))
+        front = ChainBatch()
+        valuation = None
+        front_ms = None
+        launched = False
+
+        def launch():
+            self.wide_task = asyncio.create_task(self.finish_wide(
+                job, front, valuation, state, days, root, path, start, self.spot_source, front_ms, status))
+
+        try:
+            rows, pair = await asyncio.gather(self.front_rows(client, state.day, delay),
+                                             self.paired(status, root, client, count), return_exceptions=True)
+            if isinstance(rows, BaseException):
+                if getattr(rows, "retry", 0):
+                    self.public_retry = time.monotonic()+rows.retry
+                if not state.directory:
+                    raise rows
+            else:
+                front, front_ms = rows, client.front_ms
+            valuation = await self.synchronized(status, root, pair, client, start)
+            spot, contract, future, ratio, at = valuation
+            state.anchor = spot
+            inputs = {}
+            dates, chains = await asyncio.to_thread(state.merge, days, front, at, same_day=True, inputs=inputs)
+            data = await asyncio.to_thread(build, dates, chains, spot, contract, future, ratio, at,
+                                           self.intelligence, partition="front")
+            if contract != self.delivery or not trading(time.time()):
+                raise PairUnavailable("delivery")
+            data.update(available=time.time(), duration=round(time.monotonic()-start-delay, 3),
+                        cycle_seconds=round(time.monotonic()-start, 3),
+                        repairs=front.repairs, spot_source=self.spot_source,
+                        public_front_ms=front_ms, partition="front")
+            self.note_front(data, state, chains, inputs, front)
+            if not busy:
+                launch()
+                launched = True
+            await self.publish_and_archive(path, data, chains)
+        finally:
+            if busy:
+                await self.record_batch(root, front)
+            elif not launched:
+                launch()
+
+    def note_front(self, data, state, chains, inputs, public):
+        if "today" not in data["scopes"]:
+            return
+        state.walls = tuple(f"{qqq_chain.prefix(state.day)}{w['side']}{round(w['strike']*1000):08d}"
+                            for w in data["scopes"]["today"]["walls"] if w["rank"] <= 2)
+        health.rows = row_health(state, chains, data, inputs)
+        data["quote_ages"] = {key: health.rows[key] for key in ("median_age", "p95_age")}
+        data["release"] = RELEASE
+        if state.day in public:
+            try:
+                self.comparison.observed(data["valued"], public[state.day][0], inputs,
+                                         data["qqq"], data["public_front_ms"])
+            except (KeyError, TypeError, ValueError, ArithmeticError):
+                self.comparison.latest = dict(status="unavailable")
 
     async def cycle(self, client, status, root, path):
         start = time.monotonic()
@@ -326,6 +601,8 @@ class Collector:
                 self.public_retry = time.monotonic()+max(10, getattr(exc, "retry", 0))
                 if not state.directory:
                     raise
+        if len(days) > 1 and today == days[0]:
+            return await self.split_cycle(client, status, root, path, start, state, days)
         # The normalized Public batch is independent of the compact wall commit.
         # Start recording at receipt, but only join the write after valuation.
         recording = None
@@ -347,9 +624,10 @@ class Collector:
                 if not state.directory:
                     raise public
                 public = {}
-            spot, contract, future, ratio, at = await self.valuation_pair(status, root, pair)
+            spot, contract, future, ratio, at = await self.synchronized(status, root, pair, client if days else None, start)
             state.anchor = spot
-            dates, chains = await asyncio.to_thread(state.merge, days, public, at)
+            inputs = {}
+            dates, chains = await asyncio.to_thread(state.merge, days, public, at, inputs=inputs)
             data = await asyncio.to_thread(build, dates, chains, spot, contract, future, ratio, at,
                                            self.intelligence)
             front_ms = client.front_ms if days and days[0] in public else None
@@ -357,8 +635,7 @@ class Collector:
                         repairs=client.repairs if public else 0, spot_source=self.spot_source,
                         public_front_ms=front_ms)
             self.complete += int("all" in data["scopes"])
-            if days and days[0] in public:
-                self.comparison.submit(data["available"], public[days[0]][0], spot.price, front_ms)
+            self.note_front(data, state, chains, inputs, public)
             await self.publish_and_archive(path, data, chains)
         finally:
             # Bound work to one batch and retain it even when the pair fails.
@@ -372,16 +649,26 @@ class Collector:
                 or self.latest.get("today") is not self.committed):
             self.committed = None
         self.archiving = data
+        started = time.monotonic()
         try:
             self.publish(data, chains)
             await asyncio.to_thread(archive, path, data)
             self.committed = data
             self.storage_warning = False
+            if "today" in data["scopes"]:
+                health.last_commit = time.time()
+                health.commits.append((data["available"], health.last_commit))
+                health.fault = None
+                if not health.publications["today"]:
+                    health.startup["first_commit"] = health.last_commit
+                health.publications["today"] += 1
         except (OSError, sqlite3.Error, ValueError):
             self.committed = None
             self.storage_warning = True
             self.archive_failures += 1
+            health.fault = "wall_archive"
         finally:
+            health.archive("levels", time.monotonic()-started, 0, self.storage_warning)
             self.archiving = None
 
     async def run(self):
@@ -407,15 +694,26 @@ class Collector:
             saved = await asyncio.to_thread(last_observations, path, time.time())
             for observation in saved:
                 self.publish(observation)
+                if "today" in observation["scopes"] and trading(health.start):
+                    old = observation.get("release")
+                    health.startup = dict(previous=observation["available"],
+                                          reason="release" if old and RELEASE and old != RELEASE else "restart")
                 self.problem = "Waiting for the first QQQ refresh"
+                self.wide_problem = self.problem
         except Exception:
             self.storage_warning = True
-        secondary = asyncio.create_task(self.comparison.run(status, owner))
+        handles = await asyncio.to_thread(hold_archives, (path, root/qqq_chain.STORE/owner/"public.sqlite3"))
         try:
             await self.collect(PublicQQQ(secret) if secret else None, status, root, path)
         finally:
-            secondary.cancel()
-            await asyncio.gather(secondary, return_exceptions=True)
+            try:
+                if self.wide_task:
+                    await self.wide_task
+                if self.public_writes:
+                    await asyncio.gather(*self.public_writes, return_exceptions=True)
+            finally:
+                for db in handles:
+                    await asyncio.to_thread(db.close)
 
     async def collect(self, client, status, root, path):
         failures = 0
@@ -441,15 +739,24 @@ class Collector:
                 # A missed time match needs another scheduled pair, not a
                 # progressively longer API outage backoff.
                 self.problem, failures = "Waiting for synchronized QQQ and MNQ quotes", 0
+                health.failures[exc.phase] += 1
+                health.fault = exc.phase
                 diagnostic(logger, "qqq_pair_unavailable", level=logging.WARNING,
                            phase=exc.phase, duration_ms=round((time.monotonic()-start)*1000))
+            except CoverageUnavailable as exc:
+                # Keep looking for a complete Webull rotation even while
+                # Public's own admission gate and Retry-After remain in force.
+                self.problem, failures = str(exc), 0
+                health.fault = "coverage"
             except FeedError as exc:
                 self.problem, retry = str(exc), exc.retry
+                health.fault = "provider" if "Public" in self.problem else "coverage"
                 failures += 1
             except Exception:
                 # Keep the optional feed isolated. No request/credential-bearing
                 # exceptions are passed to a logger or the task supervisor.
                 self.problem = "Invalid or unavailable market data"
+                health.fault = "processing"
                 failures += 1
             delay = INTERVAL + adjustment - (time.monotonic()-start)
             if failures:

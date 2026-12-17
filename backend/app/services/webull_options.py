@@ -2,30 +2,27 @@
 import asyncio
 from collections import Counter, defaultdict, deque
 from contextlib import closing
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 import os
 from pathlib import Path
 import sqlite3
 import threading
 import time
-from uuid import uuid4
 
 import requests
 
 from .probabilistic_shadow import cache_root
-from .public_qqq import retry_delay
 from .qqq_chain import book
-from .webull_chain import LIST as CONTRACTS, listed, scan
+from .qqq_health import Endpoint, directory, health as telemetry, ticks
+from .webull_chain import LIST as CONTRACTS, get as market_get, listed, scan
 from .qqq_levels import TRADING_TZ, session
-from .webull_qqq import HOST, headers
 from .webull_tape import PURPOSE, FeedFailure, capacity, load_config, numeric, owner_hash, report
 
 TICKS = "/market-data/options/ticks/list"
 STORE = "webull-qqq-options-v1"
 MAX_BYTES = 24 * 1024**3
 LIMIT = 1200
-SPACING = .22
 
 
 def symbols(data, day, spot):
@@ -55,32 +52,21 @@ def reference(path, hours):
 
 
 class Client:
-    def __init__(self, http, stop):
+    def __init__(self, http, stop, trade_gate=None):
         self.http = http
         self.http.trust_env = False
         self.stop = stop
-        self.ready = self.contract_ready = 0.
+        self.trades = trade_gate or Endpoint(300, 270)
+
+    @property
+    def ready(self):
+        return max(self.trades.next, self.trades.paused_until)
 
     def get(self, cfg, path, query):
         if path not in (CONTRACTS, TICKS):
             raise ValueError("Unsupported request")
-        budget = self.contract_ready if path == CONTRACTS else self.ready
-        if self.stop.wait(max(0., budget-time.monotonic())):
-            raise FeedFailure("stopped")
-        if path == CONTRACTS:
-            self.contract_ready = time.monotonic()+6  # directory uses at most 48/min
-        else:
-            self.ready = time.monotonic()+SPACING
-        stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        signed = headers(cfg, query, stamp, uuid4().hex, path=path)
-        with self.http.get("https://"+HOST+path, headers=signed, params=query,
-                           timeout=(2, 4), allow_redirects=False) as response:
-            if response.status_code == 429:
-                self.ready = self.contract_ready = time.monotonic()+max(
-                    60, retry_delay(response.headers.get("Retry-After")))
-            if response.status_code != 200:
-                raise FeedFailure("http_"+str(response.status_code))
-            return response.json()
+        gate = directory if path == CONTRACTS else self.trades
+        return market_get(self.http, self.stop, gate, cfg, path, query)[0]
 
     def contracts(self, cfg, day, spot):
         center = round(spot)
@@ -237,7 +223,7 @@ def record(stop, path, root, *, scanning=False):
     refresh = 0
     schedule = Schedule()
     with requests.Session() as http:
-        client = Client(http, stop)
+        client = Client(http, stop, ticks)
         while not stop.is_set():
             now = time.time()
             day = datetime.fromtimestamp(now, TRADING_TZ).date()
@@ -304,6 +290,8 @@ def record(stop, path, root, *, scanning=False):
                             return
                         if i % 12 == 0:
                             report(folder, health, "collecting")
+                            telemetry.trades = dict(pending=len(shared.pending), failures=health["failures"],
+                                                    polls=health["polls"], cuts=health["window_cuts"])
                         try:
                             added, cut, latest = poll(db, client, cfg, code, hours, mode)
                         except (FeedFailure, KeyError, ValueError, TypeError, InvalidOperation) as exc:

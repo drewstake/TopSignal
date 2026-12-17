@@ -52,8 +52,8 @@ export function OptionsIntelligence({data, feed, now}: {data: QqqSnapshot; feed:
             {" "}· Delta MAE {model.options_close.delta_mae?.toFixed(4) ?? "—"}</p>
           <p>Both checks use the same contracts and IV. Only the equity close check affects confidence.</p>
         </details> : <p>Independent check · {check}</p>}
-        <p>{data.received_expirations}/{data.available_expirations} chains received · {data.repairs ?? 0} repaired · {data.duration.toFixed(1)}s sweep
-          {feed.attempts ? " · "+feed.complete+"/"+feed.attempts+" complete since start" : ""}
+        <p>{data.partition === "front" ? "0DTE chain" : data.received_expirations+"/"+data.available_expirations+" chains received"} · {data.repairs ?? 0} repaired · {data.duration.toFixed(1)}s sweep
+          {feed.attempts ? " · "+feed.complete+"/"+feed.attempts+" full sweeps complete since start" : ""}
           {!!feed.archive_failures && <span className="text-app-warning"> · Archive failures since start {feed.archive_failures}</span>}</p>
         <p>Long calls and short puts assumed. Confidence measures input quality. Regimes are research hypotheses.</p>
       </div>
@@ -76,12 +76,13 @@ export function OptionsIntelligence({data, feed, now}: {data: QqqSnapshot; feed:
         Only prints at a recent bid or ask get a side. Opening trades and intraday positions are unknown. A dash means unavailable.</p>
     </details>}
     {webull && <details><summary className="cursor-pointer">Webull comparison · {webull.status}{webull.at ? " · "+age(now-webull.at)+" ago" : ""}</summary>
-      <p>Levels prefer fresh Webull quotes and use Public for gaps. This separate comparison samples up to 20 nearby contracts from the nearest expiry.</p>
+      <p>Levels prefer fresh Webull quotes and use Public for gaps. The comparison checks up to 20 nearby contracts at the nearest expiry.</p>
       {data.public_front_ms != null && <p>Public nearest chain · {data.public_front_ms} ms this sweep</p>}
-      {webull.attempts > 0 && <p>Since start · {webull.responses ?? "—"}/{webull.attempts} valid Webull responses · {webull.matches} synchronized</p>}
+      {webull.attempts > 0 && <p>Since start · {webull.responses ?? "—"}/{webull.attempts} {webull.cached ? "samples with Webull data" : "valid Webull responses"} · {webull.matches} synchronized</p>}
       {webull.at != null && <>
         <p>Last sample · {webull.returned ?? "—"}/{webull.requested} returned · Fresh within 15s · {webull.public_fresh ?? "—"} Public / {webull.fresh ?? "—"} Webull</p>
-        <p>Request time · Public chain {webull.public_ms ?? "—"} ms / Webull sample {webull.latency_ms ?? "—"} ms</p>
+        {webull.cached ? <p>Matched against Webull snapshots available at valuation.</p> :
+          <p>Request time · Public chain {webull.public_ms ?? "—"} ms / Webull sample {webull.latency_ms ?? "—"} ms</p>}
         <p>Matched quote ages ({webull.matched}/{webull.requested}) · Public {webull.public_age?.toFixed(1) ?? "—"}s / Webull {webull.age?.toFixed(1) ?? "—"}s</p>
         <p>Median gaps · Mid {webull.mid_gap?.toFixed(3) ?? "—"} ({webull.mid_pairs}) · Gamma {webull.gamma_gap?.toFixed(5) ?? "—"} ({webull.gamma_pairs})
           {" "}· OI agreement {pct(webull.oi_match)} ({webull.oi_pairs ?? "—"})</p>

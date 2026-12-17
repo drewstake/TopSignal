@@ -1,5 +1,7 @@
 """Private QQQ Level 1 capture. No trading, option, or billing endpoints."""
 import asyncio
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime, timezone
 import json
@@ -19,6 +21,8 @@ import paho.mqtt.client as mqtt
 import requests
 
 from .probabilistic_shadow import cache_root
+from .public_qqq import retry_delay
+from .qqq_health import health as telemetry, status_json, subscribe
 from .qqq_levels import EQUITY_CLOSE_LEAD, TRADING_TZ, session
 from .webull_qqq import HOST, headers
 
@@ -40,17 +44,22 @@ def request(config, path, payload=None):
         with http.request("GET" if raw is None else "POST", "https://"+HOST+path,
                           headers=signed, data=raw, allow_redirects=False, timeout=(3, 5)) as reply:
             if reply.status_code != 200:
+                if path == SUBSCRIBE and reply.status_code == 429:
+                    raise FeedFailure("http_429", max(60, retry_delay(reply.headers.get("Retry-After"))))
                 raise FeedFailure("http_"+str(int(reply.status_code)))
             return None if path == SUBSCRIBE else reply.json()
 
 
 class FeedFailure(Exception):
     """Only internal labels and HTTP status codes are suitable for health output."""
+    def __init__(self, label, retry=0):
+        super().__init__(label)
+        self.retry = retry
 
 
 def owner_hash(root):
     health = root/"depth-recordings-v1"/"recording-health.json"
-    owner = json.loads(health.read_bytes())["owner_hash"]
+    owner = status_json(health)["owner_hash"]
     if not re.fullmatch("[a-f0-9]{64}", owner):
         raise ValueError("Invalid recorder owner")
     return owner
@@ -138,11 +147,39 @@ def prepare(db, folder):
     db.execute("CREATE INDEX IF NOT EXISTS by_receipt ON events(received_ns)")
 
 
+class QuoteWindow:
+    """Latest decoded quotes in receipt order, isolated by owner and connection."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.owner = None
+        self.rows = deque(maxlen=64)
+
+    def reset(self, owner):
+        with self.lock:
+            self.owner = owner
+            self.rows.clear()
+
+    def append(self, owner, row):
+        with self.lock:
+            if owner == self.owner:
+                self.rows.appendleft(row)
+
+    def recent(self, owner):
+        with self.lock:
+            return tuple(self.rows) if self.owner == owner else ()
+
+
+quotes = QuoteWindow()
+
+
 class Batch:
-    def __init__(self, health):
+    def __init__(self, health, owner=None):
         self.rows = []
         self.health = health
+        self.owner = owner
         self.capture = uuid4().hex
+        self.activity = {}
+        self.pending = deque()
 
     def receive(self, client, userdata, msg):
         received = time.time_ns()
@@ -154,21 +191,45 @@ class Batch:
                 return
             if msg.topic == "echo":
                 return
-            self.rows.append((self.capture, *decode(msg.topic, msg.payload, received)))
+            row = decode(msg.topic, msg.payload, received)
+            self.rows.append((self.capture, *row))
+            self.activity["last_"+msg.topic+"_ns"] = received
+            telemetry.stream = {**telemetry.stream, msg.topic: received/1e9}
+            if msg.topic == "quote":
+                quotes.append(self.owner, (row[9], row[11], row[2], received))
         except (ValueError, TypeError, DecodeError, AttributeError, OverflowError):
             self.health["rejected"] += 1
 
-    def flush(self, db):
-        if not self.rows:
-            return
-        with db:
-            db.executemany("""INSERT INTO events(capture,received_ns,kind,provider_time,instrument,
-                session,trade_time,price,volume,side,bid,bid_size,ask,ask_size)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", self.rows)
-        for _, at, kind, *_ in self.rows:
+    def flush(self, db, rows):
+        started = time.monotonic()
+        try:
+            for attempt in range(2):
+                try:
+                    with db:
+                        db.executemany("""INSERT INTO events(capture,received_ns,kind,provider_time,instrument,
+                            session,trade_time,price,volume,side,bid,bid_size,ask,ask_size)
+                            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", rows)
+                    break
+                except sqlite3.OperationalError as exc:
+                    if attempt or (getattr(exc, "sqlite_errorcode", 0) & 255) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                        raise
+                    time.sleep(.05)
+        except Exception:
+            self.health["uncommitted"] += len(rows)
+            telemetry.archive("tape", time.monotonic()-started, len(self.pending), True)
+            raise
+        for _, at, kind, *_ in rows:
             self.health[kind] += 1
             self.health["last_"+kind+"_ns"] = at
-        self.rows.clear()
+        telemetry.archive("tape", time.monotonic()-started, len(self.pending))
+
+    def submit(self, db, worker, *, drain=False):
+        """One ordered writer, bounded queue. Only committed counts enter status."""
+        if self.rows:
+            self.pending.append(worker.submit(self.flush, db, self.rows))
+            self.rows = []
+        while self.pending and (drain or len(self.pending) >= 16 or self.pending[0].done()):
+            self.pending.popleft().result()
 
 
 def report(folder, health, state):
@@ -185,12 +246,15 @@ def check_activity(health, subscribed, now):
         last = max(health.get("last_quote_ns", 0), health.get("last_tick_ns", 0))/1e9
         if now - max(subscribed, last) >= 30:
             raise FeedFailure("stream_silent")
+        if now-max(subscribed, hours[0], health.get("last_quote_ns", 0)/1e9) >= 15 and now-last < 6:
+            raise FeedFailure("quotes_silent")
 
 
 def stream(stop, path, owner, folder, health):
     revision = path.stat().st_mtime_ns
     cfg = load_config(path, owner)
-    batch = Batch(health)
+    batch = Batch(health, owner)
+    quotes.reset(owner)
     client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=batch.capture,
                          transport="websockets", reconnect_on_failure=False)
     client.username_pw_set(cfg["app_key"], uuid4().hex)
@@ -199,7 +263,8 @@ def stream(stop, path, owner, folder, health):
     client.connect_timeout = 4
     client.on_message = batch.receive
     health.update(capture=batch.capture, provider_drop=None)
-    with closing(sqlite3.connect(folder/"qqq.sqlite3", timeout=1)) as db:
+    with closing(sqlite3.connect(folder/"qqq.sqlite3", timeout=1, check_same_thread=False)) as db, \
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix="qqq-tape-archive") as worker:
         prepare(db, folder)
         try:
             report(folder, health, "connecting")
@@ -210,9 +275,19 @@ def stream(stop, path, owner, folder, health):
                     return
                 if client.loop(timeout=.25) or time.monotonic() >= deadline:
                     raise FeedFailure("mqtt_refused")
-            request(cfg, SUBSCRIBE, dict(session_id=batch.capture, symbols=["QQQ"], category="US_ETF",
-                                         sub_types=["QUOTE", "TICK"]))
+            if not subscribe.admit(stop):
+                return
+            started = time.monotonic()
+            try:
+                request(cfg, SUBSCRIBE, dict(session_id=batch.capture, symbols=["QQQ"], category="US_ETF",
+                                             sub_types=["QUOTE", "TICK"]))
+            except Exception as exc:
+                subscribe.finish(started, str(exc) if isinstance(exc, FeedFailure) else "unavailable",
+                                 getattr(exc, "retry", 0))
+                raise
+            subscribe.finish(started)
             subscribed = time.time()
+            telemetry.stream = dict(state="subscribed", since=subscribed, failures=health.get("failures", 0))
             report(folder, health, "subscribed")
             flush_at, check_at = time.monotonic()+1, time.monotonic()+5
             while not stop.is_set():
@@ -220,21 +295,26 @@ def stream(stop, path, owner, folder, health):
                     raise FeedFailure("disconnected")
                 now = time.monotonic()
                 if now >= flush_at or len(batch.rows) >= 256:
-                    batch.flush(db)
+                    batch.submit(db, worker)
                     flush_at = now+1
                 if now >= check_at:
                     capacity(folder)
                     if path.stat().st_mtime_ns != revision or owner_hash(folder.parent.parent) != owner:
                         raise FeedFailure("configuration_changed")
-                    check_activity(health, subscribed, time.time())
+                    check_activity(batch.activity, subscribed, time.time())
+                    telemetry.stream = dict(telemetry.stream, quote=batch.activity.get("last_quote_ns", 0)/1e9,
+                                            tick=batch.activity.get("last_tick_ns", 0)/1e9,
+                                            queued=len(batch.pending), uncommitted=health["uncommitted"],
+                                            dropped=health.get("provider_drop"), rejected=health["rejected"])
                     report(folder, health, "subscribed")
                     check_at = now+5
         finally:
+            quotes.reset(None)
             try:
                 client.disconnect()
             finally:
                 try:
-                    batch.flush(db)
+                    batch.submit(db, worker, drain=True)
                 finally:
                     health["uncommitted"] += len(batch.rows)
 
@@ -242,8 +322,10 @@ def stream(stop, path, owner, folder, health):
 def record(stop, path, root):
     health = dict(quote=0, tick=0, rejected=0, uncommitted=0, failures=0)
     previous = None
+    streak = 0
     while not stop.is_set():
         folder = None
+        started = time.monotonic()
         try:
             if not path.is_file():
                 stop.wait(10)
@@ -261,12 +343,16 @@ def record(stop, path, root):
             state = str(exc) if isinstance(exc, FeedFailure) else "unavailable"
             if isinstance(exc, sqlite3.Error):
                 state = "storage_error"
+            telemetry.stream = dict(state=state, failures=health["failures"], uncommitted=health["uncommitted"])
             if folder:
                 try:
                     report(folder, health, state)
                 except OSError:
                     pass
-            stop.wait(60 if state.startswith("http_") or state in {"storage_error", "low_disk"} else 15)
+            streak = 0 if time.monotonic()-started > 60 else min(5, streak+1)
+            delay = 60 if state.startswith("http_") or state in {"storage_error", "low_disk"} else min(
+                60, 5*2**max(0, streak-1))
+            stop.wait(max(delay, getattr(exc, "retry", 0)))
 
 
 async def supervise():

@@ -5,30 +5,44 @@ from dataclasses import fields
 from datetime import datetime
 from functools import lru_cache
 import json
+from operator import attrgetter
 import sqlite3
 import threading
+import time
 import zlib
 
 from .qqq_levels import Option, Quote, TRADING_TZ, session
-from .webull_tape import PURPOSE, capacity
+from .webull_tape import PURPOSE, capacity, quotes
 
 STORE = "qqq-chain-v1"
 MAX_BYTES = 64 * 1024**3  # per source
 COLUMNS = tuple(f.name for f in fields(Option) if f.name not in {"source", "day", "strike", "side"})
+values = attrgetter(*COLUMNS)
+
+
+@lru_cache(maxsize=256)
+def prefix(day):
+    return f"QQQ{day:%y%m%d}"
 
 
 def symbol(row):
-    return f"QQQ{row.day:%y%m%d}{row.side}{round(row.strike*1000):08d}"
+    return f"{prefix(row.day)}{row.side}{round(row.strike*1000):08d}"
 
 
-def save(folder, source, mode, received_ns, codes, rows):
-    """One atomic, compressed batch per response or Public sweep, including empty responses."""
+def encode(mode, received_ns, codes, rows, receipts=None):
+    payload = dict(columns=("symbol", *COLUMNS), missing=sorted(set(codes)-rows.keys()),
+                   rows=[[code, *values(row)] for code, row in rows.items()])
+    if receipts:
+        payload["receipts_ns"] = {day.isoformat(): stamp for day, stamp in receipts.items()}
+    blob = zlib.compress(json.dumps(payload, separators=(",", ":"), allow_nan=False).encode(), 1)
+    return received_ns, mode, len(codes), len(rows), blob
+
+
+def connect(folder, source):
     folder.mkdir(parents=True, exist_ok=True)
     capacity(folder)
-    payload = dict(columns=("symbol", *COLUMNS), missing=sorted(set(codes)-rows.keys()),
-                   rows=[[code, *(getattr(row, k) for k in COLUMNS)] for code, row in rows.items()])
-    blob = zlib.compress(json.dumps(payload, separators=(",", ":"), allow_nan=False).encode(), 1)
-    with closing(sqlite3.connect(folder/(source+".sqlite3"), timeout=1)) as db, db:
+    db = sqlite3.connect(folder/(source+".sqlite3"), timeout=1)
+    try:
         db.execute("PRAGMA journal_mode=WAL")
         db.execute("PRAGMA synchronous=FULL")
         page = db.execute("PRAGMA page_size").fetchone()[0]
@@ -36,7 +50,30 @@ def save(folder, source, mode, received_ns, codes, rows):
         db.execute("""CREATE TABLE IF NOT EXISTS batches(
             received_ns INTEGER PRIMARY KEY, mode TEXT NOT NULL, requested INTEGER NOT NULL,
             returned INTEGER NOT NULL, payload BLOB NOT NULL)""")
-        db.execute("INSERT INTO batches VALUES(?,?,?,?,?)", (received_ns, mode, len(codes), len(rows), blob))
+        return db
+    except BaseException:
+        db.close()
+        raise
+
+
+def persist(db, folder, batches):
+    """Group durable commits without combining receipt clocks or losing empty responses."""
+    capacity(folder)
+    for attempt in range(2):
+        try:
+            with db:
+                db.executemany("INSERT INTO batches VALUES(?,?,?,?,?)", batches)
+            return
+        except sqlite3.OperationalError as exc:
+            if attempt or (getattr(exc, "sqlite_errorcode", 0) & 255) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise
+            time.sleep(.05)
+
+
+def save(folder, source, mode, received_ns, codes, rows, receipts=None):
+    batch = encode(mode, received_ns, codes, rows, receipts)
+    with closing(connect(folder, source)) as db:
+        persist(db, folder, [batch])
 
 
 class Book:
@@ -48,16 +85,32 @@ class Book:
         self.directory = {}
         self.public = {}
         self.webull = {}
+        self.receipts = {"webull": {}, "public": {}}
+        self.versions = {}
+        self.front = set()
+        self.walls = ()
         self.pending = {}
         self.polled = {}
         self.core = ()
         self.anchor = None
         self.closed = False
 
-    def observe(self, source, rows, at):
+    def observe(self, source, rows, at, *, started=None):
         cache = self.webull if source == "webull" else self.public
+        clocks = self.receipts[source]
         with self.lock:
             for code, row in rows.items():
+                # A late HTTP response can still be archived. It cannot replace
+                # a newer request, rewind activity, or enter an earlier decision.
+                if at < clocks.get(code, 0):
+                    continue
+                if source == "webull" and started is not None:
+                    if started < self.versions.get(code, 0):
+                        continue
+                    self.versions[code] = started
+                clocks[code] = at
+                if row.day == self.day:
+                    self.front.add(code)
                 old = cache.get(code)
                 cache[code] = row
                 if not row.volume and not (row.traded and row.traded >= self.start):
@@ -93,12 +146,36 @@ class Book:
 
     def universe(self):
         with self.lock:
-            return sorted(self.directory.keys() | self.public.keys() | self.webull.keys())
+            codes = self.directory.keys() | self.public.keys() | self.webull.keys()
+        return sorted(codes)
 
-    def merge(self, days, fallback, now):
+    def install(self, directory):
+        with self.lock:
+            self.directory = directory
+            self.front.update(code for code, day in directory.items() if day == self.day)
+
+    def priorities(self):
+        def candidate(code):
+            primary = self.webull.get(code)
+            if primary and primary.gamma is not None and primary.oi is not None:
+                return primary
+            return self.public.get(code) or primary
+
+        with self.lock:
+            return {code: (candidate(code), self.pending.get(code)) for code in self.front}, self.walls, self.anchor
+
+    def merge(self, days, fallback, now, *, same_day=False, inputs=None):
         """Select whole rows. Never present a partial Webull rotation as a complete expiration."""
         with self.lock:
-            directory, primary = self.directory, self.webull.copy()
+            directory = self.directory
+            clocks = self.receipts["webull"]
+            keys = self.front if same_day else self.webull
+            primary = {c: self.webull[c] for c in keys if c in self.webull and clocks.get(c, 0) <= now}
+        if same_day:
+            directory = {code: d for code, d in directory.items() if d == self.day}
+            days = [d for d in days if d == self.day]
+        if inputs is not None:
+            inputs.update({code: row for code, row in primary.items() if row.day == self.day})
         dates = sorted(set(days) | set(directory.values()))
         result = {}
         by_day = {}
@@ -110,7 +187,7 @@ class Book:
         expected = Counter(directory.values())
         for day in dates:
             selected = by_day.get(day, {})
-            if day in fallback:
+            if day in fallback and getattr(fallback, "receipts", {}).get(day, 0) <= int(now*1e9):
                 others, counts = fallback[day]
                 combined = {symbol(row): row for row in others}
                 counts = counts.copy()
@@ -133,29 +210,49 @@ def book(owner, day):
     return Book(day)
 
 
-def public_sweep(root, owner, chains, received_ns):
+def public_sweep(root, owner, chains, received_ns, receipts=None):
     at = received_ns/1e9
     today = datetime.fromtimestamp(at, TRADING_TZ).date()
     rows = {symbol(row): row for group, _ in chains.values() for row in group}
     book(owner, today).observe("public", rows, at)
-    save(root/STORE/owner, "public", "session", received_ns, rows, rows)
+    save(root/STORE/owner, "public", "session", received_ns, rows, rows, receipts)
+
+
+def match_quote(rows, now, future_at=None, *, nearest=False):
+    valid = []
+    for bid, ask, stamp, received in rows:
+        if received > int(now*1e9):
+            continue
+        if received < int((now-6)*1e9):
+            break
+        try:
+            bid, ask, at = float(bid), float(ask), float(stamp)/1000
+        except (TypeError, ValueError, OverflowError):
+            break
+        if not (0 < bid <= ask < 1e4 and ask-bid <= .25 and 0 <= now-at <= 6):
+            break
+        quote = Quote((bid+ask)/2, at, received/1e9)
+        if future_at is None:
+            return quote
+        if abs(at-future_at) <= 1.5:
+            if not nearest:
+                return quote
+            valid.append(quote)
+        if at < future_at-1.5:
+            break
+    if valid:
+        return min(valid, key=lambda q: abs(q.at-future_at))
+    raise ValueError("No recent Webull midpoint")
 
 
 def midpoint(root, owner, now, future_at=None):
+    window = quotes.recent(owner)
+    if window:
+        # Do not skip a newly crossed or invalid book by consulting older disk data.
+        return match_quote(window, now, future_at, nearest=True)
     path = root/PURPOSE/owner/"qqq.sqlite3"
     with closing(sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.2)) as db:
-        rows = db.execute("""SELECT bid,ask,provider_time FROM events WHERE kind='quote'
+        rows = db.execute("""SELECT bid,ask,provider_time,received_ns FROM events WHERE kind='quote'
             AND received_ns BETWEEN ? AND ? ORDER BY received_ns DESC LIMIT 32""",
                           (int((now-6)*1e9), int(now*1e9)))
-        for row in rows:
-            bid, ask, stamp = map(float, row)
-            at = stamp/1000
-            if not (0 < bid <= ask < 1e4 and ask-bid <= .25 and 0 <= now-at <= 6):
-                break
-            # ETF ticks can outrun the five-second MNQ publication. Only skip
-            # quotes too new for that sample. Basis validates both clocks again.
-            if future_at is None or abs(at-future_at) <= 1.5:
-                return Quote((bid+ask)/2, at)
-            if at < future_at:
-                break
-    raise ValueError("No recent Webull midpoint")
+        return match_quote(rows, now, future_at)

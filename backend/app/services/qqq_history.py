@@ -14,6 +14,7 @@ import zlib
 from .nasdaq_gex_import import timestamp
 from .probabilistic_shadow import cache_root, scope_hash
 from .qqq_levels import CONTRACT, READABLE_MODELS, TRADING_TZ, trading
+from .qqq_health import status_json
 
 MAX_BYTES = 4 * 1024**3
 
@@ -31,6 +32,9 @@ def readonly(path):
 def prepare(db, path):
     if shutil.disk_usage(path.parent).free < 10*1024**3:
         raise OSError("Capacity floor")
+    if db.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
+        db.execute("PRAGMA journal_mode=WAL")
+    db.execute("PRAGMA synchronous=FULL")
     size = db.execute("PRAGMA page_size").fetchone()[0]
     db.execute(f"PRAGMA max_page_count={MAX_BYTES//size}")
     db.execute("CREATE TABLE IF NOT EXISTS levels(available REAL PRIMARY KEY, payload BLOB NOT NULL)")
@@ -204,7 +208,7 @@ async def observer(collector):
     while True:
         try:
             def record():
-                health = json.loads((root/"depth-recordings-v1/recording-health.json").read_bytes())
+                health = status_json(root/"depth-recordings-v1/recording-health.json")
                 return observe(root, health["owner_hash"], time.time())
             collector.observation_warning = not await asyncio.to_thread(record)
         except Exception:

@@ -1,6 +1,6 @@
 """Personal QQQ display model. All clocks are UTC epoch seconds unless noted."""
 from collections import Counter, defaultdict, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from functools import lru_cache
 from math import floor, isfinite
@@ -63,6 +63,8 @@ def number(value, maximum, *, zero=False):
 class Quote:
     price: float
     at: float
+    received: float | None = field(default=None, compare=False)
+    published: float | None = field(default=None, compare=False)
 
 
 def spot_quote(row, now):
@@ -72,7 +74,7 @@ def spot_quote(row, now):
     times = [timestamp(row[k+"Timestamp"]) for k in ("bid", "ask")]
     if not 0 <= ask-bid <= .25 or not all(0 <= now-t <= 6 for t in times) or abs(times[0]-times[1]) > 2:
         raise ValueError("Unreliable QQQ midpoint")
-    return Quote((bid+ask)/2, min(times))
+    return Quote((bid+ask)/2, min(times), now)
 
 
 class Basis:

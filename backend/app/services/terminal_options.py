@@ -9,7 +9,13 @@ def qqq_inputs(collector, owner, contract, scope, now):
     """Capture a consistent publication on the collector's event loop."""
     custom = scope == "next" or scope[:1].isdigit()
     view = collector.view(owner, contract, "nearest" if custom else scope, now)
-    display = collector.display_chain
+    broad = collector.display_chain
+    front = collector.display_front
+    display = front if view["scope"] in ("today", "nearest") and not custom else broad
+    if custom and front and scope in [d.isoformat() for d in front[1]]:
+        display = front
+    if custom and not display:
+        display = front
     if owner != collector.owner or not display or CONTRACT.fullmatch(display[0]["contract"])[1] != CONTRACT.fullmatch(contract)[1]:
         if custom:
             return dict(view, snapshot=None, status="unavailable", scope=scope,
@@ -17,7 +23,9 @@ def qqq_inputs(collector, owner, contract, scope, now):
         return view, None
     data, chains, prior = display
     dates = expirations(chains, data["valued"])["all"]
-    view["dates"] = [day.isoformat() for day in dates]
+    view["dates"] = [day.isoformat() for day in expirations(
+        set(chains) | (set(broad[1]) if broad and broad[0]["contract"] == data["contract"] else set()),
+        data["valued"])["all"]]
     if custom:
         today = datetime.fromtimestamp(data["valued"], TRADING_TZ).date()
         selected = next((d for d in dates if d > today), None) if scope == "next" else next(
@@ -30,7 +38,8 @@ def qqq_inputs(collector, owner, contract, scope, now):
             else:
                 # Evaluate only this expiry, in isolation from the collector's running history.
                 anchor = collector.view(owner, contract, next(iter(data["scopes"])), now)
-                return dict(anchor, dates=view["dates"], scope=scope), (data, chains, prior, (selected,), collector.problem)
+                problem = collector.wide_problem if data.get("partition") == "wide" else collector.problem
+                return dict(anchor, dates=view["dates"], scope=scope), (data, chains, prior, (selected,), problem)
         else:
             return dict(view, snapshot=None, status="unavailable", scope=scope,
                         reason="No complete sweep for this expiration"), None

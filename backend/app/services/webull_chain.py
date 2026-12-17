@@ -1,8 +1,11 @@
 """Independent Webull option snapshot rotation and paged contract directory."""
 from collections import deque
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import ExitStack
 from itertools import islice
 from datetime import date, datetime, timezone
 from decimal import Decimal
+import threading
 import time
 from uuid import uuid4
 
@@ -10,6 +13,9 @@ import requests
 
 from .public_qqq import retry_delay
 from .qqq_chain import STORE, book, save
+from .qqq_health import directory as listing, health, snapshots
+from .qqq_writer import SnapshotWriter
+from .webull_rotation import PriorityRotation
 from .qqq_levels import OSI, TRADING_TZ, Option, greek, optional, session, signed_delta, size
 from .webull_qqq import HOST, PATH, headers
 from .webull_tape import FeedFailure, load_config, owner_hash, report
@@ -114,11 +120,134 @@ class Rotation:
         self.fast_turn = self.turn < self.fast_weight
 
 
+class ReceiptClock:
+    """Admit decoded snapshots at distinct real clock readings (SQLite primary key)."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.last = 0
+
+    def __call__(self):
+        with self.lock:
+            # Windows Python 3.12 can give two completions the same 15.6 ms
+            # tick. Wait for the OS clock, never invent an earlier/later stamp.
+            for _ in range(50):
+                now = time.time_ns()
+                if now > self.last:
+                    self.last = now
+                    return now
+                time.sleep(.002)
+            raise FeedFailure("local_clock")
+
+
+def get(http, stop, gate, cfg, endpoint, query, *, clock=None):
+    if not gate.admit(stop):
+        raise FeedFailure("stopped")
+    started = time.monotonic()
+    try:
+        stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        signed = headers(cfg, query, stamp, uuid4().hex, path=endpoint)
+        with http.get("https://"+HOST+endpoint, params=query, headers=signed,
+                      timeout=(2, 4), allow_redirects=False) as response:
+            if response.status_code != 200:
+                retry = max(60, retry_delay(response.headers.get("Retry-After"))) if response.status_code == 429 else 0
+                raise FeedFailure("http_"+str(response.status_code), retry)
+            raw = response.json()
+            received = clock() if clock else time.time_ns()
+    except Exception as exc:
+        gate.finish(started, str(exc) if isinstance(exc, FeedFailure) else "unavailable",
+                    getattr(exc, "retry", 0))
+        raise
+    gate.finish(started)
+    return raw, received, started
+
+
+def pipeline(stop, root, owner, state, cfg, folder, receipts):
+    """The dispatcher never waits on a different batch's HTTP response or SQLite commit."""
+    scheduler = PriorityRotation()
+    clock = ReceiptClock()
+    local = threading.local()
+    pending = {}
+    streak = 0
+    verify_at = ready = 0.
+    with ExitStack() as sessions, SnapshotWriter(folder.parent) as writer, ThreadPoolExecutor(
+            max_workers=3, thread_name_prefix="qqq-snapshot") as pool:
+        def fetch(codes):
+            if not hasattr(local, "http"):
+                local.http = sessions.enter_context(requests.Session())
+                local.http.trust_env = False
+            query = dict(category="US_OPTION", symbols=",".join(codes))
+            raw, received, started = get(local.http, stop, snapshots, cfg, PATH, query, clock=clock)
+            return parse(raw, codes, received/1e9), received, started
+
+        while True:
+            running = not stop.is_set() and time.time() < state.end+90
+            now = time.monotonic()
+            if running and now >= verify_at:
+                if owner_hash(root) != owner:
+                    raise FeedFailure("owner_changed")
+                verify_at = now+5
+            if running and now >= ready and len(pending) < 3:
+                codes = scheduler.next(state, owner, now, time.time())
+                if codes:
+                    pending[pool.submit(fetch, codes)] = codes
+                    # Leave a slot for a slow response. The endpoint itself
+                    # enforces every start, including 429 and repair traffic.
+                    ready = now+60/snapshots.target
+                else:
+                    ready = now+.1
+            if not pending:
+                if not running:
+                    break
+                stop.wait(min(1., max(0., ready-time.monotonic())))
+                continue
+            timeout = None if len(pending) == 3 or not running else max(0., ready-time.monotonic())
+            finished, _ = wait(pending, timeout=timeout, return_when=FIRST_COMPLETED)
+            for task in finished:
+                codes = pending.pop(task)
+                try:
+                    rows, received, started = task.result()
+                except Exception as exc:
+                    scheduler.complete(codes, {}, state.day)
+                    if stop.is_set():
+                        continue
+                    receipts["failures"] += 1
+                    streak += 1
+                    delay = max(getattr(exc, "retry", 0), min(30, .5*2**min(streak-1, 6)))
+                    ready = max(ready, time.monotonic()+delay)
+                    health.scanner = dict(scheduler.stats(), failures=receipts["failures"], retry=delay)
+                    report(folder, receipts, str(exc) if isinstance(exc, FeedFailure) else "unavailable")
+                    continue
+                # A one-off damaged row can be repaired promptly. Do not
+                # hammer series with persistently unknown daily OI or Greeks.
+                incomplete = {code for code, row in rows.items()
+                              if (row.gamma is None or row.oi is None or not row.quoted)
+                              and (prior := state.webull.get(code)) is not None
+                              and prior.gamma is not None and prior.oi is not None and prior.quoted}
+                scheduler.complete(codes, rows, state.day, time.monotonic(), incomplete)
+                streak = 0
+                state.observe("webull", rows, received/1e9, started=started)
+                writer.submit(received, codes, rows)
+                receipts["batches"] += 1
+                receipts["returned"] += len(rows)
+                receipts["missing"] += len(codes)-len(rows)
+                stats = scheduler.stats()
+                stats.update(pending=writer.queue.qsize(), recorded=writer.saved, archive_lost=writer.failed,
+                             failures=receipts["failures"], missing=receipts["missing"], at=received/1e9)
+                health.scanner = stats
+                if receipts["batches"] % 40 == 1:
+                    receipts.update(contracts=len(state.webull), **stats)
+                    report(folder, dict(receipts, health=health.view(), commits=list(health.commits)),
+                           "storage_error" if writer.failed else "collecting")
+    receipts.update(recorded=writer.saved, archive_lost=writer.failed, pending=0)
+    report(folder, dict(receipts, health=health.view(), commits=list(health.commits)),
+           "storage_error" if writer.failed else "drained")
+
+
 def scan(stop, path, root, *, directory=False):
     """Independent endpoint budgets. Keep directory lookup off the quote and print threads."""
     endpoint = LIST if directory else PATH
     bound = day = done = None
-    ready = 0
+    failures = 0
     with requests.Session() as http:
         http.trust_env = False
         while not stop.is_set():
@@ -150,6 +279,10 @@ def scan(stop, path, root, *, directory=False):
                     query = dict(category="US_OPTION", underlying_symbols="QQQ")
                     inventory = {}
                 else:
+                    if not backfill and state.front:
+                        receipts["mode"] = "session"
+                        pipeline(stop, root, owner, state, cfg, folder, receipts)
+                        continue
                     if backfill and not state.directory:
                         stop.wait(1)
                         continue
@@ -162,24 +295,14 @@ def scan(stop, path, root, *, directory=False):
                     query = dict(category="US_OPTION", symbols=",".join(codes))
                 receipts["mode"] = "backfill" if backfill else "session"
                 for page in range(150):
-                    if stop.wait(max(0., ready-time.monotonic())):
-                        return
-                    ready = time.monotonic()+(1.25 if directory else .22)
-                    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-                    signed = headers(cfg, query, stamp, uuid4().hex, path=endpoint)
-                    with http.get("https://"+HOST+endpoint, params=query, headers=signed,
-                                  timeout=(2, 4), allow_redirects=False) as response:
-                        if response.status_code == 429:
-                            ready = time.monotonic()+max(60, retry_delay(response.headers.get("Retry-After")))
-                        if not directory and response.status_code in (400, 404, 417):
-                            # A delisted symbol must not hold up the remaining expirations.
-                            raw = []
-                            receipts["failures"] += 1
-                        elif response.status_code != 200:
-                            raise FeedFailure("http_"+str(response.status_code))
-                        else:
-                            raw = response.json()
-                    received = time.time_ns()
+                    try:
+                        raw, received, _ = get(http, stop, listing if directory else snapshots, cfg, endpoint, query)
+                        failures = 0
+                    except FeedFailure as exc:
+                        if directory or str(exc) not in ("http_400", "http_404", "http_417"):
+                            raise
+                        raw, received = [], time.time_ns()
+                        receipts["failures"] += 1
                     if not directory:
                         rows = parse(raw, codes, received/1e9)
                         state.observe("webull", rows, received/1e9)
@@ -201,9 +324,13 @@ def scan(stop, path, root, *, directory=False):
                         pair = listed(item, day)
                         if pair:
                             inventory[pair[0]] = pair[1]
+                    # Early pages can seed polling but never authorize a
+                    # Webull-only publication before pagination is complete.
+                    with state.lock:
+                        state.front.update(c for c, d in inventory.items() if d == day)
                     key = raw.get("pagination_key")
                     if not key and inventory:
-                        state.directory = inventory
+                        state.install(inventory)
                         receipts.update(contracts=len(inventory), expirations=len(set(inventory.values())),
                                         pages=page+1)
                         report(folder, receipts, "ready")
@@ -226,4 +353,5 @@ def scan(stop, path, root, *, directory=False):
                         pass
                 if not folder:
                     day = None
-                stop.wait(30)
+                failures += 1
+                stop.wait(max(getattr(exc, "retry", 0), min(30, 2**min(failures-1, 5))))

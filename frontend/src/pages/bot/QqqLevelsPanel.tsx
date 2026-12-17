@@ -1,6 +1,7 @@
 import { memo, useEffect, useState } from "react";
 import { requestJson } from "../../lib/api";
 import { OptionsIntelligence } from "./OptionsIntelligence";
+import { OptionsFeedHealth } from "./OptionsFeedHealth";
 import { age, chartLines, defaults, price, providers, scopes, usd, type Feed, type QqqLine, type Settings, type Status } from "./qqqOverlay";
 
 const stamp = (t: number) => new Date(t*1000).toLocaleString("en-US", {
@@ -132,6 +133,8 @@ export const QqqLevelsPanel = memo(function QqqLevelsPanel({contract, owner, onL
     {feed?.observation_warning && <p className="mt-1 text-app-warning">Options event recording interrupted</p>}
     {analysis && (feed && data ? <OptionsIntelligence data={data} feed={feed} now={now}/> :
       <p className="mt-2">No options analysis available for this delivery and filter.</p>)}
+    {analysis && feed?.health && <OptionsFeedHealth health={feed.health} now={now}
+      closed={feed.health.session_open === false || status === "closed"} disconnected={failed}/>}
     {expanded && <div className="mt-2 space-y-2 border-t border-app-border pt-2">
       <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-app-text">
         {Object.entries(toggles).map(([key, label]) => <label className="flex items-center gap-1.5" key={key}>

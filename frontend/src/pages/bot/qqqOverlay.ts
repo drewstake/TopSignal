@@ -1,4 +1,5 @@
 import type { IPrimitivePaneRenderer, IPrimitivePaneView, ISeriesPrimitive, ITimeScaleApi, MouseEventParams, SeriesAttachedParameter, Time } from "lightweight-charts";
+import type { FeedHealth } from "./OptionsFeedHealth";
 
 // Allow a full level badge and a short length of its line at any candle spacing.
 export const levelSpace = (width: number) => Math.min(200, width/4);
@@ -22,6 +23,7 @@ export interface QqqSnapshot {
   spot_source?: "public" | "webull";
   contract: string; available: number; qqq: number; qqq_at: number; future: number; future_at: number;
   ratio: number; duration: number; public_front_ms?: number|null; expirations: string[]; available_expirations: number;
+  partition?: "front" | "wide";
   walls: Wall[]; net: number; totals: Record<Side, number>; coverage: Record<string, number>;
   flip: {price: number; strike: number} | null;
   oi_peaks: Record<Side, {strike: number; price: number; oi: number}>;
@@ -42,10 +44,11 @@ export interface QqqSnapshot {
 }
 export type Status = "live" | "closed" | "stale" | "unavailable";
 export interface Feed {
+  health?: FeedHealth;
   scope: string; status: Status; reason?: string; server_time: number; expires: number; close: number;
   storage_warning?: boolean; snapshot: QqqSnapshot | null;
   attempts?: number; complete?: number; observation_warning?: boolean; archive_failures?: number;
-  webull?: {status: string; attempts: number; responses?: number; matches: number; at?: number; latency_ms?: number;
+  webull?: {status: string; cached?: boolean; attempts: number; responses?: number; matches: number; at?: number; latency_ms?: number;
     public_ms?: number|null; public_fresh?: number; fresh?: number; returned?: number; oi_pairs?: number;
     requested?: number; matched?: number; gamma_gap?: number|null; mid_gap?: number|null; oi_match?: number|null;
     gamma_pairs?: number; mid_pairs?: number; age?: number|null; public_age?: number|null};

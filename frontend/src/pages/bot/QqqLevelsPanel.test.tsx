@@ -171,3 +171,39 @@ it("keeps the equity check for archived observations without the later compariso
   expect(screen.getByText(/Equity close.*Gamma error 9.0%.*Delta MAE —/)).toBeTruthy();
   expect(screen.queryByText(/Options close/)).toBeNull();
 });
+
+it("shows scoped feed health during a recording interruption without a chart publication", async () => {
+  const endpoint = { rpm: 246, limit: 300, status: "ok", last_ok: 999, errors: 0, throttles: 0,
+    median_ms: 141, p95_ms: 315, retry: 0 };
+  vi.mocked(api.requestJson).mockResolvedValue({ ...feed, status: "unavailable", snapshot: null,
+    health: { start: 120, last_commit: 990, startup: {previous: 87, first_commit: 128, reason: "release"},
+      fault: "recorder_quality", stream: {state: "subscribed", quote: 998, tick: 997},
+      webull: { snapshots: endpoint, directory: {...endpoint, rpm: 48, limit: 60} },
+      public: { chains: {...endpoint, rpm: 176, throttles: 1, errors: 1, retry: 14} }, public_peak: 7,
+      rows: { valued: 987, webull: 75, public: 25, fresh: 100, expected: 120, stale: 13, missing: 2,
+        rejected: 5, median_age: 2, p95_age: 11.8, pair_ms: 197, spot: "webull", duration: .5,
+        webull_missing: 3, webull_rejected: 6, webull_stale: 36 },
+      scanner: {front_seconds: 8.2, pending: 2, in_flight: 20, archive_lost: 0},
+      trades: {pending: 15, cuts: 0}, wide: {available: 992, duration: 5.3, received: 30, expected: 30, complete: true},
+      sync_failures: {recorder_quality: 2}, recoveries: {midpoint: 4}, publications: {today: 42, wide: 40},
+      archives: {public: {ms: 2190, pending: 1, failures: 1}} } });
+  const onLines = vi.fn();
+  render(<QqqLevelsPanel contract={contract} owner="test" onLines={onLines}/>);
+  await act(async () => {});
+  expect(screen.queryByText(/Feed health/)).toBeNull();
+  fireEvent.click(screen.getByText("Options Intelligence"));
+  const toggle = screen.getByText(/Feed health.*Webull 75.0%.*Public 25.0%/);
+  expect(toggle.closest("details")?.open).toBe(false);
+  fireEvent.click(toggle);
+  expect(screen.getByText(/100\/120 usable · 13 stale · 2 missing · 5 rejected/)).toBeTruthy();
+  expect(screen.getByText(/p95 11.80s · QQQ\/MNQ gap 197 ms/)).toBeTruthy();
+  expect(screen.getByText(/Release change · 41.00s/)).toBeTruthy();
+  expect(screen.getByText(/Missed pairs · recorder quality 2/)).toBeTruthy();
+  expect(screen.getByText(/Recovered on retry · midpoint 4/)).toBeTruthy();
+  expect(screen.getByText("82.0%")).toBeTruthy();
+  expect(screen.getByText("80.0%")).toBeTruthy();
+  expect(screen.getByText("Retry in 14s")).toBeTruthy();
+  expect(screen.getByText(/Public peak 7\/10/)).toBeTruthy();
+  expect(screen.getByText(/public 2190 ms \(1 failed\)/)).toBeTruthy();
+  expect(onLines).toHaveBeenLastCalledWith([]);
+});

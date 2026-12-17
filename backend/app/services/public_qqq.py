@@ -1,5 +1,6 @@
 """Read-only Public Individual API client for one personal QQQ collector."""
 import asyncio
+from dataclasses import replace
 from datetime import date
 from email.utils import parsedate_to_datetime
 import re
@@ -8,6 +9,7 @@ import time
 
 import requests
 
+from .qqq_health import public, public_account
 from .qqq_levels import expirations, parse_chain, spot_quote, trading
 
 INSTRUMENT = {"symbol": "QQQ", "type": "EQUITY"}
@@ -25,6 +27,19 @@ class FeedError(Exception):
 
 class AccessError(FeedError):
     pass
+
+
+class TransportError(FeedError):
+    pass
+
+
+class ChainBatch(dict):
+    """Receipt clocks are per HTTP response, independent of parsing and publication."""
+    def __init__(self):
+        super().__init__()
+        self.receipts = {}
+        self.repairs = 0
+        self.interrupted = False
 
 
 def retry_delay(header):
@@ -55,11 +70,13 @@ def _fetch(path, payload, token):
                 raise FeedError("Public rate limit", retry_delay(response.headers.get("Retry-After")))
             if response.status_code in (401, 403):
                 raise AccessError("Public access unavailable")
+            if response.status_code >= 500:
+                raise TransportError("Public data unavailable")
             if response.status_code != 200:
                 raise FeedError("Public data unavailable")
             return response.json()
     except (ValueError, requests.RequestException):
-        raise FeedError("Public connection interrupted") from None
+        raise TransportError("Public connection interrupted") from None
 
 
 class PublicQQQ:
@@ -71,32 +88,82 @@ class PublicQQQ:
         self.dates = []
         self.pacer = asyncio.Lock()
         self.paused = None
+        self.retry_at = 0.
+        self.throttles = 0
         self.front_ms = None
+        self.repairs = 0
 
-    async def request(self, path, payload=None, *, front=False):
+    async def request(self, path, payload=None, *, front=False, timed=False, batch=None):
+        route = {TOKEN: "token", ACCOUNTS: "accounts"}.get(path) or {
+            "option-expirations": "expirations", "quotes": "quotes", "option-chain": "chains",
+        }[path.rsplit("/", 1)[-1]]
+        meter = public[route]
         async with self.pacer:
-            await asyncio.sleep(max(0., self.next_request-time.monotonic()))
+            while (delay := self.next_request-time.monotonic()) > 0:
+                await asyncio.sleep(delay)
             if self.paused:
                 raise self.paused
             if not trading(time.time()):
                 raise FeedError("Options session ended")
-            # Below Public's account-wide 10 requests/second, including retries.
-            self.next_request = time.monotonic()+SPACING
+            # Pace actual thread starts even if a busy pool delayed dispatch.
+            loop = asyncio.get_running_loop()
+            sent = asyncio.Event()
+            started = None
+            token = self.token
+
+            def call():
+                nonlocal started
+                # The pool may have been busy when another route received a
+                # 429 or the trading session ended. Do not start a queued call.
+                if self.paused:
+                    raise self.paused
+                if batch is not None and batch.interrupted:
+                    raise TransportError("Public sweep interrupted")
+                if not trading(time.time()):
+                    raise FeedError("Options session ended")
+                started = time.monotonic()
+                meter.start(started)
+                public_account.start(started)
+                loop.call_soon_threadsafe(sent.set)
+                return self.fetch(path, payload, token), time.time_ns()
+
+            task = asyncio.create_task(asyncio.to_thread(call))
+            task.add_done_callback(lambda _: sent.set())
+            try:
+                await sent.wait()
+            except asyncio.CancelledError:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                raise
+            if started is None:
+                return await task  # Re-raise a pre-dispatch failure without counting a start.
+            self.next_request = started+SPACING
         try:
-            # Time through JSON decoding, excluding rate-limit wait and chain analysis.
-            started = time.monotonic()
-            response = await asyncio.to_thread(self.fetch, path, payload, self.token)
+            response, received = await task
+            meter.finish(started)
+            if not self.paused:
+                self.throttles = 0
             if front:
                 self.front_ms = round(1000*(time.monotonic()-started))
-            return response
+            return (response, received) if timed else response
         except FeedError as exc:
+            if exc.retry:
+                self.throttles = min(7, self.throttles+1)
+                exc.retry = max(exc.retry, 2**self.throttles)
+            meter.finish(started, "http_429" if exc.retry else "unavailable", exc.retry)
+            self.retry_at = max(self.retry_at, time.monotonic()+exc.retry)
             if isinstance(exc, AccessError):
                 self.renew = 0
             if exc.retry or self.renew == 0:
                 self.paused = exc
             raise
+        except Exception:
+            meter.finish(started, "unavailable")
+            raise
 
     async def connect(self):
+        if time.monotonic() < self.retry_at:
+            raise FeedError("Public rate limit", self.retry_at-time.monotonic())
         self.paused = None
         if time.monotonic() < self.renew:
             return
@@ -126,35 +193,62 @@ class PublicQQQ:
             raise FeedError("No active QQQ expirations")
         return days
 
-    async def chains(self, days):
-        # Leave room for a timed equity quote on the same rate limiter.
+    async def chain(self, day, batch, *, front=False):
+        data, received = await self.request(self.path+"option-chain",
+                                            dict(instrument=INSTRUMENT, expirationDate=day.isoformat()),
+                                            front=front, timed=True, batch=batch)
+        parsed = await asyncio.to_thread(parse_chain, data, day)
+        if int(time.time()*1e9) < received:
+            # A coarse Windows tick can round the float cutoff below the
+            # exact receipt. Wait one tick and keep the strict as-of gate.
+            await asyncio.sleep(.02)
+        batch[day] = parsed
+        batch.receipts[day] = received
+
+    async def chains(self, days, *, separate_front=False):
+        # Reserve a slot for the independent same-day request. The shared
+        # account pacer also covers the fallback quote and retries.
         start = time.monotonic()
-        self.front_ms = None
+        if not separate_front:
+            self.front_ms = None
         days = sorted(days, reverse=True)
-        slots = asyncio.Semaphore(4)
+        slots = asyncio.Semaphore(3 if separate_front else 4)
+        chains = ChainBatch()
+        unavailable = 0
+
         async def chain(day):
+            nonlocal unavailable
             async with slots:
-                data = await self.request(self.path+"option-chain",
-                                          dict(instrument=INSTRUMENT, expirationDate=day.isoformat()),
-                                          front=day == days[-1])
-                return await asyncio.to_thread(parse_chain, data, day)
-        results = await asyncio.gather(*(chain(d) for d in days), return_exceptions=True)
-        if self.paused:
+                # Do not queue 30 timeouts during an outage. The independently
+                # paced 0DTE request is still allowed unless the account paused.
+                if chains.interrupted:
+                    return
+                try:
+                    await self.chain(day, chains, front=not separate_front and day == days[-1])
+                except TransportError:
+                    unavailable += 1
+                    if separate_front and not chains and unavailable >= 3:
+                        chains.interrupted = True
+                    raise
+
+        await asyncio.gather(*(chain(d) for d in days), return_exceptions=True)
+        if self.paused and not (separate_front and chains):
             raise self.paused
-        chains = {day: result for day, result in zip(days, results) if not isinstance(result, BaseException)}
         # Repair at most two isolated holes, nearest first. Don't amplify an
         # outage, retry an access denial or race the next scheduled sweep.
         missing = sorted(set(days)-chains.keys())
         self.repairs = 0
-        if chains and 0 < len(missing) <= 2 and time.monotonic()-start < 6:
+        if (not self.paused and not chains.interrupted and chains
+                and 0 < len(missing) <= (1 if separate_front else 2) and time.monotonic()-start < 6):
             for day in missing:
                 try:
                     if time.monotonic()-start >= 7:
                         break
-                    chains[day] = await chain(day)
+                    await chain(day)
                     self.repairs += 1
+                    chains.repairs += 1
                 except (FeedError, ValueError, TimeoutError, TypeError, KeyError):
-                    if self.paused:
+                    if self.paused and not separate_front:
                         raise self.paused
                     break
         if not chains:
@@ -162,5 +256,5 @@ class PublicQQQ:
         return chains
 
     async def spot(self):
-        data = await self.request(self.path+"quotes", dict(instruments=[INSTRUMENT]))
-        return spot_quote(data["quotes"][0], time.time())
+        data, received = await self.request(self.path+"quotes", dict(instruments=[INSTRUMENT]), timed=True)
+        return replace(spot_quote(data["quotes"][0], time.time()), received=received/1e9)

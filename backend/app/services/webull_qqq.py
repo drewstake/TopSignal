@@ -7,6 +7,7 @@ import hmac
 import json
 import os
 from statistics import median
+import threading
 import time
 from urllib.parse import quote
 from uuid import uuid4
@@ -15,6 +16,7 @@ from cryptography.fernet import Fernet
 import requests
 
 from .public_qqq import retry_delay
+from .qqq_health import snapshots
 from .qqq_levels import optional, trading
 
 HOST = "api.webull.com"
@@ -91,20 +93,30 @@ def fetch(path, owner, public):
                        for k in ("app_key", "app_secret", "access_token"))):
         raise ValueError("Invalid Webull configuration")
     query = {"category": "US_OPTION", "symbols": ",".join(public)}
-    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    signed = headers(config, query, stamp, uuid4().hex)
+    # Standalone verification also shares the scanner's actual endpoint
+    # allowance. Production comparisons use observed() and never request again.
     with requests.Session() as http:
         http.trust_env = False
+        snapshots.admit(threading.Event())
         start = time.monotonic()
-        with http.get("https://"+HOST+PATH, params=query, headers=signed,
-                      timeout=(2, 3), allow_redirects=False) as response:
-            if response.status_code == 429:
-                return {"status": "rate limited"}, retry_delay(response.headers.get("Retry-After"))
-            if response.status_code != 200:
-                raise ValueError("Webull unavailable")
-            data = response.json()
-            elapsed = round((time.monotonic()-start)*1000)
-            return dict(compare(public, data, time.time()), latency_ms=elapsed), 0
+        try:
+            stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            signed = headers(config, query, stamp, uuid4().hex)
+            with http.get("https://"+HOST+PATH, params=query, headers=signed,
+                          timeout=(2, 3), allow_redirects=False) as response:
+                if response.status_code == 429:
+                    retry = max(60, retry_delay(response.headers.get("Retry-After")))
+                    snapshots.finish(start, "http_429", retry)
+                    return {"status": "rate limited"}, retry
+                if response.status_code != 200:
+                    raise ValueError("Webull unavailable")
+                data = response.json()
+        except Exception:
+            snapshots.finish(start, "unavailable")
+            raise
+        snapshots.finish(start)
+        elapsed = round((time.monotonic()-start)*1000)
+        return dict(compare(public, data, time.time()), latency_ms=elapsed), 0
 
 
 class Comparison:
@@ -113,6 +125,18 @@ class Comparison:
         self.attempts = self.responses = self.success = 0
         self.pending = None
         self.ready = asyncio.Event()
+
+    def observed(self, at, rows, primary, spot, front_ms):
+        """Use the independent OPRA inputs frozen for this valuation. No extra GET."""
+        public = sample(rows, spot)
+        normalized = [dict(symbol=code, quote_time=row.quoted*1000 if row.quoted else None,
+                           bid=row.bid, ask=row.ask, gamma=row.gamma, open_interest=row.oi)
+                      for code in public if (row := primary.get(code)) is not None]
+        self.attempts += 1
+        result = compare(public, normalized, at)
+        self.latest = dict(result, public_ms=front_ms, cached=True)
+        self.responses += int(bool(normalized))
+        self.success += int(result["status"] == "matched")
 
     def submit(self, at, rows, spot, front_ms):
         self.pending = (at, rows, spot, front_ms)
