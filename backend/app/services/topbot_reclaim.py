@@ -45,14 +45,25 @@ def entry_open(now):
 
 
 def primary_walls(owner_hash, contract, now):
-    # Consume only a successfully archived current publication. A retained
-    # prior filter, a different owner or delivery, or a failed refresh must wait.
     from .qqq_collector import collector
-    data = collector.latest.get("today")
+    if collector.owner != owner_hash or collector.problem or "today" not in collector.fresh_scopes:
+        return None
+    current = collector.latest.get("today")
+    committed = collector.committed
+    view = _walls(committed, contract, now)
+    if not view or current is committed:
+        return view
+    # While SQLite is committing the next sweep, the previous publication
+    # keeps its original deadline and prices. A strike change vetoes it now.
+    if current and current is collector.archiving and current["available"] > committed["available"]:
+        pending = _walls(current, contract, now)
+        if pending and pending[1].keys() == view[1].keys():
+            return view
+
+
+def _walls(data, contract, now):
     at = now.timestamp()
-    if (not data or collector.owner != owner_hash or collector.problem
-            or data is not collector.committed or "today" not in collector.fresh_scopes
-            or data["contract"] != contract or not data["has_today"]):
+    if not data or data["contract"] != contract or not data["has_today"] or "today" not in data["scopes"]:
         return None
     scope = data["scopes"]["today"]
     if (scope["expirations"] != [now.astimezone(TRADING_TZ).date().isoformat()]

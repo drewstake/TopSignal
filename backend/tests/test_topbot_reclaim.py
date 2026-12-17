@@ -1,10 +1,13 @@
+import asyncio
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
 
 from test_topbot_dom import _arm_dom, CONTRACT_ID, USER_A, db_session, open_exchange_session
-from app.services import bot_service, topbot_reclaim as wall, topbot_strategy as strategy
+from app.services import bot_service, qqq_collector, topbot_reclaim as wall, topbot_strategy as strategy
 from app.services.qqq_collector import collector
 from app.services.topbot_depth import WorkerDepthState, feed
 from app.services.topbot_time_exit import process_time_exit
@@ -35,6 +38,106 @@ def tick(detector, book, now, offset, weight=1, *, spread=.5, gap=False):
     book.last_at = book.oldest_bbo_at = now
     book.connected = True
     detector.observe(book, now, discontinuity=gap)
+
+
+def test_pending_archive_preserves_touch_and_original_clock(monkeypatch):
+    old = publish(monkeypatch)
+    c = qqq_collector.Collector()
+    c.owner = collector.owner
+    monkeypatch.setattr(qqq_collector, "collector", c)
+    book = WorkerDepthState(CONTRACT_ID)
+    detector = wall.Detector(USER_A, CONTRACT_ID, 1, {}, lambda: None)
+    detector.touched = NOW.timestamp()
+    started, release = Event(), Event()
+
+    def archive(path, data):
+        if data is not old:
+            started.set()
+            assert release.wait(5)
+
+    monkeypatch.setattr(qqq_collector, "archive", archive)
+
+    async def refresh():
+        await c.publish_and_archive(None, old, None)
+        tick(detector, book, NOW, 7)
+        tick(detector, book, NOW+timedelta(seconds=.3), 0)
+        new = deepcopy(old)
+        new["available"] += .4
+        new["scopes"]["today"]["walls"][0]["price"] += 1
+        task = asyncio.create_task(c.publish_and_archive(None, new, None))
+        try:
+            assert await asyncio.to_thread(started.wait, 5)
+            assert c.latest["today"] is new and c.committed is old
+            now = NOW+timedelta(seconds=.6)
+            assert wall.primary_walls(c.owner, CONTRACT_ID, now)[0] == old["available"]
+            tick(detector, book, now, 1)
+            assert detector.setup["touch"]
+        finally:
+            release.set()
+            await task
+        assert c.committed is new and c.archiving is None
+        now = NOW+timedelta(seconds=.9)
+        assert wall.primary_walls(c.owner, CONTRACT_ID, now)[0] == new["available"]
+        tick(detector, book, now, 2)
+        assert detector.signal["reclaim"]["publication"] == old["available"]
+        assert detector.signal["reclaim"]["price"] == 20000
+
+    asyncio.run(refresh())
+
+
+@pytest.mark.parametrize("failure", ["archive", "feed", "incomplete"])
+def test_recovery_must_commit_before_walls_return(monkeypatch, failure):
+    old = publish(monkeypatch)
+    c = qqq_collector.Collector()
+    c.owner = collector.owner
+    monkeypatch.setattr(qqq_collector, "collector", c)
+    now = NOW+timedelta(seconds=3)
+    def read():
+        return wall.primary_walls(c.owner, CONTRACT_ID, now)
+
+    def write(path, data):
+        if path == "failure" and failure == "archive":
+            raise OSError("disk")
+        assert read() is None
+
+    monkeypatch.setattr(qqq_collector, "archive", write)
+    asyncio.run(c.publish_and_archive("initial", old, None))
+    assert read()
+    if failure == "feed":
+        c.problem = "failed refresh"
+    else:
+        bad = dict(old, available=old["available"]+1)
+        if failure == "incomplete":
+            bad["scopes"] = {"week": {}}
+        asyncio.run(c.publish_and_archive("failure", bad, None))
+        assert c.storage_warning == (failure == "archive")
+    assert read() is None
+    new = dict(old, available=old["available"]+2)
+    asyncio.run(c.publish_and_archive("recovery", new, None))
+    assert read()[0] == new["available"]
+
+
+@pytest.mark.parametrize("fault", ["expired", "old_option", "changed", "partial", "wrong_day",
+                                   "roll", "untracked", "failed_refresh", "future", "owner"])
+def test_pending_write_cannot_override_invalid_inputs(monkeypatch, fault):
+    old = publish(monkeypatch)
+    new = deepcopy(old)
+    new["available"] += .5
+    scope = new["scopes"]["today"]
+    owner = collector.owner
+    monkeypatch.setattr(collector, "latest", {"today": new})
+    monkeypatch.setattr(collector, "archiving", new)
+    if fault == "expired": old["future_at"] = NOW.timestamp()-19
+    if fault == "old_option": old["scopes"]["today"]["oldest"] = NOW.timestamp()-29
+    if fault == "changed": scope["walls"][0]["strike"] += 1
+    if fault == "partial": scope["walls"].pop()
+    if fault == "wrong_day": scope["expirations"] = ["2026-12-17"]
+    if fault == "roll": new["contract"] = "other"
+    if fault == "untracked": collector.archiving = None
+    if fault == "failed_refresh": collector.problem = "failed"
+    if fault == "future": new["available"] += 2
+    if fault == "owner": owner = "wrong"
+    assert wall.primary_walls(owner, CONTRACT_ID, NOW+timedelta(seconds=1)) is None
 
 
 def approach(monkeypatch, run, now=NOW, direction=1, weight=1):

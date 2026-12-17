@@ -2,6 +2,7 @@ import asyncio
 import json
 import sqlite3
 import threading
+from datetime import date
 from types import SimpleNamespace
 
 from cryptography.fernet import Fernet
@@ -143,6 +144,23 @@ def test_reject_other_symbols_and_low_disk(tmp_path, monkeypatch):
     monkeypatch.setattr(tape, "MIN_FREE", 10**20)
     with pytest.raises(tape.FeedFailure, match="low_disk"):
         tape.capacity(tmp_path)
+
+
+@pytest.mark.parametrize("day", [date(2026, 12, 17), date(2026, 12, 24)])
+def test_silent_subscription_reconnects_only_during_equity_hours(day):
+    opening, close = tape.session(day)
+    subscribed = opening - 900
+    health = dict(last_quote_ns=int((opening-300)*1e9), last_tick_ns=int((opening-301)*1e9))
+    tape.check_activity(health, subscribed, opening-1)
+    with pytest.raises(tape.FeedFailure, match="stream_silent"):
+        tape.check_activity(health, subscribed, opening)
+    tape.check_activity(health, opening, opening+29)
+    with pytest.raises(tape.FeedFailure, match="stream_silent"):
+        tape.check_activity({}, opening, opening+30)
+    for kind in ("quote", "tick"):
+        tape.check_activity({**health, "last_"+kind+"_ns": int(opening*1e9)}, subscribed, opening+5)
+    tape.check_activity(health, subscribed, close-tape.EQUITY_CLOSE_LEAD)
+    tape.check_activity(health, subscribed, opening+86400*2)
 
 
 def test_disabled_off_host(monkeypatch, tmp_path):

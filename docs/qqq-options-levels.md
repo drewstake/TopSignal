@@ -30,6 +30,10 @@ Closer agreement can reveal sensitivity to the expiry assumption. It cannot esta
 
 ## Delivery mapping and freshness
 
+During regular equity hours the Webull recorder reconnects if neither quotes nor trades have arrived for 30 seconds. The five-second status check reports `stream_silent` before the normal reconnect delay. Check that both timestamps advance after reconnect.
+
+The collector reads the MNQ sample first. If the newest Webull quote is too far ahead, it checks up to 32 recent quotes in receipt order for the newest synchronized midpoint. Both receipt and provider time must still be within six seconds. An invalid quote stops the search. Public remains the fallback. A `qqq_pair_unavailable` diagnostic records the failed step and elapsed time without market data or credentials.
+
 QQQ tracks an ETF while MNQ quotes index points for a specific delivery. Financing and dividends affect the [futures basis](https://www.cmegroup.com/content/dam/cmegroup/education/files/understanding-stock-index-futures.pdf). A fixed conversion misses changes in carry, distributions and tracking difference. Each observed ratio is the active dated MNQ book midpoint divided by the QQQ midpoint. This includes the prevailing basis and assumes locally proportional moves. It is a proxy, with no claim of an exact hedge. Matching NQ uses the MNQ point scale for that delivery and does not separately measure the micro/mini spread.
 
 The collector schedules QQQ near a five-second independent recorder publication. Require matched owner, PID, capture, clean book, valid prices and original provider times within 1.5 seconds. Reject stale pairs, wide spreads and large residuals. After the first pair, use a trailing median of up to 11 pairs over 115 seconds, starting with three. Keep the ratio until the median differs by at least one futures point at spot. Reset on a new session, delivery or gap over 35 seconds. Multiply each QQQ strike by that ratio and round to the nearest quarter point. Never translate the previous delivery's walls onto the new one.

@@ -3,6 +3,7 @@ import asyncio
 from contextlib import closing
 from datetime import date, datetime
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -13,6 +14,7 @@ import zlib
 
 from cryptography.fernet import Fernet
 
+from ..bot_diagnostics import event as diagnostic
 from .nasdaq_gex_import import timestamp
 from .probabilistic_shadow import cache_root
 from .public_qqq import SPACING, FeedError, PublicQQQ
@@ -27,6 +29,7 @@ from .qqq_levels import (
 )
 
 INTERVAL = 10
+logger = logging.getLogger(__name__)
 
 
 def pair_schedule(age, count):
@@ -41,7 +44,9 @@ def pair_schedule(age, count):
 
 
 class PairUnavailable(Exception):
-    pass
+    def __init__(self, phase="unknown"):
+        super().__init__()
+        self.phase = phase
 
 
 def credential(status):
@@ -56,13 +61,15 @@ def credential(status):
     return config["owner"], config["secret"]
 
 
-def recorder(status, root, owner, at):
+def recorder(status, root, owner, at=None):
     def read(path):
         with path.open("rb") as stream:
             return json.loads(stream.read(256*1024))
 
     h = read(root/"depth-recordings-v1/recording-health.json")
     s = read(status)
+    if at is None:
+        at = time.time()
     contract = s["contract_id"]
     recording = s["recording"]
     sample = recording["contract_totals"]["latest"]
@@ -164,6 +171,7 @@ class Collector:
         self.owner = None
         self.latest = {}
         self.committed = None
+        self.archiving = None
         self.problem = "QQQ feeds unavailable"
         self.public_retry = 0.
         self.spot_source = "public"
@@ -238,6 +246,7 @@ class Collector:
         # Public's second-resolution clock and a short queue at the pacer.
         def publication():
             return timestamp(json.loads(status.read_bytes())["at"])
+        phase = "recorder"
         try:
             last = await asyncio.to_thread(publication)
             now = time.time()
@@ -245,26 +254,26 @@ class Collector:
                 raise ValueError("Stalled recorder")
             delay, self.phase_adjustment = pair_schedule(now-last, count)
             await asyncio.sleep(delay)
+            contract, future = await asyncio.to_thread(recorder, status, root, self.owner)
+            phase = "midpoint"
             try:
-                spot = await asyncio.to_thread(qqq_chain.midpoint, root, self.owner, time.time())
+                spot = await asyncio.to_thread(qqq_chain.midpoint, root, self.owner, time.time(), future.at)
                 self.spot_source = "webull"
             except (sqlite3.Error, OSError, TypeError, ValueError):
                 spot = None
-            now = time.time()
-            contract, future = await asyncio.to_thread(recorder, status, root, self.owner, now)
             if spot is None or abs(spot.at-future.at) > 1.5:
                 if not client or time.monotonic() < self.public_retry:
-                    raise PairUnavailable
+                    raise PairUnavailable(phase)
                 spot = await client.spot()
                 self.spot_source = "public"
-                now = time.time()
             if self.delivery and self.delivery != contract:
                 self.latest.clear()
             self.delivery = contract
-            ratio = self.basis.update(contract, spot, future, now)
+            phase = "synchronization" if abs(spot.at-future.at) > 1.5 else "basis"
+            ratio = self.basis.update(contract, spot, future, time.time())
             return spot, contract, future, ratio
         except (ValueError, KeyError, OSError, TypeError):
-            raise PairUnavailable from None
+            raise PairUnavailable(phase) from None
 
     async def public_rows(self, client, days, root):
         if not client or not days:
@@ -304,7 +313,7 @@ class Collector:
         state.anchor = spot
         at = time.time()
         if at-min(spot.at, future.at) > 7:
-            raise PairUnavailable
+            raise PairUnavailable("expired_during_sweep")
         dates, chains = await asyncio.to_thread(state.merge, days, public, at)
         data = await asyncio.to_thread(build, dates, chains, spot, contract, future, ratio, at,
                                        self.intelligence)
@@ -312,17 +321,29 @@ class Collector:
         data.update(available=time.time(), duration=round(time.monotonic()-start, 3),
                     repairs=client.repairs if public else 0, spot_source=self.spot_source,
                     public_front_ms=front_ms)
-        self.publish(data, chains)
         self.complete += int("all" in data["scopes"])
         if days and days[0] in public:
             self.comparison.submit(data["available"], public[days[0]][0], spot.price, front_ms)
+        await self.publish_and_archive(path, data, chains)
+
+    async def publish_and_archive(self, path, data, chains):
+        # The chart sees the publication immediately. Only bridge an uninterrupted
+        # refresh of the current committed scope, never recovery from a failed sweep.
+        if (self.problem or "today" not in self.fresh_scopes
+                or self.latest.get("today") is not self.committed):
+            self.committed = None
+        self.archiving = data
         try:
+            self.publish(data, chains)
             await asyncio.to_thread(archive, path, data)
             self.committed = data
             self.storage_warning = False
         except (OSError, sqlite3.Error, ValueError):
+            self.committed = None
             self.storage_warning = True
             self.archive_failures += 1
+        finally:
+            self.archiving = None
 
     async def run(self):
         raw = os.getenv("TOPSIGNAL_DEPTH_RECORDER_STATUS")
@@ -377,10 +398,12 @@ class Collector:
                 await self.cycle(client, status, root, path)
                 adjustment = self.phase_adjustment
                 failures = 0
-            except PairUnavailable:
+            except PairUnavailable as exc:
                 # A missed time match needs another scheduled pair, not a
                 # progressively longer API outage backoff.
                 self.problem, failures = "Waiting for synchronized QQQ and MNQ quotes", 0
+                diagnostic(logger, "qqq_pair_unavailable", level=logging.WARNING,
+                           phase=exc.phase, duration_ms=round((time.monotonic()-start)*1000))
             except FeedError as exc:
                 self.problem, retry = str(exc), exc.retry
                 failures += 1

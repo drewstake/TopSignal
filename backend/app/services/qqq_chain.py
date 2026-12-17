@@ -141,14 +141,21 @@ def public_sweep(root, owner, chains, received_ns):
     save(root/STORE/owner, "public", "session", received_ns, rows, rows)
 
 
-def midpoint(root, owner, now):
+def midpoint(root, owner, now, future_at=None):
     path = root/PURPOSE/owner/"qqq.sqlite3"
     with closing(sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.2)) as db:
-        row = db.execute("""SELECT bid,ask,provider_time FROM events WHERE kind='quote'
-            AND received_ns BETWEEN ? AND ? ORDER BY received_ns DESC LIMIT 1""",
-                         (int((now-6)*1e9), int(now*1e9))).fetchone()
-    if row:
-        bid, ask, stamp = map(float, row)
-        if 0 < bid <= ask < 1e4 and ask-bid <= .25 and 0 <= now-stamp/1000 <= 6:
-            return Quote((bid+ask)/2, stamp/1000)
+        rows = db.execute("""SELECT bid,ask,provider_time FROM events WHERE kind='quote'
+            AND received_ns BETWEEN ? AND ? ORDER BY received_ns DESC LIMIT 32""",
+                          (int((now-6)*1e9), int(now*1e9)))
+        for row in rows:
+            bid, ask, stamp = map(float, row)
+            at = stamp/1000
+            if not (0 < bid <= ask < 1e4 and ask-bid <= .25 and 0 <= now-at <= 6):
+                break
+            # ETF ticks can outrun the five-second MNQ publication. Only skip
+            # quotes too new for that sample. Basis validates both clocks again.
+            if future_at is None or abs(at-future_at) <= 1.5:
+                return Quote((bid+ask)/2, at)
+            if at < future_at:
+                break
     raise ValueError("No recent Webull midpoint")

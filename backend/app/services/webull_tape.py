@@ -19,6 +19,7 @@ import paho.mqtt.client as mqtt
 import requests
 
 from .probabilistic_shadow import cache_root
+from .qqq_levels import EQUITY_CLOSE_LEAD, TRADING_TZ, session
 from .webull_qqq import HOST, headers
 
 SUBSCRIBE = "/market-data/streaming/subscribe"
@@ -176,6 +177,16 @@ def report(folder, health, state):
     tmp.replace(folder/"status.json")
 
 
+def check_activity(health, subscribed, now):
+    # MQTT keepalives can continue after both data topics go silent. Only
+    # expect steady ETF traffic during the regular equity session.
+    hours = session(datetime.fromtimestamp(now, TRADING_TZ).date())
+    if hours and hours[0] <= now < hours[1]-EQUITY_CLOSE_LEAD:
+        last = max(health.get("last_quote_ns", 0), health.get("last_tick_ns", 0))/1e9
+        if now - max(subscribed, last) >= 30:
+            raise FeedFailure("stream_silent")
+
+
 def stream(stop, path, owner, folder, health):
     revision = path.stat().st_mtime_ns
     cfg = load_config(path, owner)
@@ -201,6 +212,7 @@ def stream(stop, path, owner, folder, health):
                     raise FeedFailure("mqtt_refused")
             request(cfg, SUBSCRIBE, dict(session_id=batch.capture, symbols=["QQQ"], category="US_ETF",
                                          sub_types=["QUOTE", "TICK"]))
+            subscribed = time.time()
             report(folder, health, "subscribed")
             flush_at, check_at = time.monotonic()+1, time.monotonic()+5
             while not stop.is_set():
@@ -214,6 +226,7 @@ def stream(stop, path, owner, folder, health):
                     capacity(folder)
                     if path.stat().st_mtime_ns != revision or owner_hash(folder.parent.parent) != owner:
                         raise FeedFailure("configuration_changed")
+                    check_activity(health, subscribed, time.time())
                     report(folder, health, "subscribed")
                     check_at = now+5
         finally:

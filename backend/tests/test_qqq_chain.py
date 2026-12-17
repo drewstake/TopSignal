@@ -2,7 +2,7 @@ import asyncio
 from collections import Counter
 from contextlib import closing
 from dataclasses import replace
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 import json
 import sqlite3
 from types import SimpleNamespace
@@ -170,6 +170,35 @@ def test_snapshot_archive_and_provider_clocks(tmp_path):
     assert chain.midpoint(tmp_path, OWNER, AT+1) == Quote(641, AT)
     with pytest.raises(ValueError):
         chain.midpoint(tmp_path, OWNER, AT+7)
+
+
+def test_collector_matches_live_recorder_with_recent_webull_quote(tmp_path, monkeypatch):
+    folder = tmp_path/chain.PURPOSE/OWNER
+    folder.mkdir(parents=True)
+    path = folder/"qqq.sqlite3"
+    status = tmp_path/"status.json"
+    status.write_text(json.dumps({"at": datetime.fromtimestamp(AT, timezone.utc).isoformat()}))
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("CREATE TABLE events(kind,received_ns,bid,ask,provider_time)")
+        for offset, price in [(0, 640), (1, 641), (3, 642)]:
+            db.execute("INSERT INTO events VALUES ('quote', ?, ?, ?, ?)",
+                       (int((AT+offset)*1e9), price-.05, price+.05, int((AT+offset)*1000)))
+    assert chain.midpoint(tmp_path, OWNER, AT+3) == Quote(642, AT+3)
+    c = feed.Collector()
+    c.owner = OWNER
+    monkeypatch.setattr(feed, "pair_schedule", lambda *_: (0, 0))
+    monkeypatch.setattr(feed.time, "time", lambda: AT+3)
+    def pair(future_at):
+        monkeypatch.setattr(feed, "recorder", lambda *_: ("CON.F.US.MNQ.H27", Quote(26145, future_at)))
+        return asyncio.run(c.paired(status, tmp_path, None, 1))
+    assert pair(AT)[0] == Quote(641, AT+1)
+    assert c.spot_source == "webull"
+    with pytest.raises(feed.PairUnavailable):
+        pair(AT-2)
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("UPDATE events SET ask=650 WHERE bid>641")
+    with pytest.raises(feed.PairUnavailable):
+        pair(AT)
 
 
 def test_public_outage_requires_complete_directory_and_fresh_webull_rows(tmp_path, monkeypatch):
