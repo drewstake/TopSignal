@@ -198,10 +198,15 @@ it("uses the same stopped configuration as Start and offers Stop immediately aft
   render(<MemoryRouter><BotPage /></MemoryRouter>);
   await waitFor(() => expect(startButton().disabled).toBe(false));
   expect(botsApi.getActivity).toHaveBeenCalledWith(bot.id, 20, expect.anything());
-  fireEvent.click(startButton());
-  await waitFor(() => expect(stopButton().disabled).toBe(false));
+  // Flush the resolved Start and its passive monitor effect together. The DOM
+  // can show Stop before that effect starts the follow-up configuration read.
+  // Keep the read unresolved so it cannot be what makes Stop available.
+  await act(async () => { fireEvent.click(startButton()); });
+  expect(stopButton().disabled).toBe(false);
   expect(start).toHaveBeenCalledTimes(1);
   expect(configs).toHaveBeenCalledTimes(2);
+  expect(configs.mock.calls[1][0]).toBe(bot.account_id);
+  expect(configs.mock.calls[1][1]?.signal?.aborted).toBe(false);
   fireEvent.click(stopButton());
   await waitFor(() => expect(configs).toHaveBeenCalledTimes(3));
   expect(stop).toHaveBeenCalledWith(bot.id);
