@@ -777,7 +777,7 @@ def test_small_universe_deduplicates_partial_wide_refills():
 def test_public_account_budget_across_concurrent_routes_and_receipt_before_parse(monkeypatch):
     starts = []
     def transport(path, payload, token):
-        starts.append(time.monotonic())
+        starts.append(time.perf_counter())
         return {"receipt": time.time_ns()}
     monkeypatch.setattr(public, "trading", lambda _: True)
     monkeypatch.setattr(public, "public_account", metrics.Endpoint(600, 420))
@@ -791,6 +791,34 @@ def test_public_account_budget_across_concurrent_routes_and_receipt_before_parse
     assert len(starts) == 12
     assert all(b-a >= .14 for a,b in zip(starts, starts[1:]))
     assert public.public_account.peak_second(time.monotonic()) <= 7
+
+
+def test_slow_public_dispatch_keeps_full_spacing_without_waiting_for_http(monkeypatch):
+    monkeypatch.setattr(public, "trading", lambda _: True)
+    starts = []
+    other = Event()
+    account = metrics.Endpoint(600, 420)
+    original = account.start
+    def delayed(stamp):
+        if not starts:
+            time.sleep(.2)
+        original(stamp)
+    monkeypatch.setattr(account, "start", delayed)
+    monkeypatch.setattr(public, "public_account", account)
+    def transport(path, payload, token):
+        starts.append((path, time.perf_counter()))
+        if path.endswith("quotes"):
+            assert other.wait(2)
+        else:
+            other.set()
+        return {}
+    client = public.PublicQQQ("fixture", transport)
+    async def exercise():
+        await asyncio.gather(client.request("test/quotes"), client.request("test/option-chain"))
+    asyncio.run(exercise())
+    assert [path for path, _ in starts] == ["test/quotes", "test/option-chain"]
+    assert starts[1][1]-starts[0][1] >= .14
+    assert account.total == 2
 
 
 def test_public_tail_after_seven_seconds_uses_fresh_local_pair_without_an_extra_vote(tmp_path, monkeypatch):

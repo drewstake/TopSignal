@@ -99,15 +99,12 @@ class PublicQQQ:
         }[path.rsplit("/", 1)[-1]]
         meter = public[route]
         async with self.pacer:
-            while (delay := self.next_request-time.monotonic()) > 0:
+            while (delay := self.next_request-time.perf_counter()) > 0:
                 await asyncio.sleep(delay)
             if self.paused:
                 raise self.paused
             if not trading(time.time()):
                 raise FeedError("Options session ended")
-            # Pace actual thread starts even if a busy pool delayed dispatch.
-            loop = asyncio.get_running_loop()
-            sent = asyncio.Event()
             started = None
             token = self.token
 
@@ -121,23 +118,27 @@ class PublicQQQ:
                     raise TransportError("Public sweep interrupted")
                 if not trading(time.time()):
                     raise FeedError("Options session ended")
-                started = time.monotonic()
-                meter.start(started)
-                public_account.start(started)
-                loop.call_soon_threadsafe(sent.set)
+                stamp = time.monotonic()
+                meter.start(stamp)
+                public_account.start(stamp)
+                # Advance the deadline at the transport handoff. Pool delay,
+                # metering and waking another thread must not consume the gap.
+                self.next_request = time.perf_counter()+SPACING
+                started = stamp
                 return self.fetch(path, payload, token), time.time_ns()
 
             task = asyncio.create_task(asyncio.to_thread(call))
-            task.add_done_callback(lambda _: sent.set())
             try:
-                await sent.wait()
+                # Keep FIFO admission until the worker sets its deadline. A
+                # response can finish sooner, and a slow one can stay in flight.
+                while started is None and not task.done():
+                    await asyncio.wait((task,), timeout=SPACING)
             except asyncio.CancelledError:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
                 raise
             if started is None:
                 return await task  # Re-raise a pre-dispatch failure without counting a start.
-            self.next_request = started+SPACING
         try:
             response, received = await task
             meter.finish(started)
