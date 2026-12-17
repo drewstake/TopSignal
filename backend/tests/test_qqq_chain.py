@@ -6,6 +6,7 @@ from datetime import date, datetime, timedelta, timezone
 import json
 import sqlite3
 from types import SimpleNamespace
+from threading import Event
 import zlib
 
 import pytest
@@ -213,7 +214,7 @@ def test_public_outage_requires_complete_directory_and_fresh_webull_rows(tmp_pat
     async def fail():
         raise feed.FeedError("rate limited", 60)
     async def pair(*args):
-        return Quote(641,AT), "CON.F.US.MNQ.H27", Quote(26145,AT), 41.
+        return Quote(641,AT), "CON.F.US.MNQ.H27", Quote(26145,AT)
     monkeypatch.setattr(c, "paired", pair)
     monkeypatch.setattr(feed.time, "time", lambda: AT)
     monkeypatch.setattr(feed, "archive", lambda *a: None)
@@ -238,6 +239,106 @@ def test_public_archive_survives_missed_futures_pair(tmp_path, monkeypatch):
         asyncio.run(c.cycle(SimpleNamespace(active=active, chains=chains), None, tmp_path, None))
     assert chain.book(OWNER, DAY).public[CODE] == PUBLIC and not c.latest
     assert (tmp_path/chain.STORE/OWNER/"public.sqlite3").exists()
+
+
+def sweep_fixture(monkeypatch, pair_at=AT):
+    collector = feed.Collector()
+    collector.owner = OWNER
+    contract = "CON.F.US.MNQ.H27"
+
+    async def active():
+        return [DAY]
+
+    async def chains(days):
+        assert days == [DAY]
+        return {DAY: ([PUBLIC, replace(PUBLIC, side="P")], Counter(C=1, P=1))}
+
+    async def paired(*args):
+        return Quote(641, pair_at), contract, Quote(26145, pair_at)
+
+    monkeypatch.setattr(collector, "paired", paired)
+    monkeypatch.setattr(feed.time, "time", lambda: AT)
+    monkeypatch.setattr(feed.time, "time_ns", lambda: int(AT*1e9))
+    monkeypatch.setattr(feed, "archive", lambda *args: None)
+    return collector, SimpleNamespace(active=active, chains=chains, repairs=0, front_ms=320)
+
+
+def test_public_batch_write_does_not_delay_committed_wall(tmp_path, monkeypatch):
+    collector, client = sweep_fixture(monkeypatch)
+    started, release = Event(), Event()
+    saved = []
+
+    def slow_save(root, owner, chains, received_ns):
+        started.set()
+        assert release.wait(5)
+        saved.append((owner, received_ns))
+
+    monkeypatch.setattr(chain, "public_sweep", slow_save)
+
+    async def check():
+        task = asyncio.create_task(collector.cycle(client, None, tmp_path, None))
+        try:
+            assert await asyncio.to_thread(started.wait, 3)
+            async with asyncio.timeout(3):
+                while not collector.committed:
+                    await asyncio.sleep(.01)
+            assert collector.committed["available"] == AT
+            assert collector.view(OWNER, "CON.F.US.MNQ.H27", "today", AT)["status"] == "live"
+            assert not task.done()
+        finally:
+            release.set()
+            await task
+
+    asyncio.run(check())
+    assert saved == [(OWNER, int(AT*1e9))]
+
+
+@pytest.mark.parametrize("fault", [None, "stale", "skew", "roll", "missing", "recorder"])
+def test_expired_pair_gets_one_local_retry_with_unchanged_limits(tmp_path, monkeypatch, fault):
+    collector, client = sweep_fixture(monkeypatch, AT-8)
+    reads = []
+
+    def latest(status, root, owner):
+        reads.append(owner)
+        if fault == "recorder":
+            raise ValueError("Recorder unavailable")
+        contract = "CON.F.US.MNQ.M27" if fault == "roll" else "CON.F.US.MNQ.H27"
+        return contract, Quote(26150, AT-(8 if fault == "stale" else 1))
+
+    def quote(root, owner, now, future_at):
+        if fault == "missing":
+            raise ValueError("Webull unavailable")
+        return Quote(642, future_at-(2 if fault == "skew" else .25))
+
+    monkeypatch.setattr(feed, "recorder", latest)
+    monkeypatch.setattr(chain, "midpoint", quote)
+    cycle = collector.cycle(client, None, tmp_path, None)
+    if fault:
+        with pytest.raises(feed.PairUnavailable):
+            asyncio.run(cycle)
+        assert not collector.committed and not collector.latest and not collector.basis.pairs
+    else:
+        asyncio.run(cycle)
+        assert collector.committed["future_at"] == AT-1
+        assert collector.committed["qqq_at"] == AT-1.25
+        assert collector.committed["spot_source"] == "webull"
+        assert list(collector.basis.pairs) == [(AT, 26150/642)]
+    assert reads == [OWNER]
+    assert chain.book(OWNER, DAY).public[CODE] == PUBLIC
+
+
+def test_public_batch_failure_is_visible_and_level_commit_is_still_required(tmp_path, monkeypatch):
+    collector, client = sweep_fixture(monkeypatch)
+
+    def fail(*args):
+        raise sqlite3.OperationalError("busy")
+
+    monkeypatch.setattr(chain, "public_sweep", fail)
+    asyncio.run(collector.cycle(client, None, tmp_path, None))
+    assert collector.committed and collector.chain_warning and collector.archive_failures == 1
+    monkeypatch.setattr(feed, "archive", fail)
+    asyncio.run(collector.cycle(client, None, tmp_path, None))
+    assert collector.committed is None and collector.storage_warning and collector.archive_failures == 3
 
 
 def test_close_lists_pages_saves_snapshot_and_backfills_active_distant_strike(tmp_path, monkeypatch):

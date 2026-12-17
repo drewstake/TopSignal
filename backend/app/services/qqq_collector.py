@@ -246,7 +246,6 @@ class Collector:
         # Public's second-resolution clock and a short queue at the pacer.
         def publication():
             return timestamp(json.loads(status.read_bytes())["at"])
-        phase = "recorder"
         try:
             last = await asyncio.to_thread(publication)
             now = time.time()
@@ -254,6 +253,13 @@ class Collector:
                 raise ValueError("Stalled recorder")
             delay, self.phase_adjustment = pair_schedule(now-last, count)
             await asyncio.sleep(delay)
+        except (ValueError, KeyError, OSError, TypeError):
+            raise PairUnavailable("recorder") from None
+        return await self.read_pair(status, root, client)
+
+    async def read_pair(self, status, root, client):
+        phase = "recorder"
+        try:
             contract, future = await asyncio.to_thread(recorder, status, root, self.owner)
             phase = "midpoint"
             try:
@@ -269,23 +275,44 @@ class Collector:
             if self.delivery and self.delivery != contract:
                 self.latest.clear()
             self.delivery = contract
-            phase = "synchronization" if abs(spot.at-future.at) > 1.5 else "basis"
-            ratio = self.basis.update(contract, spot, future, time.time())
-            return spot, contract, future, ratio
+            if abs(spot.at-future.at) > 1.5:
+                raise PairUnavailable("synchronization")
+            return spot, contract, future
         except (ValueError, KeyError, OSError, TypeError):
             raise PairUnavailable(phase) from None
 
-    async def public_rows(self, client, days, root):
-        if not client or not days:
-            return {}
-        chains = await client.chains(days)
+    async def archive_public(self, root, chains, received_ns):
+        started = time.monotonic()
         try:
-            await asyncio.to_thread(qqq_chain.public_sweep, root, self.owner, chains, time.time_ns())
+            await asyncio.to_thread(qqq_chain.public_sweep, root, self.owner, chains, received_ns)
             self.chain_warning = False
         except Exception:
             self.chain_warning = True
             self.archive_failures += 1
-        return chains
+        elapsed = time.monotonic()-started
+        if elapsed >= 2:
+            diagnostic(logger, "qqq_public_archive_slow", duration_ms=round(elapsed*1000))
+
+    async def valuation_pair(self, status, root, pair):
+        if isinstance(pair, BaseException):
+            raise pair
+        spot, contract, future = pair
+        at = time.time()
+        if at-min(spot.at, future.at) > 7:
+            # A slow chain can outlive the scheduled pair. Read both clocks
+            # again locally, without another Public request or a delivery change.
+            spot, delivery, future = await self.read_pair(status, root, None)
+            if contract != delivery:
+                raise PairUnavailable("delivery")
+            at = time.time()
+            if at-min(spot.at, future.at) > 7:
+                raise PairUnavailable("expired_during_sweep")
+        try:
+            # Only the pair used for valuation contributes to the median.
+            ratio = self.basis.update(contract, spot, future, at)
+        except ValueError:
+            raise PairUnavailable("basis") from None
+        return spot, contract, future, ratio, at
 
     async def cycle(self, client, status, root, path):
         start = time.monotonic()
@@ -299,32 +326,44 @@ class Collector:
                 self.public_retry = time.monotonic()+max(10, getattr(exc, "retry", 0))
                 if not state.directory:
                     raise
-        public, pair = await asyncio.gather(self.public_rows(client, days, root),
-                                           self.paired(status, root, client if days else None, len(days)),
-                                           return_exceptions=True)
-        if isinstance(public, Exception):
-            self.public_retry = time.monotonic()+max(10, getattr(public, "retry", 0))
-            if not state.directory:
-                raise public
-            public = {}
-        if isinstance(pair, BaseException):
-            raise pair
-        spot, contract, future, ratio = pair
-        state.anchor = spot
-        at = time.time()
-        if at-min(spot.at, future.at) > 7:
-            raise PairUnavailable("expired_during_sweep")
-        dates, chains = await asyncio.to_thread(state.merge, days, public, at)
-        data = await asyncio.to_thread(build, dates, chains, spot, contract, future, ratio, at,
-                                       self.intelligence)
-        front_ms = client.front_ms if days and days[0] in public else None
-        data.update(available=time.time(), duration=round(time.monotonic()-start, 3),
-                    repairs=client.repairs if public else 0, spot_source=self.spot_source,
-                    public_front_ms=front_ms)
-        self.complete += int("all" in data["scopes"])
-        if days and days[0] in public:
-            self.comparison.submit(data["available"], public[days[0]][0], spot.price, front_ms)
-        await self.publish_and_archive(path, data, chains)
+        # The normalized Public batch is independent of the compact wall commit.
+        # Start recording at receipt, but only join the write after valuation.
+        recording = None
+
+        async def public_rows():
+            nonlocal recording
+            if not days:
+                return {}
+            chains = await client.chains(days)
+            recording = asyncio.create_task(self.archive_public(root, chains, time.time_ns()))
+            return chains
+
+        try:
+            public, pair = await asyncio.gather(public_rows(),
+                                               self.paired(status, root, client if days else None, len(days)),
+                                               return_exceptions=True)
+            if isinstance(public, Exception):
+                self.public_retry = time.monotonic()+max(10, getattr(public, "retry", 0))
+                if not state.directory:
+                    raise public
+                public = {}
+            spot, contract, future, ratio, at = await self.valuation_pair(status, root, pair)
+            state.anchor = spot
+            dates, chains = await asyncio.to_thread(state.merge, days, public, at)
+            data = await asyncio.to_thread(build, dates, chains, spot, contract, future, ratio, at,
+                                           self.intelligence)
+            front_ms = client.front_ms if days and days[0] in public else None
+            data.update(available=time.time(), duration=round(time.monotonic()-start, 3),
+                        repairs=client.repairs if public else 0, spot_source=self.spot_source,
+                        public_front_ms=front_ms)
+            self.complete += int("all" in data["scopes"])
+            if days and days[0] in public:
+                self.comparison.submit(data["available"], public[days[0]][0], spot.price, front_ms)
+            await self.publish_and_archive(path, data, chains)
+        finally:
+            # Bound work to one batch and retain it even when the pair fails.
+            if recording is not None:
+                await recording
 
     async def publish_and_archive(self, path, data, chains):
         # The chart sees the publication immediately. Only bridge an uninterrupted
