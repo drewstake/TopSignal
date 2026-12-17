@@ -5,14 +5,16 @@ from contextlib import ExitStack
 from itertools import islice
 from datetime import date, datetime, timezone
 from decimal import Decimal
+import sqlite3
 import threading
 import time
 from uuid import uuid4
+import zlib
 
 import requests
 
 from .public_qqq import retry_delay
-from .qqq_chain import STORE, book, save
+from .qqq_chain import STORE, book, closing_progress, save
 from .qqq_health import directory as listing, health, snapshots
 from .qqq_writer import SnapshotWriter
 from .webull_rotation import PriorityRotation
@@ -85,6 +87,25 @@ class Rotation:
         self.turn = 0
         self.fast_weight = 1
         self.started = None
+
+    def resume(self, path, state, now, receipts):
+        codes = state.universe()
+        try:
+            seen, active = closing_progress(path, state, codes, now)
+        except (OSError, sqlite3.Error, zlib.error, KeyError, TypeError, ValueError):
+            # A fresh pass can still succeed if the old archive was unreadable.
+            receipts["resume_failed"] = True
+            return
+        if not seen:
+            return
+        # The trade reader independently excludes successful closing polls.
+        # A crash between the snapshot and the poll must not lose its activity.
+        with state.lock:
+            for code, activity in active.items():
+                state.pending.setdefault(code, activity)
+        self.wide.extend(c for c in codes if c not in seen)
+        self.passes = 1
+        receipts.update(resumed=len(seen), contracts=len(seen), pass_number=1, remaining=len(self.wide))
 
     def next(self, state, backfill):
         if not self.wide:
@@ -288,6 +309,14 @@ def scan(stop, path, root, *, directory=False):
                         continue
                     if backfill and receipts.get("mode") != "backfill":
                         rotation = Rotation()
+                        if not receipts["batches"]:
+                            rotation.resume(folder.parent/"webull.sqlite3", state, now, receipts)
+                            if receipts.get("resumed") and not rotation.wide:
+                                receipts["mode"] = "backfill"
+                                report(folder, receipts, "closed")
+                                state.closed = True
+                                done = day
+                                continue
                     codes = rotation.next(state, backfill)
                     if not codes:
                         stop.wait(1)
@@ -311,7 +340,8 @@ def scan(stop, path, root, *, directory=False):
                         receipts["batches"] += 1
                         receipts["returned"] += len(rows)
                         receipts["missing"] += len(codes)-len(rows)
-                        receipts.update(contracts=len(state.webull), pass_number=rotation.passes,
+                        receipts.update(contracts=len(state.webull)+receipts.get("resumed", 0),
+                                        pass_number=rotation.passes,
                                         remaining=len(rotation.wide))
                         if backfill and not rotation.wide:
                             done = day

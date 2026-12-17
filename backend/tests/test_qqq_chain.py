@@ -405,3 +405,79 @@ def test_close_lists_pages_saves_snapshot_and_backfills_active_distant_strike(tm
     assert len(requests) == 6 and not state.pending
     with closing(sqlite3.connect(tmp_path/op.STORE/OWNER/"options.sqlite3")) as db:
         assert db.execute("SELECT volume,mode FROM prints WHERE symbol=?", (distant,)).fetchone() == (42,"backfill")
+
+    # After a restart the directory is refreshed, but both durable passes
+    # are already complete. No snapshot or trade request should repeat.
+    chain.book.cache_clear()
+    wc.scan(Stop(), None, tmp_path, directory=True)
+    wc.scan(Stop(), None, tmp_path)
+    recovered = chain.book(OWNER, DAY)
+    assert recovered.closed and not recovered.webull and not recovered.receipts["webull"]
+    assert distant in recovered.pending
+    op.record(Stop(), None, tmp_path, scanning=True)
+    assert not recovered.pending
+    assert len(requests) == 8 and all(url.endswith(wc.LIST) for url in requests[6:])
+
+
+def test_partial_closing_restart_fetches_only_holes_and_keeps_unread_trades(tmp_path, monkeypatch):
+    state = chain.book(OWNER, DAY)
+    state.install({CODE: DAY, PUT: DAY})
+    folder = tmp_path/chain.STORE/OWNER
+    stamp = int((state.end+90)*1e9)
+    now = state.end+600
+    chain.save(folder, "webull", "backfill", stamp, [CODE, PUT], {CODE: PRIMARY})
+    monkeypatch.setattr(wc, "time", SimpleNamespace(time=lambda: now))
+    monkeypatch.setattr(wc, "owner_hash", lambda _: OWNER)
+    monkeypatch.setattr(wc, "load_config", lambda *_: {})
+    calls = []
+    def get(http, stop, gate, cfg, endpoint, query):
+        calls.append(query["symbols"])
+        return [raw(PUT)], int(now*1e9), 1
+    monkeypatch.setattr(wc, "get", get)
+    stop = SimpleNamespace(is_set=lambda: state.closed, wait=lambda _: pytest.fail("Unexpected delay"))
+    wc.scan(stop, None, tmp_path)
+    assert calls == [PUT] and set(state.webull) == {PUT}
+    assert state.pending[CODE] == (stamp/1e9, 1)
+    assert op.Schedule().batch(state, [], now, "backfill") == [CODE, PUT]
+    status = json.loads((folder/"snapshots/status.json").read_text())
+    assert status["state"] == "closed" and status["resumed"] == status["returned"] == 1
+    assert status["contracts"] == 2 and status["remaining"] == 0
+    with closing(sqlite3.connect(folder/"webull.sqlite3")) as db:
+        assert db.execute("SELECT received_ns FROM batches ORDER BY received_ns").fetchall() == [
+            (stamp,), (int(now*1e9),)]
+
+
+def test_closing_restart_uses_current_list_and_original_post_grace_receipts_only(tmp_path):
+    state = chain.Book(DAY)
+    state.install({CODE: DAY, PUT: DAY})
+    now = state.end+300
+    path = tmp_path/"webull.sqlite3"
+    distant = "QQQ261218C00710000"
+    for t, mode in [(state.end-86400, "backfill"), (state.end+89, "backfill"),
+                    (state.end+91, "session"), (now+1, "backfill")]:
+        chain.save(tmp_path, "webull", mode, int(t*1e9), [PUT], {PUT: replace(PRIMARY, side="P")})
+    chain.save(tmp_path, "webull", "backfill", int((now-2)*1e9), [CODE, distant],
+               {CODE: replace(PRIMARY, volume=None), distant: PRIMARY})
+    assert chain.closing_progress(path, state, state.universe(), state.end+25) == (set(), {})
+    seen, activity = chain.closing_progress(path, state, state.universe(), now)
+    assert seen == {CODE} and activity == {CODE: (now-2, 1)}
+    assert not state.webull and not state.pending
+    chain.save(tmp_path, "webull", "backfill", int(now*1e9), [PUT],
+               {PUT: replace(PRIMARY, side="P", volume=0, traded=state.start-1)})
+    seen, activity = chain.closing_progress(path, state, state.universe(), now)
+    assert seen == {CODE, PUT} and list(activity) == [CODE]
+    tomorrow = chain.Book(DAY+timedelta(days=1))
+    assert chain.closing_progress(path, tomorrow, [distant], tomorrow.end+500) == (set(), {})
+
+
+@pytest.mark.parametrize("payload", [b"broken", zlib.compress(b'{"columns":[],"rows":[]}')])
+def test_unreadable_closing_progress_falls_back_to_full_pass(tmp_path, payload):
+    state = chain.Book(DAY)
+    state.install({CODE: DAY, PUT: DAY})
+    with closing(chain.connect(tmp_path, "webull")) as db:
+        chain.persist(db, tmp_path, [(int((state.end+91)*1e9), "backfill", 2, 2, payload)])
+    rotation, status = wc.Rotation(), {}
+    rotation.resume(tmp_path/"webull.sqlite3", state, state.end+200, status)
+    assert status == {"resume_failed": True}
+    assert rotation.next(state, True) == [CODE, PUT]
+    assert not state.pending and not state.webull

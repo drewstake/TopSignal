@@ -76,6 +76,36 @@ def save(folder, source, mode, received_ns, codes, rows, receipts=None):
         persist(db, folder, [batch])
 
 
+def closing_progress(path, state, codes, now):
+    """Recover post-grace work only. Never restore a quote into a valuation cache."""
+    seen, active = set(), {}
+    if now < state.end+90 or not path.is_file():
+        return seen, active
+    expected = set(codes)
+    columns = ["symbol", *COLUMNS]
+    volume, traded = columns.index("volume"), columns.index("traded")
+    with closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro", uri=True, timeout=.25)) as db:
+        rows = db.execute("""SELECT received_ns,returned,payload FROM batches
+            WHERE mode='backfill' AND received_ns BETWEEN ? AND ?
+            ORDER BY received_ns DESC LIMIT 2048""", (int((state.end+90)*1e9), int(now*1e9)))
+        for stamp, returned, payload in rows:
+            batch = json.loads(zlib.decompress(payload))
+            if batch["columns"] != columns or len(batch["rows"]) != returned:
+                raise ValueError("Unrecognized closing batch")
+            for row in batch["rows"]:
+                if not isinstance(row, list) or len(row) != len(columns):
+                    raise ValueError("Invalid closing row")
+                code = row[0]
+                if code not in expected:
+                    continue
+                seen.add(code)
+                if row[volume] or (row[traded] and row[traded] >= state.start):
+                    active.setdefault(code, (stamp/1e9, 1))
+            if seen == expected:
+                break
+    return seen, active
+
+
 class Book:
     """One exchange day and owner. Consumers copy immutable rows under a short lock."""
     def __init__(self, day):
