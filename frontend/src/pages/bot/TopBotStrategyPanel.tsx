@@ -109,6 +109,7 @@ export function TopBotStrategyPanel({ accountId, bot, demoMode, versionLabels }:
   const fixed = future?.exit_mode === "fixed";
   const persistentFixed = Boolean(future?.persistent);
   const following = bot?.strategy_params?.imbalance_direction === "following";
+  const reclaim = bot?.strategy_params?.revision === "qqq_wall_reclaim_v2";
   const dailyLimit = bot?.strategy_params?.daily_pnl_limit ?? 500;
   useEffect(() => {
     if (accountId == null || demoMode || !visible) return;
@@ -133,9 +134,10 @@ export function TopBotStrategyPanel({ accountId, bot, demoMode, versionLabels }:
   }, [accountId, demoMode, visible, version]);
   return <section className="topbot-panel topbot-strategy" aria-label="DOM strategy and trade statistics">
     <div className="topbot-strategy-heading"><div><h2>Trade management <span className="topbot-muted">/ Practice API</span></h2>
-      <p className="topbot-muted">Up to 100 available levels per side · {Number(bot?.strategy_params?.imbalance_threshold ?? .1) * 100}% imbalance for {Number(bot?.strategy_params?.persistence_seconds ?? 30)}s
+      {reclaim ? <p className="topbot-muted">QQQ wall reclaim · The worker requests an exit 120 seconds after the fill if the trade is still open. Polling and execution can delay the close.</p>
+      : <p className="topbot-muted">Up to 100 available levels per side · {Number(bot?.strategy_params?.imbalance_threshold ?? .1) * 100}% imbalance for {Number(bot?.strategy_params?.persistence_seconds ?? 30)}s
         {bot?.strategy_params?.entry_imbalance_threshold != null && ` · ${(bot.strategy_params.entry_imbalance_threshold * 100).toLocaleString("en-US")}% at entry`}
-        {" · "}{following ? "Bid-heavy → long · Ask-heavy → short" : "Bid-heavy → short · Ask-heavy → long"}</p>
+        {" · "}{following ? "Bid-heavy → long · Ask-heavy → short" : "Bid-heavy → short · Ask-heavy → long"}</p>}
     </div></div>
     <p className="topbot-muted">{bot?.order_size ?? 1} MNQ · New entries: {future ? futureLabel(future) : stats ? "exit settings unavailable" : "checking exit settings…"} · Daily loss limit ${bot?.max_daily_loss ?? 500} · {bot?.strategy_params?.daily_entry_limit_enabled === false ? "Daily entry-count limit disabled" : `Up to ${bot?.max_trades_per_day ?? 4} entries/day`}</p>
     {stats?.exit_settings?.open_trades.map(trade => <p key={trade.entry_id} className="topbot-muted">{protectionLabel(trade)}</p>)}
@@ -143,9 +145,11 @@ export function TopBotStrategyPanel({ accountId, bot, demoMode, versionLabels }:
     {fixed && <p className="topbot-muted">{persistentFixed ? "Fixed exits stay selected across sessions and restarts. Open trades keep their saved exit settings." : "Applies to new entries. Trailing exits resume for new entries next session; open trades keep their saved exit settings."}</p>}
     <p className="topbot-muted">{future?.trading_start_time && future.trading_end_time &&
       `TopBot trades from ${future.trading_start_time} to ${future.trading_end_time} New York time. `}
-      At the cutoff it stops entering and closes any open TopBot position. Exchange early closes can shorten the window.</p>
+      {reclaim ? "New entries stop 126 seconds before the cutoff. " : "At the cutoff it stops entering. "}
+      TopBot closes any open position it manages at the cutoff. Exchange early closes can shorten the window.</p>
     {stats?.depth && <p className="topbot-muted">Entry check: {stats.depth.ready
-      ? `${stats.depth.bid_total} bid / ${stats.depth.ask_total} ask · ${((stats.depth.imbalance ?? 0) * 100).toFixed(1)}% imbalance · ${(stats.depth.persistence_seconds ?? 0).toFixed(0)}s sustained`
+      ? `${stats.depth.bid_total} bid / ${stats.depth.ask_total} ask · ${((stats.depth.imbalance ?? 0) * 100).toFixed(1)}% imbalance` +
+        (reclaim ? " · First confirmed reclaim" : ` · ${(stats.depth.persistence_seconds ?? 0).toFixed(0)}s sustained`)
       : stats.depth.reason}</p>}
     <p className="topbot-footnote">Stopping entries keeps protection and position management active. {future && (fixed ? "The fixed stop and target stay at the broker if the worker disconnects." : "The broker stop stays in place if the worker disconnects. Trailing resumes with the worker.")}</p>
     {error && <p aria-live="polite" className="text-app-warning">{error}{stats && " Showing the last received results."}</p>}

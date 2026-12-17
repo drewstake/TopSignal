@@ -219,6 +219,16 @@ class DepthState:
                 "persistence_seconds": max(0,(self.last_at-self.episode_at).total_seconds()) if self.episode_at else 0}
 
 
+class WorkerDepthState(DepthState):
+    """Keep the extra live quote clock outside the historical replay reader."""
+    oldest_bbo_at = None
+
+    def _apply(self, event, now):
+        super()._apply(event, now)
+        stamp = (event.get("data") or {}).get("oldest_bbo_at")
+        self.oldest_bbo_at = utc(stamp) if stamp and self.last_at else None
+
+
 class DepthFeed:
     def __init__(self):
         self.lock = RLock()
@@ -249,7 +259,7 @@ class DepthFeed:
                                 "persistence_seconds": persistence_seconds}}, datetime.now(timezone.utc))
                 return
             if len(self.streams) >= 8: return
-            stream = {"state": DepthState(contract, threshold), "touched": monotonic()}
+            stream = {"state": WorkerDepthState(contract, threshold), "touched": monotonic()}
             stream["state"].persistence_required = persistence_seconds
             self.streams[key] = stream
             Thread(target=self._run, args=(key, stream, client), daemon=True, name="topbot-depth").start()
@@ -260,7 +270,7 @@ class DepthFeed:
         capture = None
         async def consume():
             nonlocal capture
-            from .projectx_order_book import ProjectXOrderBookRegistry
+            from .projectx_order_book import ProjectXOrderBookRegistry, TimedDepthQueue
             try:
                 capture = Capture(key[0], key[1])
             except Exception as exc:
@@ -273,7 +283,8 @@ class DepthFeed:
                             "persistence_seconds": state.persistence_required}}, datetime.now(timezone.utc))
             registry = ProjectXOrderBookRegistry()
             try:
-                sub = await registry.subscribe(user_id=key[0], client=client, contract_id=key[1])
+                sub = await registry.subscribe(user_id=key[0], client=client, contract_id=key[1],
+                                               queue_factory=TimedDepthQueue)
                 for event in sub.initial_events:
                     with self.lock: stream["state"].apply(event, datetime.now(timezone.utc))
                 while (monotonic()-stream["touched"] < 120 or
@@ -287,7 +298,18 @@ class DepthFeed:
                                     and (now-state.last_at).total_seconds() > 2):
                                 state.apply({"event": "observation_gap", "data": {"reason": "stream_silent"}}, now)
                         continue
-                    with self.lock: stream["state"].apply(event, datetime.now(timezone.utc))
+                    with self.lock:
+                        now = datetime.now(timezone.utc)
+                        state = stream["state"]
+                        previous = state.sequence
+                        state.apply(event, now)
+                        for detector in stream.get("reclaims", {}).values():
+                            try:
+                                reset = (state.last_at is None or previous is None
+                                         or state.sequence != previous + 1)
+                                detector.observe(state, now, discontinuity=reset)
+                            except Exception:
+                                detector.reset("Reclaim inputs unavailable")
             finally:
                 await registry.close()
         try: asyncio.run(consume())

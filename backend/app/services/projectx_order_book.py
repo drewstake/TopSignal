@@ -235,6 +235,11 @@ class MarketByPriceBook:
             "reset": bool(reset),
         }
 
+    def oldest_bbo_at(self) -> str | None:
+        if not self._bids or not self._asks:
+            return None
+        return _iso_utc(min(self._bids[max(self._bids)].timestamp, self._asks[min(self._asks)].timestamp))
+
     def capture_bbo(self) -> dict[str, Any]:
         # A two-sided spread is usable only when both sides were observed
         # recently relative to the latest provider update. No depth is inferred.
@@ -266,6 +271,10 @@ class _ContractChannel:
     subscribers: set[asyncio.Queue[dict[str, Any]]] = field(default_factory=set)
     market_open: bool | None = None
     last_state: dict[str, Any] | None = None
+
+
+class TimedDepthQueue(asyncio.Queue):
+    """Opt in to the older best-quote timestamp on worker depth events."""
 
 
 class OrderBookSubscription:
@@ -1034,6 +1043,9 @@ class ProjectXMarketDepthSession:
         event: dict[str, Any],
     ) -> None:
         for queue in tuple(channel.subscribers):
+            message = event
+            if isinstance(queue, TimedDepthQueue) and event.get("event") in {"snapshot", "update"}:
+                message = {**event, "data": {**event["data"], "oldest_bbo_at": channel.book.oldest_bbo_at()}}
             if queue.full():
                 # A slow client cannot safely skip a delta. Coalesce its backlog
                 # into a fresh snapshot so it can resume from consistent state.
@@ -1043,7 +1055,7 @@ class ProjectXMarketDepthSession:
                     except asyncio.QueueEmpty:
                         break
                 coalesced = (
-                    event
+                    message
                     if event.get("event") == "snapshot"
                     else {"event": "snapshot", "data": channel.book.snapshot()}
                 )
@@ -1051,7 +1063,7 @@ class ProjectXMarketDepthSession:
                 if event.get("event") == "state":
                     queue.put_nowait(event)
                 continue
-            queue.put_nowait(event)
+            queue.put_nowait(message)
 
     async def _activate_connection(self, websocket: Any) -> int:
         async with self._send_lock:

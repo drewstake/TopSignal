@@ -163,6 +163,7 @@ class Collector:
     def __init__(self):
         self.owner = None
         self.latest = {}
+        self.committed = None
         self.problem = "QQQ feeds unavailable"
         self.public_retry = 0.
         self.spot_source = "public"
@@ -314,6 +315,7 @@ class Collector:
             self.comparison.submit(data["available"], public[days[0]][0], spot.price, front_ms)
         try:
             await asyncio.to_thread(archive, path, data)
+            self.committed = data
             self.storage_warning = False
         except (OSError, sqlite3.Error, ValueError):
             self.storage_warning = True

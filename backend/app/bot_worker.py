@@ -196,6 +196,8 @@ class BotWorkerRuntime:
         host = socket.gethostname()[:64] or "unknown-host"
         self.owner_id = f"{host}:{os.getpid()}:{uuid4()}"
         self._stop_event = asyncio.Event()
+        self._entry_event = asyncio.Event()
+        self._entry_loop = None
         self._shutdown_requested = Event()
         self._runner_task: asyncio.Task[None] | None = None
         self._lease_task: asyncio.Task[None] | None = None
@@ -259,6 +261,7 @@ class BotWorkerRuntime:
             return True
         self._shutdown_requested.set()
         self._stop_event.set()
+        self._entry_event.set()
         self._replace_snapshot(state="stopping")
         task = self._runner_task
         if task is not None:
@@ -332,6 +335,7 @@ class BotWorkerRuntime:
             )
 
     async def _run_forever(self) -> None:
+        self._entry_loop = asyncio.get_running_loop()
         recovered_for_ownership = False
         while not self._stop_event.is_set():
             try:
@@ -379,7 +383,12 @@ class BotWorkerRuntime:
                 raise
             except Exception as exc:
                 self._record_failure("worker_cycle_error", exc)
-            await self._wait(self.settings.poll_seconds)
+            if not self._stop_event.is_set():
+                try:
+                    await asyncio.wait_for(self._entry_event.wait(), timeout=self.settings.poll_seconds)
+                except asyncio.TimeoutError:
+                    pass
+                self._entry_event.clear()
 
         await self._stop_lease_heartbeat()
         await asyncio.to_thread(self._stop_account_streams)
@@ -436,6 +445,11 @@ class BotWorkerRuntime:
         except asyncio.CancelledError:
             pass
         self._lease_task = None
+
+    def _wake_for_entry(self):
+        loop = self._entry_loop
+        if loop and not self._shutdown_requested.is_set() and not loop.is_closed():
+            loop.call_soon_threadsafe(self._entry_event.set)
 
     async def _wait(self, seconds: float) -> None:
         try:
@@ -778,7 +792,11 @@ class BotWorkerRuntime:
             trading_hours = (config.trading_start_time, config.trading_end_time)
             last_dom_episode = state.get("dom_episode_evaluated")
             resume_pending = state.get("practice_auto_resume_pending") is True
+            from .services import topbot_reclaim as reclaim
+            wall = dom_run and reclaim.selected(dom_params)
+            ticket = reclaim.checkpoint(run, config, self._wake_for_entry, now) if wall else None
             db.commit()
+            reclaim.release(ticket)
             account_blocked = (user_id, account_id) in blocked_accounts
 
         if monotonic() < self._provider_retry_not_before_by_user.get(user_id, 0.0):
@@ -812,7 +830,7 @@ class BotWorkerRuntime:
         if dom_run:
             from .services.topbot_depth import feed
             feed.ensure(user_id, archive_contract, client, dom_params.get("imbalance_threshold", .1),
-                        persistence_seconds=dom_params.get("persistence_seconds", 30))
+                        persistence_seconds=30 if wall else dom_params.get("persistence_seconds", 30))
             if profit_guard_live and _background_live_execution_enabled():
                 from .services import topbot_profit_guard
                 try:
@@ -840,6 +858,8 @@ class BotWorkerRuntime:
                             self._blocked_episodes.pop(run_id, None)
                         return {"evaluated": False, "provider_ok": provider_ok}
                 if guard["trigger"]:
+                    if wall:
+                        return {"evaluated": False, "provider_ok": True}
                     try:
                         self._observe_daily_block(run_id, user_id, archive_contract, dom_params,
                                                   guard, last_dom_episode, client)
@@ -863,7 +883,8 @@ class BotWorkerRuntime:
             # The cycle timestamp predates database/provider I/O. New ticks can
             # arrive during that work; compare their age with the clock read
             # under the feed lock, not with the earlier scheduling timestamp.
-            depth = feed.snapshot(user_id, archive_contract)
+            depth = (reclaim.snapshot(user_id, account_id, archive_contract) if wall
+                     else feed.snapshot(user_id, archive_contract))
             roll = state.get("mnq_rollover")
             if roll and roll["contract_id"] == archive_contract and depth.get("episode_at"):
                 # A shared book might already have an episode from before this roll.

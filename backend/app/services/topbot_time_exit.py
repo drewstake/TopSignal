@@ -75,6 +75,8 @@ def process_time_exit(db, *, entry_id, client, worker_lease_token, now=None):
         prepared = service._as_utc(datetime.fromisoformat(plan["prepared_at"]))
         opens, closes = runner_window(prepared, symbol=entry.contract_id, trading_hours=trading_hours)
         cutoff = prepared if prepared < opens else closes
+        if plan.get("hold_seconds") and cutoff < service._as_utc(datetime.fromisoformat(plan["session_cutoff"])):
+            plan["session_cutoff"] = cutoff.isoformat()
         if cutoff < service._as_utc(datetime.fromisoformat(plan["deadline"])):
             plan["deadline"] = cutoff.isoformat()
         client = client_for(client, entry, reason="Position protection, reconciliation, or session exit")
@@ -262,11 +264,14 @@ def process_time_exit(db, *, entry_id, client, worker_lease_token, now=None):
                     flatten_runner = manage(db, entry=entry, plan=plan, client=client, stops=stops,
                                             worker_lease_token=worker_lease_token, now=now, orders=orders,
                                             remaining=abs(quantity))
-                if not flatten_runner:
+                    if plan.get("hold_seconds"):
+                        deadline = service._as_utc(datetime.fromisoformat(plan["deadline"]))
+                if not flatten_runner and now < deadline:
                     save()
                     return False
             if is_runner and now >= deadline:
-                plan["runner_exit_reason"] = plan.get("profit_stop_reason") or "session_cutoff"
+                timed = plan.get("hold_seconds") and plan["deadline"] != plan["session_cutoff"]
+                plan["runner_exit_reason"] = plan.get("profit_stop_reason") or ("time_limit" if timed else "session_cutoff")
             elif is_runner and not stops:
                 plan["runner_exit_reason"] = "missing_protective_stop"
         elif now < deadline and not plan.get("position_observed_at") and entry.status != "cancelled":

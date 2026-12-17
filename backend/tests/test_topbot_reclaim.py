@@ -1,0 +1,228 @@
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+
+import pytest
+
+from test_topbot_dom import _arm_dom, CONTRACT_ID, USER_A, db_session, open_exchange_session
+from app.services import bot_service, topbot_reclaim as wall, topbot_strategy as strategy
+from app.services.qqq_collector import collector
+from app.services.topbot_depth import WorkerDepthState, feed
+from app.services.topbot_time_exit import process_time_exit
+
+NOW = datetime(2026, 12, 16, 16, tzinfo=timezone.utc)
+PARAMS = strategy.normalize_params({"revision": wall.REVISION})
+
+
+def publish(monkeypatch, now=NOW, strike=500, price=20000):
+    at = now.timestamp()
+    data = dict(contract=CONTRACT_ID, has_today=True, qqq_at=at-2, future_at=at-2, valued=at-1,
+                available=at, scopes={"today": dict(oldest=at-5,
+                    expirations=[now.astimezone(wall.TRADING_TZ).date().isoformat()],
+                    walls=[dict(side="C", rank=1, strike=strike, price=price),
+                           dict(side="P", rank=1, strike=490, price=19600)])})
+    from app.services.probabilistic_shadow import scope_hash
+    for key, value in dict(latest={"today": data}, committed=data, owner=scope_hash(str(USER_A)),
+                           problem=None, fresh_scopes={"today"}).items():
+        monkeypatch.setattr(collector, key, value)
+    return data
+
+
+def tick(detector, book, now, offset, weight=1, *, spread=.5, gap=False):
+    mid = 20000 + offset
+    book.bids = {mid-spread/2-i*.25: 10+weight for i in range(10)}
+    book.asks = {mid+spread/2+i*.25: 10-weight for i in range(10)}
+    book.asks[mid+10] = 50000  # far levels must not affect confirmation
+    book.last_at = book.oldest_bbo_at = now
+    book.connected = True
+    detector.observe(book, now, discontinuity=gap)
+
+
+def approach(monkeypatch, run, now=NOW, direction=1, weight=1):
+    publish(monkeypatch, now)
+    book = WorkerDepthState(CONTRACT_ID)
+    stream = {"state": book}
+    monkeypatch.setitem(feed.streams, (str(USER_A), CONTRACT_ID), stream)
+    config = SimpleNamespace(contract_id=CONTRACT_ID)
+    wakes = []
+    wall.release(wall.checkpoint(run, config, lambda: wakes.append(1), now))
+    detector = stream["reclaims"][9001]
+    for i, offset in enumerate([6, 4, 0, 2]):
+        at = now + timedelta(seconds=i*.3)
+        if i == 1:
+            publish(monkeypatch, at, price=20003)
+        tick(detector, book, at, offset*direction, weight*direction)
+    return book, detector, wakes
+
+
+def fake_run(**kwargs):
+    return SimpleNamespace(user_id=USER_A, account_id=9001, id=1, raw_state=kwargs)
+
+
+@pytest.mark.parametrize("direction,side", [(1, "BUY"), (-1, "SELL")])
+def test_freeze_first_level_commit_before_release_and_never_reuse(monkeypatch, direction, side):
+    run = fake_run()
+    book, detector, wakes = approach(monkeypatch, run, direction=direction)
+    assert wakes == [1]
+    assert detector.signal["reclaim"]["price"] == 20000
+    at = NOW + timedelta(seconds=1)
+    def snapshot():
+        return wall.snapshot(USER_A, 9001, CONTRACT_ID, now=at)
+    ticket = wall.checkpoint(run, SimpleNamespace(contract_id=CONTRACT_ID), lambda: None, at)
+    assert not snapshot()["ready"]
+    wall.release(ticket)
+    assert strategy.qualifying_action(snapshot(), PARAMS) == side
+    assert not wall.snapshot(USER_A, 9002, CONTRACT_ID, now=at)["ready"]
+    assert not wall.snapshot(USER_A, 9001, CONTRACT_ID, now=at+timedelta(seconds=2))["ready"]
+    assert run.raw_state["wall_reclaim"]["used"] == ["C:500"]
+    _, restarted, wakes = approach(monkeypatch, run, NOW+timedelta(seconds=150), -direction)
+    assert wakes == [1] and restarted.signal is None and restarted.reason == "Level already used today"
+    _, tomorrow, _ = approach(monkeypatch, run, NOW+timedelta(days=1), -direction)
+    assert tomorrow.signal
+
+
+def test_weak_first_reading_reserves_interval_without_waiting_for_strength(monkeypatch):
+    book, detector, wakes = approach(monkeypatch, fake_run(), weight=0)
+    assert wakes == [1] and not detector.used and not detector.signal
+    assert detector.until == pytest.approx(NOW.timestamp()+126.9, abs=.001, rel=0)
+    for i, offset in enumerate([2, 6, 3, 0, 2]):
+        tick(detector, book, NOW+timedelta(seconds=1.3+i*.3), offset)
+    assert wakes == [1] and not detector.signal
+
+
+@pytest.mark.parametrize("fault", ["stale", "owner", "delivery", "storage", "expired", "strike", "gap",
+                                   "band", "wide", "late", "partial", "stale_book", "old_quote", "changed_side"])
+def test_cannot_enter_invalid_or_discontinuous_setup(monkeypatch, fault):
+    data = publish(monkeypatch)
+    detector = wall.Detector(USER_A, CONTRACT_ID, 1, {}, lambda: None)
+    detector.touched = NOW.timestamp()
+    book = WorkerDepthState(CONTRACT_ID)
+    tick(detector, book, NOW, 7)
+    tick(detector, book, NOW+timedelta(seconds=.5), 0)
+    assert detector.setup["touch"]
+    if fault == "stale": data["future_at"] -= 20
+    if fault == "owner": monkeypatch.setattr(collector, "owner", "other")
+    if fault == "delivery": data["contract"] = "other"
+    if fault == "storage": monkeypatch.setattr(collector, "committed", None)
+    if fault == "expired": data["scopes"]["today"]["expirations"] = ["2026-12-17"]
+    if fault == "strike": publish(monkeypatch, strike=501)
+    if fault == "band": tick(detector, book, NOW+timedelta(seconds=.75), -6)
+    if fault == "late": detector.setup["approach"] -= 30
+    if fault in ("partial", "stale_book", "old_quote"):
+        if fault == "partial": book.bids.clear()
+        elif fault == "old_quote": book.oldest_bbo_at -= timedelta(seconds=3)
+        else: book.last_at -= timedelta(seconds=3)
+        detector.observe(book, NOW+timedelta(seconds=.75))
+    tick(detector, book, NOW+timedelta(seconds=1), 2, -1 if fault == "changed_side" else 1,
+         gap=fault == "gap", spread=1.5 if fault == "wide" else .5)
+    assert not detector.signal
+
+
+def test_reserved_close_and_locked_parameters():
+    assert wall.entry_open(NOW.replace(hour=14, minute=30))
+    assert not wall.entry_open(NOW.replace(hour=14, minute=29))
+    assert wall.entry_open(NOW.replace(hour=19, minute=27, second=54))
+    assert not wall.entry_open(NOW.replace(hour=19, minute=27, second=55))
+    assert strategy.normalize_params(PARAMS) == PARAMS
+    for edit in (dict(entry_contracts=2), dict(exit_mode="trailing"), dict(entry_imbalance_threshold=.2)):
+        with pytest.raises(ValueError):
+            strategy.normalize_params({**PARAMS, **edit})
+
+
+def test_worker_receives_best_quote_age_independently_of_latest_delta():
+    import asyncio
+    from app.services.projectx_order_book import MarketByPriceBook, ProjectXMarketDepthSession, TimedDepthQueue
+    from app.services.topbot_evidence import normalized
+    source = MarketByPriceBook(CONTRACT_ID)
+    for i in range(10):
+        for kind, sign in ((1, 1), (2, -1)):
+            source.apply(dict(type=kind, timestamp=NOW.isoformat(), price=20000+sign*(i+1)*.25, volume=10))
+    state = WorkerDepthState(CONTRACT_ID)
+    queue, ordinary = TimedDepthQueue(), asyncio.Queue()
+    channel = SimpleNamespace(book=source, subscribers=[queue, ordinary])
+    def send(event, at):
+        ProjectXMarketDepthSession._broadcast_to_channel_locked(None, channel, event)
+        assert "oldest_bbo_at" not in ordinary.get_nowait()["data"]
+        state.apply(normalized(queue.get_nowait()), at)
+    send({"event": "snapshot", "data": source.snapshot()}, NOW)
+    assert wall.top_ten(state, NOW)["imbalance"] == 0
+    for seconds in (1, 2, 3):
+        at = NOW + timedelta(seconds=seconds)
+        update = source.apply(dict(type=1, timestamp=at.isoformat(), price=20002, volume=seconds))
+        send({"event": "update", "data": update}, at)
+    assert state.last_at == at and state.oldest_bbo_at == NOW
+    assert wall.top_ten(state, at) is None
+
+
+def test_wall_settings_survive_start_on_another_delivery(db_session, monkeypatch):
+    from app.services.topbot import prepare_topbot
+    from test_bot_execution_safety import _add_account_and_config
+    for key in ("TOPSIGNAL_LIVE_EXECUTION_ENABLED", "TOPSIGNAL_BOT_WORKER_ENABLED", "TOPSIGNAL_BOT_WORKER_ALLOW_LIVE_EXECUTION"):
+        monkeypatch.setenv(key, "true")
+    _, config = _add_account_and_config(db_session, enabled=False, execution_mode="live")
+    config.strategy_type = "topbot_adaptive"
+    config.strategy_params = {**PARAMS, "daily_loss_limit": 500, "daily_pnl_limit": 800,
+                              "auto_roll_mnq": True, "practice_auto_resume": True}
+    db_session.commit()
+    params = config.strategy_params.copy()
+    restarted = prepare_topbot(db_session, user_id=USER_A, account_id=9001, dry_run=False,
+                               contract_id="CON.F.US.MNQ.H27")
+    assert restarted.strategy_params == params and restarted.trading_start_time == "09:30"
+    assert restarted.max_daily_loss == 500 and restarted.order_size == restarted.max_contracts == 1
+
+
+@pytest.mark.parametrize("weaken", [True, False])
+def test_broker_dispatch_brackets_and_timed_close(db_session, monkeypatch, open_exchange_session, weaken):
+    armed, client, token, _ = _arm_dom(db_session, monkeypatch)
+    config = armed.config
+    config.strategy_params = PARAMS.copy()
+    config.order_size = config.max_contracts = config.max_open_position = 1
+    db_session.commit()
+    now = datetime.now(timezone.utc)
+    monkeypatch.setattr(wall, "equity_window", lambda dt: (now.timestamp()-3600, now.timestamp()+3600))
+    book, detector, _ = approach(monkeypatch, armed.run, now-timedelta(seconds=1))
+    ticket = wall.checkpoint(armed.run, config, lambda: None, now)
+    db_session.commit()
+    wall.release(ticket)
+    assert detector.released
+    if weaken:
+        from app.services import topbot_audit
+        original = topbot_audit.client_for
+        def weaken_before_dispatch(*args, **kwargs):
+            if kwargs.get("entry_check"):
+                book.bids = {price: 1 for price in book.bids}
+            return original(*args, **kwargs)
+        monkeypatch.setattr(topbot_audit, "client_for", weaken_before_dispatch)
+    result = bot_service.evaluate_bot_config(db_session, user_id=USER_A, config=config, account=None,
+        client=client, run=armed.run, dry_run=False, confirm_live_order_routing=True, worker_lease_token=token)
+    entry = result.order_attempt
+    assert entry, [(e.code, e.message) for e in result.risk_events]
+    if weaken:
+        assert entry.status == "blocked" and not client.place_order_calls
+        assert "depth_unavailable" in entry.raw_request["entryEvidence"]["dispatch"]["failed_checks"]
+        return
+    assert entry.status == "submitted", [(e.code, e.message) for e in result.risk_events]
+    assert entry.side == "BUY" and entry.size == 1
+    call, = client.place_order_calls
+    assert call["stop_loss_bracket"] == {"ticks": 96, "type": 4}
+    assert call["take_profit_bracket"] == {"ticks": 144, "type": 1}
+    assert entry.raw_request["strategySnapshot"]["initial_risk_usd"] == 48
+    plan = entry.raw_request["timeExit"]
+    fill = datetime.fromisoformat(plan["prepared_at"]) + timedelta(seconds=1)
+    client.trades = [dict(account_id=9001, contract_id=CONTRACT_ID, order_id=entry.provider_order_id,
+                     side="BUY", size=1, price=20002.25, timestamp=fill, fees=.61, voided=False)]
+    client.positions = [dict(account_id=9001, contract_id=CONTRACT_ID, signed_size=1)]
+    client.open_orders = [dict(order_id=str(kind), account_id=9001, contract_id=CONTRACT_ID, order_type=kind,
+        side=1, status=1, parent_order_id=entry.provider_order_id, size=1, raw_payload=price)
+        for kind, price in [(4, {"stopPrice":19978.25}), (1, {"limitPrice":20038.25})]]
+    def check(seconds):
+        process_time_exit(db_session, entry_id=entry.id, client=client, worker_lease_token=token,
+                          now=fill+timedelta(seconds=seconds))
+        db_session.commit()
+        return entry.raw_request["timeExit"]
+    plan = check(3)
+    assert datetime.fromisoformat(plan["deadline"]) == fill+timedelta(seconds=120)
+    assert plan["runner"]["confirmed_target"] == 20038.25
+    check(119)
+    assert not client.close_position_calls
+    assert check(120)["runner_exit_reason"] == "time_limit"
+    assert client.close_position_calls == [dict(account_id=9001, contract_id=CONTRACT_ID)]

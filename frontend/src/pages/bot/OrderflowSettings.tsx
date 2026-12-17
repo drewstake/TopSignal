@@ -31,6 +31,7 @@ export function OrderflowSettings({ bot, onChanged }: { bot: BotConfig; onChange
   const [message, setMessage] = useState("");
   const current = saved && Date.parse(saved.updated_at) > Date.parse(bot.updated_at) ? saved : bot;
   const timerPercent = (current.strategy_params.imbalance_threshold ?? .1) * 100;
+  const reclaim = current.strategy_params.revision === "qqq_wall_reclaim_v2";
   const form = draft ?? values(current);
   async function changeRollover(enabled: boolean) {
     if (draft || busy || rollBusy) return;
@@ -71,9 +72,13 @@ export function OrderflowSettings({ bot, onChanged }: { bot: BotConfig; onChange
     } finally { setBusy(false); }
   }
   return <section className="topbot-panel" aria-labelledby="orderflow-title">
-    <h2 id="orderflow-title" className="text-base font-semibold">Orderflow Imbalance</h2>
-    <p className="topbot-muted">{current.strategy_params.imbalance_direction === "following" ? "Bid-heavy → long · Ask-heavy → short" : "Bid-heavy → short · Ask-heavy → long"}
-      {" · "}{timerPercent}% imbalance for {current.strategy_params.persistence_seconds ?? 30} seconds to qualify</p>
+    <h2 id="orderflow-title" className="text-base font-semibold">{reclaim ? "QQQ wall reclaim v2" : "Orderflow Imbalance"}</h2>
+    {reclaim ? <>
+      <p className="topbot-muted">TopBot watches the strongest same-day QQQ call and put levels. Once MNQ comes within 5 points, it has 30 seconds to touch the level and recover 2 points without leaving that band.</p>
+      <p className="topbot-muted">A bounce from above needs at least +10% bid imbalance to go long. A rejection from below needs −10% or stronger ask imbalance to go short. TopBot uses the nearest 10 levels per side and requires a spread of 1 point or less.</p>
+      <p className="topbot-muted">Only the first confirmed reclaim per strike and option type each day qualifies. TopBot waits 126 seconds after each candidate, even if it skips the trade.</p>
+    </> : <p className="topbot-muted">{current.strategy_params.imbalance_direction === "following" ? "Bid-heavy → long · Ask-heavy → short" : "Bid-heavy → short · Ask-heavy → long"}
+      {" · "}{timerPercent}% imbalance for {current.strategy_params.persistence_seconds ?? 30} seconds to qualify</p>}
     <div className="my-3">
       <label className="inline-flex items-center gap-2 font-medium">
         <input type="checkbox" checked={current.strategy_params.auto_roll_mnq === true}
@@ -91,11 +96,11 @@ export function OrderflowSettings({ bot, onChanged }: { bot: BotConfig; onChange
     <form onSubmit={save}>
       <div className="topbot-comparison-filters">
         {fields.map(([key, label, step]) => <label key={key}>{label}
-          <input type="number" required disabled={busy || rollBusy} min={step} step={step} max={key === "contracts" ? 2 : undefined}
+          <input type="number" required disabled={busy || rollBusy || (reclaim && key === "contracts")} min={step} step={step} max={key === "contracts" ? 2 : undefined}
             value={form[key]} onChange={e => { setDraft({ ...form, [key]: e.target.value }); setMessage(""); }} />
         </label>)}
         <label>Minimum entry imbalance (%)
-          <input type="number" required disabled={busy || rollBusy} min={timerPercent} max={90} step="any"
+          <input type="number" required disabled={busy || rollBusy || reclaim} min={timerPercent} max={90} step="any"
             value={form.entry_imbalance_pct} onChange={e => { setDraft({ ...form, entry_imbalance_pct: e.target.value }); setMessage(""); }} />
         </label>
       </div>

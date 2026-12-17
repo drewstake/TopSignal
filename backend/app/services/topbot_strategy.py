@@ -1,6 +1,7 @@
 """Observed-depth entries; position management is separate."""
 from datetime import date, datetime, timezone
 import math
+from . import topbot_reclaim as reclaim
 
 REVISION = "dom_contrarian_v1"
 CONFIGURED = True
@@ -13,7 +14,7 @@ DEFAULTS = {"revision": REVISION, "imbalance_threshold": 0.10, "persistence_seco
 
 
 def selected(params):
-    return isinstance(params, dict) and params.get("revision") == REVISION
+    return isinstance(params, dict) and params.get("revision") in (REVISION, reclaim.REVISION)
 
 
 def daily_entry_limit_enabled(config):
@@ -27,6 +28,16 @@ def normalize_params(params=None):
     if params and not selected(params):
         return {"revision": "custom_unconfigured"}
     result = dict(DEFAULTS)
+    wall = reclaim.selected(params)
+    if wall:
+        fixed = dict(revision=reclaim.REVISION, imbalance_direction="following", depth_levels=10,
+                     persistence_seconds=0, imbalance_threshold=.1, exit_mode="fixed",
+                     entry_contracts=1, fixed_bracket_session=None, hold_seconds=reclaim.HOLD_SECONDS)
+        if (any(params.get(k, v) != v for k, v in fixed.items())
+                or "entry_imbalance_threshold" in params):
+            raise ValueError("Wall reclaim requires one MNQ, ten levels, 10% confirmation and fixed exits")
+        params = {"initial_stop_points": 24, "take_profit_points": 36, **params, **fixed}
+        result.update(fixed)
     direction = (params or {}).get("imbalance_direction", "contrarian")
     if direction not in ("contrarian", "following"):
         raise ValueError("Invalid imbalance_direction")
@@ -53,7 +64,7 @@ def normalize_params(params=None):
         if (type(points) not in (int, float) or not 0 < points <= 2147483647 / 4
                 or int(points * 4) != points * 4):
             raise ValueError(f"{key} must be a positive distance in MNQ quarter-point ticks")
-        if points != 25:
+        if points != 25 or wall:
             if mode != "fixed":
                 raise ValueError("Custom bracket distances require fixed exits")
             result[key] = points
@@ -115,6 +126,17 @@ def imbalance_action(imbalance, params):
 def qualifying_action(observation, params):
     """Pure signal rule shared by runtime and offline worker-evidence replay."""
     imbalance = observation.get("imbalance", 0)
+    if reclaim.selected(params):
+        setup = observation.get("reclaim") or {}
+        direction = setup.get("direction")
+        if (not observation.get("ready") or not observation.get("episode_at")
+                or direction not in (-1, 1) or direction * imbalance < .1
+                or not math.isfinite(imbalance) or abs(imbalance) > 1
+                or observation.get("bid_levels") != 10 or observation.get("ask_levels") != 10
+                or not 0 < observation["ask"] - observation["bid"] <= 1
+                or not 2 <= direction * ((observation["ask"]+observation["bid"])/2 - setup["price"]) <= 5):
+            return "HOLD"
+        return "BUY" if direction == 1 else "SELL"
     if not (observation.get("ready") and abs(imbalance) > 0
             and abs(imbalance) >= params.get("entry_imbalance_threshold", params["imbalance_threshold"])
             and observation.get("episode_at")
@@ -126,6 +148,10 @@ def qualifying_action(observation, params):
 def entry_recheck_failures(depth, episode_at, action, params, *, confirm_entry_strength=False):
     if not depth.get("ready"):
         return ["depth_unavailable"]
+    if reclaim.selected(params):
+        if not episode_at or episode_at != depth.get("episode_at"):
+            return ["episode_changed"]
+        return [] if qualifying_action(depth, params) == action else ["reclaim_expired"]
     failures = []
     if not depth.get("episode_at"):
         failures.append("no_qualifying_episode")
@@ -162,12 +188,16 @@ def evaluate(candles, *, strategy_params=None, owner=None, contract_id=None, obs
         payload["hold_reason"] = pause_reason
         return SignalResult("HOLD", "Trading session paused; waiting for the next session to open.",
                             None, None, payload)
+    if reclaim.selected(params) and observation is None:
+        return SignalResult("HOLD", "Waiting for the QQQ reclaim worker", None, None, payload)
     observation = observation if observation is not None else feed.snapshot(owner, contract_id, now=now)
     payload["depth_entry"] = observation
     if not observation.get("ready"):
         return SignalResult("HOLD", observation.get("reason", "Waiting for depth"), None, None, payload)
     action = qualifying_action(observation, params)
     if action == "HOLD":
+        if reclaim.selected(params):
+            return SignalResult("HOLD", "Waiting for a confirmed QQQ wall reclaim", None, None, payload)
         if ("entry_imbalance_threshold" in params and observation.get("episode_at")
                 and observation.get("persistence_seconds", 0) >= params["persistence_seconds"]
                 and abs(observation.get("imbalance", 0)) < params["entry_imbalance_threshold"]):
@@ -190,5 +220,9 @@ def evaluate(candles, *, strategy_params=None, owner=None, contract_id=None, obs
                        fixed_bracket_session=params["fixed_bracket_session"])
     direction = params.get("imbalance_direction", "contrarian")
     payload["imbalance_direction"] = direction
+    if reclaim.selected(params):
+        setup = observation["reclaim"]
+        return SignalResult(action, f"QQQ {setup['strike']:g}{setup['side']} reclaim at {setup['price']:g} · {action}",
+                            at, price, payload)
     return SignalResult(action, f"{direction.capitalize()} {action}: {observation['bid_total']:g} bid / {observation['ask_total']:g} ask contracts",
                         at, price, payload)

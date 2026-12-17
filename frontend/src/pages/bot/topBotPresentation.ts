@@ -16,7 +16,7 @@ export function latestDecision(activity: BotActivity | null) {
 export function decisionIsStale(decision: BotDecision, activity: BotActivity, now: number) {
   const { config } = activity;
   const depthDecision = decision.raw_payload?.depth_entry != null ||
-    (config.strategy_type === "topbot_adaptive" && config.strategy_params?.revision === "dom_contrarian_v1");
+    (config.strategy_type === "topbot_adaptive" && ["dom_contrarian_v1", "qqq_wall_reclaim_v2"].includes(config.strategy_params?.revision ?? ""));
   const end = depthDecision ? Date.parse(decision.created_at)
     : decision.candle_timestamp ? candleEndMs(Date.parse(decision.candle_timestamp), config.timeframe_unit, config.timeframe_unit_number)
     : NaN;

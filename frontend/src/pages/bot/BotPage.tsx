@@ -162,8 +162,9 @@ function TopBotDashboard({ accountId, pending, unavailable, demoMode }: {
       </section>
       <section aria-labelledby="bot-strategy-settings">
         <h2 id="bot-strategy-settings">Strategy settings</h2>
-        {reportAccount != null && monitor.bot?.account_id === reportAccount && monitor.bot.strategy_params?.revision === "dom_contrarian_v1" &&
-          <OrderflowSettings key={monitor.bot.id} bot={monitor.bot} onChanged={monitor.refreshStatus} />}
+        {reportAccount != null && monitor.bot?.account_id === reportAccount &&
+          ["dom_contrarian_v1", "qqq_wall_reclaim_v2"].includes(monitor.bot.strategy_params?.revision ?? "") &&
+          <OrderflowSettings key={`${monitor.bot.id}:${monitor.bot.strategy_params.revision}`} bot={monitor.bot} onChanged={monitor.refreshStatus} />}
         <TopBotStrategyPanel accountId={accountId} bot={monitor.bot} versionLabels={edge.data?.version_labels} demoMode={demoMode || pending || unavailable} />
       </section>
       <section aria-labelledby="bot-evaluation-history">

@@ -116,6 +116,10 @@ def prepare_topbot(
         values["strategy_params"]["practice_auto_resume"] = existing.strategy_params.get("practice_auto_resume") is True
         values["strategy_params"]["daily_entry_limit_enabled"] = existing.strategy_params.get("daily_entry_limit_enabled") is not False
         saved = normalize_params(existing.strategy_params)
+        from . import topbot_reclaim
+        if topbot_reclaim.selected(saved):
+            values["strategy_params"] = saved.copy()
+            values["trading_start_time"] = "09:30"
         if saved.get("auto_roll_mnq"):
             values["strategy_params"]["auto_roll_mnq"] = True
         values["strategy_params"]["exit_mode"] = saved["exit_mode"]

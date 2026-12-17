@@ -14,11 +14,19 @@ from .topbot_audit import record, scope, client_for
 
 def runner_plan(now=None, *, exit_mode="trailing", params=None):
     from .topbot_session import runner_window
+    from . import topbot_reclaim as reclaim
     now = now or datetime.now(timezone.utc)
     if exit_mode not in {"trailing", "fixed"}:
         raise ValueError("Unknown position exit mode")
     _, cutoff = runner_window(now)
-    return {"status": "pending", "deadline": cutoff.isoformat(),
+    timing = {}
+    if reclaim.selected(params):
+        hours = reclaim.equity_window(now)
+        cutoff = min(cutoff, datetime.fromtimestamp(hours[1], timezone.utc)) if hours else now
+        timing = {"hold_seconds": reclaim.HOLD_SECONDS, "session_cutoff": cutoff.isoformat()}
+        # Bound even an unconfirmed entry. Anchor to broker fill on verification.
+        cutoff = min(cutoff, now + timedelta(seconds=reclaim.HOLD_SECONDS))
+    return {"status": "pending", "deadline": cutoff.isoformat(), **timing,
             "prepared_at": now.isoformat(), "attempts": 0, "reconciliation_cycles": 0,
             "runner": {"version": 1, "exit_mode": exit_mode, "take_profit_points": (params or {}).get("take_profit_points", 25) if exit_mode == "fixed" else None,
                        "initial_stop_points": (params or {}).get("initial_stop_points", 25), "activation_points": 25,
@@ -110,6 +118,9 @@ def initialize(entry, plan, client, now):
         runner["reconciliation"] = {"entry_fill_count": len(fills), "reason": "partial_or_mismatched_entry_fills"}
         raise ValueError("Runner requires verified entry fills matching the order quantity.")
     if not math.isfinite(fill["price"]) or fill["price"] <= 0: raise ValueError("Invalid entry fill price")
+    if plan.get("hold_seconds"):
+        deadline = fill["timestamp"] + timedelta(seconds=plan["hold_seconds"])
+        plan["deadline"] = min(deadline, utc(plan["session_cutoff"])).isoformat()
     runner.update(entry_at=fill["timestamp"].isoformat(), entry_price=fill["price"], entry_fees=fill["fees"],
                   side=entry.side, mfe_points=0., mae_points=0., stats_status="open", coverage_complete=False)
     runner.update(entry_order_id=str(entry.provider_order_id), entry_fill_id=fill.get("source_trade_id", fill.get("trade_id", fill.get("id"))),
@@ -440,7 +451,11 @@ def statistics(db, *, user_id, account_id):
     from ..models import BotOrderAttempt
     from .topbot import monitored_topbot
     config = monitored_topbot(db, user_id=user_id, account_id=account_id)
-    depth = feed.snapshot(user_id, config.contract_id) if config else None
+    from . import topbot_reclaim as reclaim
+    if config and reclaim.selected(config.strategy_params):
+        depth = reclaim.snapshot(user_id, account_id, config.contract_id)
+    else:
+        depth = feed.snapshot(user_id, config.contract_id) if config else None
     rows = db.query(BotOrderAttempt).filter(BotOrderAttempt.user_id == user_id,
             BotOrderAttempt.account_id == account_id,
             BotOrderAttempt.raw_request["timeExit"]["runner"]["version"].as_integer() == 1

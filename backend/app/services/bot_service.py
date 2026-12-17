@@ -1073,6 +1073,13 @@ def start_bot_run(
             )
     # Release the partial active-run uniqueness slot before inserting the replacement.
     db.flush()
+    from . import topbot_reclaim
+    previous_reclaim = {}
+    if str(config.strategy_type) == "topbot_adaptive" and topbot_reclaim.selected(config.strategy_params):
+        previous_run = (db.query(BotRun).filter_by(user_id=user_id, account_id=config.account_id,
+                        bot_config_id=config.id, dry_run=resolved_dry_run).order_by(BotRun.id.desc()).first())
+        if previous_run and (previous_run.raw_state or {}).get("wall_reclaim"):
+            previous_reclaim["wall_reclaim"] = previous_run.raw_state["wall_reclaim"]
     run = BotRun(
         user_id=user_id,
         bot_config_id=int(config.id),
@@ -1083,6 +1090,7 @@ def start_bot_run(
         last_heartbeat_at=now,
         raw_state={
             "source": "manual_start",
+            **previous_reclaim,
             "phase": "evaluating",
             "correlation_id": correlation_id,
             "execution_mode": "dry_run" if resolved_dry_run else "live",
@@ -11511,7 +11519,9 @@ def evaluate_risk_gates(
     if dom_strategy and not position_reducing:
         from .topbot_depth import feed, utc
         from .topbot_session import RUNNER_CLOSE, runner_open_time, runner_entry_boundary_reason
-        depth = feed.snapshot(user_id, contract_id, now=depth_check_clock)
+        from . import topbot_reclaim as reclaim
+        depth = (reclaim.snapshot(user_id, config.account_id, contract_id, now=depth_check_clock)
+                 if reclaim.selected(config.strategy_params) else feed.snapshot(user_id, contract_id, now=depth_check_clock))
         now = utc(depth["checked_at"]) if depth.get("checked_at") else depth_check_clock or datetime.now(timezone.utc)
         trading_hours = (config.trading_start_time, config.trading_end_time)
         boundary = runner_entry_boundary_reason(now, symbol=symbol or "MNQ", trading_hours=trading_hours)
@@ -12511,9 +12521,9 @@ def _actionable_candle_timestamp(
     candles: list[ProjectXMarketCandle],
     latest_candle: ProjectXMarketCandle | None,
 ) -> datetime | None:
-    from .topbot_strategy import REVISION
+    from .topbot_strategy import REVISION, reclaim
     payload = getattr(signal, "raw_payload", None) or {}
-    if payload.get("strategy_revision") == REVISION and payload.get("depth_entry", {}).get("episode_at"):
+    if payload.get("strategy_revision") in (REVISION, reclaim.REVISION) and payload.get("depth_entry", {}).get("episode_at"):
         return _as_utc(signal.candle_timestamp) if signal.candle_timestamp is not None else None
     eligible = _closed_candles(candles)
     if signal.candle_timestamp is not None:
@@ -13101,21 +13111,28 @@ def _submit_order_attempt(*, client: ProjectXClient, order_attempt: BotOrderAtte
         evidence = dict(request_payload.get("entryEvidence") or {})
         if decision is not None:
             evidence["recheck"] = (decision.raw_payload or {}).get("depth_recheck")
+        from . import topbot_reclaim as reclaim
+        rules = request_payload["strategySnapshot"]["rules"]["entry"]
+
+        def current_depth():
+            if reclaim.selected(rules):
+                return reclaim.snapshot(order_attempt.user_id, order_attempt.account_id, order_attempt.contract_id)
+            return feed.snapshot(order_attempt.user_id, order_attempt.contract_id)
+
         try:
-            evidence["pre_submit"] = feed.snapshot(order_attempt.user_id, order_attempt.contract_id)
+            evidence["pre_submit"] = current_depth()
         except Exception as exc:
             evidence["pre_submit"] = {"ready": False, "error_type": type(exc).__name__}
         request_payload = {**request_payload, "entryEvidence": evidence}
         order_attempt.raw_request = request_payload
         submission_options["submit_before"] = _as_utc(datetime.fromisoformat(request_payload["timeExit"]["deadline"]))
         def check_at_dispatch():
-            rules = request_payload["strategySnapshot"]["rules"]["entry"]
             params = normalize_params(rules)
-            depth = feed.snapshot(order_attempt.user_id, order_attempt.contract_id)
+            depth = current_depth()
             signal_episode = evidence["signal"]["episode_at"]
             failures = entry_recheck_failures(depth, signal_episode, order_attempt.side, params,
                                              confirm_entry_strength=True)
-            if "entry_imbalance_threshold" in params:
+            if "entry_imbalance_threshold" in params or reclaim.selected(params):
                 # Bind the two researched readings to the submitted plan. The fresh
                 # dispatch read above also catches a weakening book during the audit write.
                 for stage in ("signal", "pre_submit"):
@@ -13652,6 +13669,11 @@ def _strategy_protection_block(
         from .topbot_strategy import CONFIGURED, MESSAGE, selected as dom_selected
         if not CONFIGURED or not dom_selected(config.strategy_params):
             return RiskBlock(code="strategy_not_configured", message=MESSAGE, severity="critical")
+        from . import topbot_reclaim as reclaim
+        if reclaim.selected(config.strategy_params) and (
+                payload.get("strategy_revision") != reclaim.REVISION or not (payload.get("depth_entry") or {}).get("reclaim")
+                or payload.get("exit_mode") != "fixed" or payload.get("effective_order_size") != 1):
+            return RiskBlock(code="dom_signal_invalid", message="A confirmed one-contract wall reclaim is required.")
         if (payload.get("live_routing_allowed") is not True
                 or payload.get("protective_stop_ticks") != config.strategy_params.get("initial_stop_points", 25)*4
                 or (payload.get("exit_mode") == "fixed"

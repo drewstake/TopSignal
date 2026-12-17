@@ -52,14 +52,15 @@ def entry_snapshot(config, *, account, contract, side, quantity, plan, now=None)
                   daily_entry_limit_enabled=config.strategy_params.get("daily_entry_limit_enabled", True))
     parameters = {"rules": rules, "limits": limits, "quantity": float(quantity), "contract": contract}
     params_hash = sha256(canonical(parameters)).hexdigest()
+    cutoff = plan.get("session_cutoff", plan["deadline"])
     return {"schema": "strategy-entry-v1", "experiment_id": EXPERIMENT_ID,
         "strategy_version_id": "dom-"+sha256(canonical({"parameters": parameters, "code": implementation})).hexdigest(),
         "parameter_hash": params_hash, "implementation": implementation, "rules": rules,
         "recorded_at": now.isoformat(), "account_id": account, "environment": "practice_api",
         "execution_mode": config.execution_mode, "contract_id": contract, "side": side, "quantity": float(quantity),
         "initial_risk_points": 25, "initial_risk_usd": 25*2*float(quantity), "risk_limits": limits,
-        "session": trading_day_key(now), "session_cutoff": plan["deadline"],
-        "research_cutoff": min(utc(plan["deadline"]), now+timedelta(minutes=120)).isoformat(),
+        "session": trading_day_key(now), "session_cutoff": cutoff,
+        "research_cutoff": min(utc(cutoff), now+timedelta(minutes=120)).isoformat(),
         "study_protocol": deepcopy(PROTOCOL), "study_model_code": MODEL_CODE}
 
 
@@ -103,6 +104,7 @@ def exit_classification(runner, plan, order_id):
     if close_id is not None and order_id == str(close_id):
         reason = plan.get("runner_exit_reason", "")
         if reason == "session_cutoff": return "session_close", "verified_close_order_id"
+        if reason == "time_limit": return "time_limit", "verified_close_order_id"
         if reason.startswith("daily_"): return "daily_risk_profit_rule", "verified_close_order_id"
         if reason == "trailing_level_crossed": return "trailing_stop", "verified_trailing_close_order_id"
         if reason in {"manual", "manual_external", "external"}: return "manual_external", "verified_manual_external_close_order_id"
