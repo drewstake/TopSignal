@@ -1,3 +1,4 @@
+import asyncio
 import csv
 from datetime import datetime
 import sqlite3
@@ -6,6 +7,7 @@ from time import time
 from typing import Literal
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile
+from fastapi.responses import JSONResponse
 
 from .market_data_routes import market_data_user_id
 from .services.nasdaq_gex_import import CHART, MAX_BYTES, parse_chain
@@ -15,6 +17,37 @@ from .services.probabilistic_shadow import scope_hash
 router = APIRouter(prefix="/api/market-data/nasdaq-gex", tags=["market-data"])
 _imports = BoundedSemaphore(1)
 _reads = BoundedSemaphore(2)
+_chain_reads = BoundedSemaphore(2)
+
+
+@router.get("/terminal")
+async def terminal_chain(contract: str = Query(max_length=40), source: Literal["qqq", "nq"] = "qqq",
+                         scope: str = Query("auto", pattern=r"^(auto|today|next|week|all|\d{4}-\d{2}-\d{2})$"),
+                         user: str = Depends(market_data_user_id)):
+    from .services.qqq_collector import collector
+    from .services.qqq_levels import CONTRACT
+    from .services.terminal_options import qqq_detail, qqq_inputs
+
+    match = CONTRACT.fullmatch(contract)
+    if not match:
+        raise HTTPException(422, "Select a dated MNQ or NQ delivery.")
+    owner, now = scope_hash(str(user)), time()
+    inputs = qqq_inputs(collector, owner, contract, scope, now) if source == "qqq" else None
+
+    def read():
+        if not _chain_reads.acquire(blocking=False):
+            raise HTTPException(429, "Options chain reader is busy.")
+        try:
+            # The native model always uses the corresponding MNQ delivery as its chart basis.
+            result = qqq_detail(*inputs) if inputs else snapshot(
+                store_path(owner), "CON.F.US.MNQ." + match[1], now, scope, terminal=True)
+            return JSONResponse(result, headers={"Cache-Control": "private, no-store"})
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            raise HTTPException(503, "Option chain unavailable.") from exc
+        finally:
+            _chain_reads.release()
+
+    return await asyncio.to_thread(read)
 
 
 @router.get("/qqq")

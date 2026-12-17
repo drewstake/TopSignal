@@ -82,6 +82,7 @@ const WORKSPACE_PAGE_LABELS: ReadonlyArray<readonly [string, string]> = [
   ["/", "Dashboard"],
   ["/trades", "Trades"],
   ["/expenses", "Expenses"],
+  ["/terminal", "Terminal"],
   ["/bot", "Bot"],
   ["/scanner", "Scanner"],
   ["/recorders", "Recorders"],
@@ -91,6 +92,7 @@ const WORKSPACE_PAGE_LABELS: ReadonlyArray<readonly [string, string]> = [
 
 export function AppShell() {
   const location = useLocation();
+  const isTerminal = /^\/terminal\/?$/i.test(location.pathname);
   const navigate = useNavigate();
   const [accounts, setAccounts] = useState<AccountInfo[]>([]);
   const [accountsLoading, setAccountsLoading] = useState(true);
@@ -497,7 +499,7 @@ export function AppShell() {
   }
 
   return (
-    <div className="app-workspace flex min-h-screen flex-col bg-app-bg text-app-text">
+    <div className="app-workspace flex min-h-screen flex-col bg-app-bg text-app-text" data-terminal={isTerminal || undefined}>
       <a
         href="#app-main-content"
         className="sr-only left-3 top-3 z-50 rounded-lg bg-app-surface px-4 py-2 text-sm font-semibold text-app-text shadow-lg focus:not-sr-only focus:fixed focus:outline-none focus:ring-2 focus:ring-app-accent"
@@ -514,6 +516,7 @@ export function AppShell() {
             items={[
               { label: "Dashboard", to: buildAccountAwarePath(location.pathname === "/" ? "/" : "/dashboard", selectedAccountId) },
               { label: "Expenses", to: `/expenses${accountSuffix}` },
+              { label: "Terminal", to: `/terminal${accountSuffix}` },
               { label: "Bot", to: `/bot${accountSuffix}` },
               { label: "Scanner", to: "/scanner" },
               { label: "Recorders", to: `/recorders${accountSuffix}` },
@@ -706,7 +709,7 @@ export function AppShell() {
         ) : null}
         <ScannerAlerts />
         <Suspense fallback={<AppShellRouteFallback />}>
-          {unavailableAccountLink && !["/scanner", "/health"].includes(location.pathname) ? accountsLoading ? <AppShellRouteFallback /> : (
+          {unavailableAccountLink && !isTerminal && !["/scanner", "/health"].includes(location.pathname) ? accountsLoading ? <AppShellRouteFallback /> : (
             <div className="space-y-3 rounded-xl border border-app-warning/40 p-6" role="alert">
               <h1 className="text-lg font-semibold">Account link unavailable</h1>
               <p>{accountsError

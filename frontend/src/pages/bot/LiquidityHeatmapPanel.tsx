@@ -17,6 +17,8 @@ import { HeatmapNavigator } from "./HeatmapNavigator";
 import "./LiquidityHeatmapPanel.css";
 
 interface Props {
+  tradeStream?: typeof streamProjectXMarketTrades;
+  settingsKey?: string;
   clock?: ServerClock;
   store: OrderBookStore;
   contractId: string | null | undefined;
@@ -29,12 +31,12 @@ interface Props {
   historyFetcher?: HistoryFetcher;
 }
 
-export function LiquidityHeatmapPanel({ store, contractId, symbol, tickSize, demoMode = false, accountId = null, historyFetcher, clock }: Props) {
+export function LiquidityHeatmapPanel({ store, contractId, symbol, tickSize, demoMode = false, accountId = null, historyFetcher, clock, tradeStream, settingsKey }: Props) {
   const contract = normalizeOrderBookContractId(contractId);
   const metadata = useHeatmapTickSize(demoMode ? null : contract, tickSize);
   return <HeatmapDisplay key={`${contract}:${metadata.tickSize}:${demoMode}:${accountId}`} store={store} contractId={contract}
     symbol={symbol} tickSize={metadata.tickSize} demoMode={demoMode} accountId={accountId} historyFetcher={historyFetcher}
-    metadataError={metadata.error} retry={metadata.retry} clock={clock} />;
+    metadataError={metadata.error} retry={metadata.retry} clock={clock} tradeStream={tradeStream} settingsKey={settingsKey} />;
 }
 
 interface Settings {
@@ -46,9 +48,9 @@ const SATURATIONS = [10, 25, 50, 100, 250, 500] as const;
 const MIN_SIZES = [1, 2, 5, 10, 25, 50, 100] as const;
 const DEFAULT_SETTINGS: Settings = { saturation: "auto", showTrades: true, minTradeVolume: 1, bubbleScale: 1, profile: true,
   span: 300_000, rangeTicks: 160 };
-function loadSettings(): Settings {
+function loadSettings(key: string): Settings {
   try {
-    const value = JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? "{}") as Partial<Settings>;
+    const value = JSON.parse(localStorage.getItem(key) ?? "{}") as Partial<Settings>;
     return {
       saturation: value.saturation === "auto" || SATURATIONS.includes(value.saturation as never) ? value.saturation! : DEFAULT_SETTINGS.saturation,
       showTrades: typeof value.showTrades === "boolean" ? value.showTrades : DEFAULT_SETTINGS.showTrades,
@@ -60,8 +62,8 @@ function loadSettings(): Settings {
     };
   } catch { return DEFAULT_SETTINGS; }
 }
-function saveSettings(settings: Settings) {
-  try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch { /* Preferences are optional. */ }
+function saveSettings(key: string, settings: Settings) {
+  try { localStorage.setItem(key, JSON.stringify(settings)); } catch { /* Preferences are optional. */ }
 }
 
 const GAP_LABELS: Record<string, string> = {
@@ -126,7 +128,8 @@ function describe(result: InspectResult | null, bubble: BubbleHit | null, tickSi
 
 interface Pin { time: number; tick: number; bubble: BubbleHit | null }
 
-function HeatmapDisplay({ store, contractId, symbol, tickSize, demoMode = false, accountId, historyFetcher, metadataError, retry, clock: sharedClock }: Props & {
+function HeatmapDisplay({ store, contractId, symbol, tickSize, demoMode = false, accountId, historyFetcher, metadataError, retry, clock: sharedClock,
+  tradeStream = streamProjectXMarketTrades, settingsKey = SETTINGS_KEY }: Props & {
   metadataError: string | null; retry: () => void;
 }) {
   const [clock] = useState(() => sharedClock ?? new ServerClock());
@@ -146,8 +149,8 @@ function HeatmapDisplay({ store, contractId, symbol, tickSize, demoMode = false,
   const [live, setLive] = useState<LiquidityView>(() => buffer.view(clock.now()));
   const [trades, setTrades] = useState<TradeBubbleView>(() => tradeBuffer.view(clock.now()));
   const [tradeStatus, setTradeStatus] = useState("Waiting for trade feed");
-  const [settings, setSettingsState] = useState<Settings>(loadSettings);
-  const setSettings = (patch: Partial<Settings>) => setSettingsState(previous => { const next = { ...previous, ...patch }; saveSettings(next); return next; });
+  const [settings, setSettingsState] = useState<Settings>(() => loadSettings(settingsKey));
+  const setSettings = (patch: Partial<Settings>) => setSettingsState(previous => { const next = { ...previous, ...patch }; saveSettings(settingsKey, next); return next; });
   const [viewport, setViewport] = useState<HeatmapViewport>(() => ({ ...defaultViewport(), span: settings.span, rangeTicks: settings.rangeTicks }));
   const [expanded, setExpanded] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -223,7 +226,7 @@ function HeatmapDisplay({ store, contractId, symbol, tickSize, demoMode = false,
   useEffect(() => {
     if (demoMode || !contractId || !tickSize || !pageVisible) return;
     let closed = false;
-    const stop = streamProjectXMarketTrades(contractId, {
+    const stop = tradeStream(contractId, {
       onTrades: batch => {
         if (closed || !clockReadyRef.current()) return;
         tradeBuffer.add(batch, clock.now());
@@ -238,7 +241,7 @@ function HeatmapDisplay({ store, contractId, symbol, tickSize, demoMode = false,
       },
     });
     return () => { closed = true; stop(); tradeBuffer.markGap(clock.now(), "Trade feed paused (page hidden or closed)"); };
-  }, [tradeBuffer, contractId, tickSize, demoMode, pageVisible, clock]);
+  }, [tradeBuffer, contractId, tickSize, demoMode, pageVisible, clock, tradeStream]);
 
   // 2 Hz sampling of the shared book, on the server-aligned clock.
   useEffect(() => {

@@ -179,8 +179,10 @@ class Collector:
         self.observation_warning = False
         self.delivery = None
         self.fresh_scopes = set()
+        # One immutable publication for read-only strike inspection. Never archived.
+        self.display_chain = None
 
-    def publish(self, data):
+    def publish(self, data, chains=None):
         if self.delivery != data["contract"]:
             self.latest.clear()
         self.delivery = data["contract"]
@@ -189,6 +191,7 @@ class Collector:
         # The next build replaces entries on a pool thread. Keep the immutable
         # lists for this publication until the next one is ready for display.
         self.published_leaders = self.intelligence.leaders.copy()
+        self.display_chain = (data, chains, self.intelligence.prior.copy()) if chains else None
         for key in data["scopes"]:
             self.latest[key] = data
         if not data["has_today"]:
@@ -309,7 +312,7 @@ class Collector:
         data.update(available=time.time(), duration=round(time.monotonic()-start, 3),
                     repairs=client.repairs if public else 0, spot_source=self.spot_source,
                     public_front_ms=front_ms)
-        self.publish(data)
+        self.publish(data, chains)
         self.complete += int("all" in data["scopes"])
         if days and days[0] in public:
             self.comparison.submit(data["available"], public[days[0]][0], spot.price, front_ms)

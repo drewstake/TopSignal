@@ -96,6 +96,7 @@ function CandleDetail({ candle }: { candle: FootprintCandle }) {
 }
 
 interface Props {
+  tradeStream?: typeof streamProjectXMarketTrades;
   contract: string;
   intervalMs: number;
   label: string;
@@ -104,7 +105,7 @@ interface Props {
   marketOpen: boolean;
 }
 
-export function FootprintPanel({ contract, intervalMs, label, active, streamsEnabled, marketOpen }: Props) {
+export function FootprintPanel({ contract, intervalMs, label, active, streamsEnabled, marketOpen, tradeStream = streamProjectXMarketTrades }: Props) {
   const book = useMemo(() => new FootprintBook(contract, intervalMs), [contract, intervalMs]);
   const [revision, setRevision] = useState(0);
   const [clockBucket, setClockBucket] = useState(() => book.bucket(Date.now()));
@@ -114,7 +115,7 @@ export function FootprintPanel({ contract, intervalMs, label, active, streamsEna
   useEffect(() => {
     if (!active || !streamsEnabled) return;
     let closed = false;
-    const stop = streamProjectXMarketTrades(contract, {
+    const stop = tradeStream(contract, {
       onTrades: batch => { if (!closed) book.add(batch, Date.now()); },
       onState: state => {
         if (!closed && state.contract_id === contract) {
@@ -133,7 +134,7 @@ export function FootprintPanel({ contract, intervalMs, label, active, streamsEna
       window.clearInterval(refresh);
       book.setState("disconnected", Date.now());
     };
-  }, [book, contract, active, streamsEnabled]);
+  }, [book, contract, active, streamsEnabled, tradeStream]);
 
   // Mutations stay in the book until the next batched paint.
   const candles = useMemo(() => Array.from(book.candles.values()).sort((a, b) => a.start - b.start),
@@ -142,7 +143,8 @@ export function FootprintPanel({ contract, intervalMs, label, active, streamsEna
   if (!active) return null;
   const candle = (pinned !== null && book.candles.get(pinned)) || candles.at(-1);
   const status = !marketOpen ? "Market closed" : !streamsEnabled ? "Collection paused" : statusText[book.state];
-  return <section className="fp-panel" aria-label="MNQ footprint chart">
+  const symbol = contract.includes(".MNQ.") ? "MNQ" : "NQ";
+  return <section className="fp-panel" aria-label={symbol+" footprint chart"}>
     <div className="fp-heading"><div><h3>Footprint <span>{contract} · {label}</span></h3>
       <p>ProjectX-reported buy/sell volume</p></div><span className="fp-status">{status}</span></div>
     {candle ? <div className="fp-layout">
@@ -164,6 +166,6 @@ export function FootprintPanel({ contract, intervalMs, label, active, streamsEna
         </div>
         <CandleDetail key={candle.start} candle={candle} />
       </div>
-    </div> : <div className="fp-empty">{marketOpen ? "Waiting for the first MNQ trade." : "Footprint collection resumes when MNQ reopens."}</div>}
+    </div> : <div className="fp-empty">{marketOpen ? `Waiting for the first ${symbol} trade.` : `Footprint collection resumes when ${symbol} reopens.`}</div>}
   </section>;
 }

@@ -7,6 +7,7 @@ import { ScannerAlerts } from "../pages/scanner/ScannerAlerts";
 
 const ScannerPage = lazy(() => import("../pages/scanner/ScannerPage").then(m => ({ default: m.ScannerPage })));
 const HealthPage = lazy(() => import("../pages/health/HealthPage"));
+const TerminalPage = lazy(() => import("../pages/terminal/TerminalPage"));
 const RecordersPage = lazy(() => import("../pages/recorders/RecordersPage").then(m => ({ default: m.RecordersPage })));
 
 const DashboardPage = lazy(() =>
@@ -60,6 +61,11 @@ export const router = createBrowserRouter([
       {
         path: "expenses",
         element: <ExpensesPage />,
+        errorElement: <RouteErrorPage />,
+      },
+      {
+        path: "terminal",
+        element: <TerminalPage />,
         errorElement: <RouteErrorPage />,
       },
       {

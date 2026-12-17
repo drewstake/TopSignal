@@ -1,8 +1,10 @@
 import { useEffect, useState } from "react";
 import { botsApi, getAuthenticatedCacheScope } from "../../lib/api";
 import { BOT_CHART_INITIAL_BARS, type BotChartMarket } from "./botChartData";
+import type { ProjectXContract } from "../../lib/types";
 
-export function useProjectXChartConnection(enabled: boolean, retry = 0) {
+export function useProjectXChartConnection(enabled: boolean, retry = 0, includeNq = false) {
+  const [deliveries, setDeliveries] = useState<ProjectXContract[]>([]);
   const [connection, setConnection] = useState<{ market: BotChartMarket; scope: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -17,24 +19,28 @@ export function useProjectXChartConnection(enabled: boolean, retry = 0) {
     void Promise.all([
       getAuthenticatedCacheScope(),
       botsApi.searchContracts({ searchText: "MNQ", live: false }, { signal: controller.signal }),
-    ]).then(([scope, contracts]) => {
+      includeNq ? botsApi.searchContracts({ searchText: "NQ", live: false }, { signal: controller.signal }).catch(() => []) : [],
+    ]).then(([scope, contracts, extra]) => {
       if (controller.signal.aborted) return;
-      const contract = contracts.find(row => row.active_contract === true && (
+      const available = includeNq ? [...new Map([...contracts, ...extra]
+        .filter(c => /^CON\.F\.US\.[EM]?NQ\.[HMUZ]\d{2}$/.test(c.id)).map(c => [c.id, c])).values()] : [];
+      const contract = (includeNq ? available : contracts).find(row => row.active_contract === true && (
         row.symbol_id?.split(".").at(-1)?.toUpperCase() === "MNQ"
         || /^MNQ(?:[FGHJKMNQUVXZ]\d+)?$/i.test(row.name)
-      ));
-      if (!contracts.length) {
+      )) ?? available.find(row => row.active_contract);
+      if (!contracts.length && !available.length) {
         throw new Error("ProjectX returned no MNQ contracts for the configured connection.");
       }
       if (!contract) {
         throw new Error("ProjectX returned contracts, but no active MNQ contract is available.");
       }
       setError(null);
+      if (includeNq) setDeliveries(available);
       setConnection({
         scope,
         market: {
           contract_id: contract.id,
-          symbol: contract.symbol_id ?? "MNQ",
+          symbol: contract.symbol_id ?? (includeNq ? contract.name : "MNQ"),
           tick_size: contract.tick_size,
           timeframe_unit: "minute",
           timeframe_unit_number: 5,
@@ -50,7 +56,7 @@ export function useProjectXChartConnection(enabled: boolean, retry = 0) {
       controller.abort();
       window.clearTimeout(timeout);
     };
-  }, [enabled, retry]);
+  }, [enabled, retry, includeNq]);
 
-  return { connection, error };
+  return { connection, error, deliveries };
 }

@@ -2,6 +2,7 @@ export const BOT_CHART_BUY_COLOR = "rgb(34,197,94)";
 export const BOT_CHART_SELL_COLOR = "rgb(244,63,94)";
 
 export interface BotChartThemeColors {
+  background: string;
   accent: string;
   secondary: string;
   positive: string;
@@ -23,6 +24,7 @@ export function readBotChartThemeColors(): BotChartThemeColors {
     return alpha === 1 ? `rgb(${channels.join(",")})` : `rgba(${channels.join(",")},${alpha})`;
   };
   return {
+    background: color("--theme-bg", "rgb(11,16,19)"),
     accent: color("--theme-accent", "rgb(34,211,238)"),
     secondary: color("--theme-accent-secondary", "rgb(244,114,182)"),
     positive: color("--theme-positive", "rgb(34,197,94)"),

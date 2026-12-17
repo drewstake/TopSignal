@@ -45,6 +45,20 @@ def chain(rows, **overrides):
                                         stage="preliminary", now=ENTRY), **overrides)), raw
 
 
+def test_terminal_expiration_scopes_preserve_native_pricing():
+    data, _ = chain([series(), series(right="P", expiry_at="2026-12-09T21:00:00Z")])
+    regular = levels(data, "NQZ26", ENTRY, "all")
+    result = levels(data, "NQZ26", ENTRY, "auto", terminal=True)
+    assert result["major"] == regular["major"] and result["flips"] == regular["flips"]
+    assert "series" not in regular
+    assert result["dates"] == ["2026-12-08", "2026-12-09"]
+    assert result["series"] == levels(data, "NQZ26", ENTRY, "week", terminal=True)["series"]
+    for scope in ("next", "2026-12-09"):
+        one = levels(data, "NQZ26", ENTRY, scope, terminal=True)
+        assert [row["side"] for row in one["series"]] == ["P"]
+        assert one["series"][0]["exposure"] == regular["major"][0]["put"]
+
+
 def test_gamma_and_usd_multiplier_against_integrated_lognormal_payoff():
     # Independent numerical expectation and central second difference. No Black formula.
     def reference(f, k, t, vol):

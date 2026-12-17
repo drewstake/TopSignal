@@ -70,9 +70,10 @@ describe("AppShell compact mode", () => {
   it("keeps only the supported workspace tabs in navigation", async () => {
     renderAppShell("/?account=10");
     await screen.findByRole("link", { name: "Bot" });
-    for (const name of ["Dashboard", "Expenses", "Bot", "Scanner", "Recorders", "Health", "Appearance"]) {
-      expect(screen.getByRole("link", { name })).toBeTruthy();
-    }
+    const links = screen.getByRole("navigation").querySelectorAll("a");
+    expect([...links].map(link => link.textContent)).toEqual(
+      ["Dashboard", "Expenses", "Terminal", "Bot", "Scanner", "Recorders", "Health", "Appearance"]);
+    expect(links[2].getAttribute("href")).toBe("/terminal?account=10");
     for (const name of ["Accounts", "Trades", "Backtesting", "Simulation", "Logs", "Order book history", "Liquidity research", "Event study"]) {
       expect(screen.queryByRole("link", { name })).toBeNull();
     }

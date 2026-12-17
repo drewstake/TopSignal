@@ -1,0 +1,75 @@
+"""Ephemeral chain drill-down. No upstream requests, recording or bot state changes."""
+from datetime import date, datetime
+
+from .qqq_intelligence import Intelligence
+from .qqq_levels import CONTRACT, MULTIPLIER, TRADING_TZ, calculate, expirations, mapped, trading
+
+
+def qqq_inputs(collector, owner, contract, scope, now):
+    """Capture a consistent publication on the collector's event loop."""
+    custom = scope == "next" or scope[:1].isdigit()
+    view = collector.view(owner, contract, "nearest" if custom else scope, now)
+    display = collector.display_chain
+    if owner != collector.owner or not display or CONTRACT.fullmatch(display[0]["contract"])[1] != CONTRACT.fullmatch(contract)[1]:
+        if custom:
+            return dict(view, snapshot=None, status="unavailable", scope=scope,
+                        reason="Individual expirations require an active chain sweep"), None
+        return view, None
+    data, chains, prior = display
+    dates = expirations(chains, data["valued"])["all"]
+    view["dates"] = [day.isoformat() for day in dates]
+    if custom:
+        today = datetime.fromtimestamp(data["valued"], TRADING_TZ).date()
+        selected = next((d for d in dates if d > today), None) if scope == "next" else next(
+            (d for d in dates if d.isoformat() == scope), None)
+        if selected is not None:
+            for key, result in data["scopes"].items():
+                if result["expirations"] == [selected.isoformat()]:
+                    view = dict(collector.view(owner, contract, key, now), dates=view["dates"])
+                    break
+            else:
+                # Evaluate only this expiry, in isolation from the collector's running history.
+                anchor = collector.view(owner, contract, next(iter(data["scopes"])), now)
+                return dict(anchor, dates=view["dates"], scope=scope), (data, chains, prior, (selected,), collector.problem)
+        else:
+            return dict(view, snapshot=None, status="unavailable", scope=scope,
+                        reason="No complete sweep for this expiration"), None
+    snap = view["snapshot"]
+    if not snap or snap["available"] != data["available"]:
+        return view, None
+    return view, (data, chains, prior, tuple(map(date.fromisoformat, snap["expirations"])), None)
+
+
+def qqq_detail(view, inputs):
+    if not inputs:
+        return view
+    data, chains, prior, days, problem = inputs
+    at = data["valued"]
+    observation = prior.get(days)
+    if view["scope"] == "next" or view["scope"][:1].isdigit():
+        model = Intelligence()
+        try:
+            result = calculate(chains, days, data["qqq"], data["ratio"], at, model)
+        except ValueError:
+            return dict(view, snapshot=None, status="unavailable", reason="Incomplete two-sided gamma for this expiry")
+        if "flow" in result:
+            result["flow"]["leaders"] = model.leaders[days][1]
+        observation = model.prior.get(days)
+        expires = min(data["qqq_at"]+20, data["future_at"]+20, result["oldest"]+30, view["close"])
+        now = view["server_time"]
+        status = "closed" if not trading(now) else (
+            "stale" if problem or not data["available"] <= now < expires else "live")
+        view.update(snapshot={**{k: v for k, v in data.items() if k != "scopes"}, **result},
+                    status=status, expires=expires, reason=problem if status == "stale" else None)
+    # Only the exact validated model inputs may be joined to a summary.
+    if not observation or observation[0] != at:
+        return view
+    view["series"] = [
+        dict(side=r.side, strike=r.strike, price=mapped(r.strike, data["ratio"]), expiry=r.day.isoformat(),
+             oi=r.oi, volume=r.volume, iv=r.iv, source=r.source, quoted=r.quoted,
+             gamma=r.gamma, delta=r.delta, theta=r.theta, vega=r.vega, rho=r.rho,
+             bid=r.bid, ask=r.ask, last=r.last,
+             exposure=r.gamma * r.oi * MULTIPLIER * data["qqq"]**2 * .01)
+        for r in observation[3].values()
+    ]
+    return view

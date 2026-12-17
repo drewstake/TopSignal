@@ -184,9 +184,9 @@ class DailyWalls:
             return None
 
 
-def snapshot(path, contract, cutoff, scope="all", mode="auto", reconstruct=False, inspect_price=None):
+def snapshot(path, contract, cutoff, scope="all", mode="auto", reconstruct=False, inspect_price=None, *, terminal=False):
     match = CHART.fullmatch(contract)
-    if not match or scope not in {"all","today"} or mode not in {"auto","daily","intraday","live"}:
+    if not match or (not terminal and scope not in {"all","today"}) or mode not in {"auto","daily","intraday","live"}:
         raise ValueError("Select a dated MNQ delivery, expiry scope and pricing mode")
     empty = dict(as_of=cutoff, contract=contract, mode="unavailable", source=None, major=[], flips=[],
                  model=MODEL, unit=UNIT, assumption=ASSUMPTION)
@@ -212,11 +212,11 @@ def snapshot(path, contract, cutoff, scope="all", mode="auto", reconstruct=False
         mark = None
     if mode == "intraday" and not mark:
         return dict(empty, source=chain["source"], reason="No fresh recorded MNQ mark at this time.")
-    result = levels(chain, "NQ"+match[1], cutoff, scope, mark, inspect_price)
+    result = levels(chain, "NQ"+match[1], cutoff, scope, mark, inspect_price, terminal=terminal)
     pricing_mode = "live" if row["kind"] == "quotes" else "intraday" if mark else "daily"
     if pricing_mode == "live" and mode == "auto" and (not result["coverage"]["included"] or not daily_reference
                                                       or cutoff-daily_reference[1] > QUOTE_MAX_AGE):
-        return snapshot(path, contract, cutoff, scope, "daily", reconstruct, inspect_price)
+        return snapshot(path, contract, cutoff, scope, "daily", reconstruct, inspect_price, terminal=terminal)
     return dict(result, as_of=cutoff, contract=contract, mode=pricing_mode, source=chain["source"],
                 id=chain["id"], raw_sha256=chain["raw_sha256"], trade_date=chain["trade_date"],
                 stage=chain["stage"], received=row["received"], published=row["published"], proof=row["reference"],

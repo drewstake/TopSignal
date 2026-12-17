@@ -6,7 +6,7 @@ interface Level {
   price: number; distance: number; rank: number; call: number; put: number; gross: number; signed: number;
   expirations: [number, number][]; strikes: [string,number][];
 }
-interface Snapshot {
+export interface Snapshot {
   as_of: number; source: string | null; reason?: string; mode: string; id: string; model: string; assumption: string; unit: string;
   trade_date: string; received: number; published: number | null; valued_at: number; stage: string; session: string;
   reference: number | null; mark: {market_at: number; price: number} | null; time_precision: string;

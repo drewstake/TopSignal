@@ -1,6 +1,7 @@
 import type { SVGProps } from "react";
 
 const paths = {
+  terminal: "M5 4v4m0 9v3M3 8h4v9H3z M12 2v3m0 9v5M10 5h4v9h-4z M19 7v4m0 7v4M17 11h4v7h-4z",
   dashboard: "M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z",
   accounts: "M4 7h16v13H4z M7 7V4h10v3 M4 11h16 M15 15h2",
   trades: "M4 7h15m-4-4 4 4-4 4 M20 17H5m4-4-4 4 4 4",

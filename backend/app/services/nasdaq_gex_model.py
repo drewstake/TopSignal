@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from math import exp, log, pi, sqrt
 
 import numpy as np
@@ -101,13 +101,22 @@ def _crossings(price, strikes, basis, widths, weights):
     return roots, [lo, hi]
 
 
-def levels(chain, delivery, cutoff, scope, mark=None, inspect_price=None, *, primary_only=False):
+def levels(chain, delivery, cutoff, scope, mark=None, inspect_price=None, *, primary_only=False, terminal=False):
     """Rank gross concentrations using only one selected revision and one recorded mark."""
     if chain["model"] != MODEL:
         raise ValueError("Unsupported archived model version")
     micro = chain.get("micro_forwards", {}).get(delivery)
     reference = micro or chain["forwards"].get(delivery)
     session = trading_day_date(datetime.fromtimestamp(cutoff, timezone.utc)).isoformat()
+    extra = {}
+    if terminal:
+        dates = sorted({r["expiry_day"] for r in chain["rows"] if r["expiry"] and r["expiry"] > cutoff})
+        if scope == "next":
+            scope = next((d for d in dates if d > session), "none")
+        if scope == "auto":
+            scope = "all"
+        end = (date.fromisoformat(session) + timedelta(days=7)).isoformat()
+        extra = dict(dates=dates, series=[], scope=scope)
     exclusions = Counter()
     groups = defaultdict(lambda: dict(call=0., put=0., expirations=defaultdict(float), strikes=set()))
     expiry_totals = defaultdict(lambda: [0., 0.])
@@ -119,6 +128,12 @@ def levels(chain, delivery, cutoff, scope, mark=None, inspect_price=None, *, pri
     for raw in chain["rows"]:
         if scope == "today" and raw["expiry_day"] != session:
             continue
+        if terminal and scope not in {"all", "today"}:
+            if scope == "week":
+                if not raw["expiry_day"] or not session <= raw["expiry_day"] <= end:
+                    continue
+            elif raw["expiry_day"] != scope:
+                continue
         row = Series(**raw)
         in_scope += 1
         forward = chain["forwards"].get(row.delivery)
@@ -152,12 +167,18 @@ def levels(chain, delivery, cutoff, scope, mark=None, inspect_price=None, *, pri
             oi_times.append(row.oi_at)
         vol_times.append(row.vol_at)
         vol_sources[row.vol_source] += 1
-        if not row.oi:
+        if not row.oi and not terminal:
             continue
         width = row.iv * sqrt((row.expiry - clock) / YEAR)
         d1 = log(f / row.strike) / width + width / 2
         weight = row.oi * row.multiplier * .01
         dollars = exp(-.5 * d1 * d1) / SQRT_2PI * f / width * weight
+        if terminal:
+            extra["series"].append(dict(side=row.right, price=round(row.strike + basis, 6),
+                                        strike=row.strike, expiry=row.expiry_day, delivery=row.delivery,
+                                        oi=row.oi, iv=row.iv, exposure=dollars))
+            if not row.oi:
+                continue
         kernels.append((row.strike, basis, width, weight if row.right == "C" else -weight))
         if dollars > 0:
             mapped = round(row.strike + basis, 6)
@@ -194,7 +215,7 @@ def levels(chain, delivery, cutoff, scope, mark=None, inspect_price=None, *, pri
     roots, bounds = [], None
     if price and kernels:
         roots, bounds = _crossings(price, *np.asarray(kernels).T)
-    return dict(model=MODEL, unit=UNIT, assumption=ASSUMPTION, session=session, reference=price,
+    return dict(**extra, model=MODEL, unit=UNIT, assumption=ASSUMPTION, session=session, reference=price,
                 daily_reference=reference, basis_method=("synchronized MNQ quote" if micro else "same-delivery NQ/MNQ point parity"),
                 major=major, ranked_above=[r for r in ranked if r["distance"]>0][:10],
                 ranked_below=[r for r in ranked if r["distance"]<0][:10], flips=roots, flip_range=bounds,

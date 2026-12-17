@@ -64,6 +64,11 @@ export const age = (seconds: number) => {
 };
 
 export interface QqqLine {
+  id?: string;
+  selected?: boolean;
+  width?: number;
+  band?: boolean;
+  freshness?: string;
   source?: string;
   label: string; price: number; color: string; secondary: boolean; dashed: boolean; muted: boolean;
   detail: string[]; quoted: number; clockOffset: number;
@@ -144,6 +149,12 @@ export function layout(lines: QqqLine[], coordinate: (price: number) => number |
 // Price coordinates are obtained on each pane draw. No data series or autoscale
 // contribution, and the canvas never takes pointer capture from chart tools.
 export class QqqOverlay implements ISeriesPrimitive {
+  onSelect?: (line: QqqLine) => void;
+  profile: { price: number; fraction: number; poc: boolean }[] = [];
+  reference: number | null = null;
+  setReference(price: number | null) { this.reference = price; }
+  setProfile(profile: QqqOverlay["profile"]) { this.profile = profile; }
+  setSelect(fn?: (line: QqqLine) => void) { this.onSelect = fn; }
   private api?: SeriesAttachedParameter;
   private lines: QqqLine[] = [];
   private placements: Placement[] = [];
@@ -151,12 +162,20 @@ export class QqqOverlay implements ISeriesPrimitive {
   private width = 0;
   private labels = new Map<QqqLine, number>();
 
-  private crosshair = ({point, paneIndex}: MouseEventParams<Time>) => {
+  private hit = ({point, paneIndex}: MouseEventParams<Time>) => {
     const items = point && !paneIndex ? this.placements : [];
     const item = point && (items.find(p => p.labelY !== null && point.x > (this.labels.get(p.line) ?? this.width) &&
       Math.abs(point.y-p.labelY) <= 10) ?? items.find(p => Math.abs(point.y-p.y) <= 5));
-    if (item?.line !== this.hover) {
-      this.hover = item?.line;
+    return item?.line;
+  };
+  private click = (param: MouseEventParams<Time>) => {
+    const line = this.hit(param);
+    if (line) this.onSelect?.(line);
+  };
+  private crosshair = (param: MouseEventParams<Time>) => {
+    const line = this.hit(param);
+    if (line !== this.hover) {
+      this.hover = line;
       this.api?.requestUpdate();
     }
   };
@@ -164,9 +183,11 @@ export class QqqOverlay implements ISeriesPrimitive {
   attached(api: SeriesAttachedParameter) {
     this.api = api;
     api.chart.subscribeCrosshairMove(this.crosshair);
+    api.chart.subscribeClick?.(this.click);
   }
   detached() {
     this.api?.chart.unsubscribeCrosshairMove(this.crosshair);
+    this.api?.chart.unsubscribeClick?.(this.click);
     this.api = undefined;
   }
   update(lines: QqqLine[]) {
@@ -180,9 +201,20 @@ export class QqqOverlay implements ISeriesPrimitive {
     draw: target => target.useMediaCoordinateSpace(({context: ctx, mediaSize: {width, height}}) => {
       this.width = width;
       this.placements = [];
-      if (!this.api || !this.lines.length) return;
+      if (!this.api || (!this.lines.length && !this.profile.length)) return;
       const {series} = this.api;
       const y = (p: number) => series.priceToCoordinate(p);
+      const band = this.lines.filter(l => l.band).map(l => y(l.price));
+      if (band.length === 2 && band[0] != null && band[1] != null) {
+        ctx.fillStyle = "rgba(115,171,245,.085)";
+        ctx.fillRect(0, band[0], width, band[1]-band[0]);
+      }
+      for (const bin of this.profile) {
+        const top = y(bin.price + .125), bottom = y(bin.price - .125);
+        if (top == null || bottom == null || top > height || bottom < 0) continue;
+        ctx.fillStyle = bin.poc ? "rgba(243,189,95,.85)" : "rgba(111,172,236,.35)";
+        ctx.fillRect(0, top, bin.fraction * width * .14, Math.max(bin.poc ? 2 : 1, bottom-top));
+      }
       const reserved = series.priceLines().flatMap(l => {
         const opts = l.options();
         const v = y(opts.price);
@@ -192,9 +224,9 @@ export class QqqOverlay implements ISeriesPrimitive {
       const painted = new Set<number>();
       for (const {line, y} of [...this.placements].reverse()) {
         ctx.beginPath();
-        ctx.globalAlpha = (line.secondary ? .52 : .85) * (line.muted ? .55 : 1);
+        ctx.globalAlpha = line.selected ? 1 : (line.secondary ? .52 : .85) * (line.muted ? .55 : 1);
         ctx.strokeStyle = line.color;
-        ctx.lineWidth = line.secondary ? 1 : 1.65;
+        ctx.lineWidth = line.selected ? 3 : line.width ?? (line.secondary ? 1 : 1.65);
         // Two sides can legitimately peak at the very same strike. Reveal
         // both colors without shifting either line off the actual tick.
         const shared = painted.has(line.price);
@@ -226,27 +258,30 @@ export class QqqOverlay implements ISeriesPrimitive {
         ctx.strokeStyle = line.color;
         ctx.lineWidth = 1;
         ctx.stroke();
-        ctx.fillStyle = "#101920";
+        ctx.fillStyle = line.selected ? line.color : "#101920";
         ctx.beginPath();
         ctx.roundRect(left, labelY-9, right-left, 18, 4);
         ctx.fill();
         ctx.stroke();
-        ctx.fillStyle = line.color;
+        ctx.fillStyle = line.selected ? "#101920" : line.color;
         ctx.fillText(text, left+8, labelY+.5);
       }
       const hovered = this.placements.find(p => p.line === this.hover);
       if (!hovered) return;
       const {line, y} = hovered;
-      const rows = [line.label+"   "+price(line.price), ...line.detail,
-        (line.source ?? "QQQ")+"  ·  quote age " + age(Date.now()/1000+line.clockOffset-line.quoted)];
+      const distance = this.reference === null ? "" : "   " + (line.price >= this.reference ? "+" : "") +
+        (line.price-this.reference).toFixed(2)+" pts";
+      const rows = [line.label+"   "+price(line.price)+distance, ...line.detail,
+        (line.source ?? "QQQ")+"  ·  "+(line.freshness ?? "quote age ") + age(Date.now()/1000+line.clockOffset-line.quoted)];
       const x = 12;
-      const top = y > height/2 ? 28 : height-110;
-      const w = Math.min(width-x-6, 278);
+      const size = rows.length*18+10;
+      const top = y > height/2 ? 28 : Math.max(0,height-size-10);
+      const w = Math.min(width-x-6, line.id ? 345 : 278);
       ctx.globalAlpha = .98;
       ctx.fillStyle = "#0b141c";
       ctx.strokeStyle = line.color;
       ctx.beginPath();
-      ctx.roundRect(x, top, w, 100, 7);
+      ctx.roundRect(x, top, w, size, 7);
       ctx.fill();
       ctx.stroke();
       rows.forEach((row, i) => {

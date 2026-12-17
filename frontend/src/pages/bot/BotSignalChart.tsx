@@ -267,7 +267,22 @@ interface ChartHandles {
   markers: ISeriesMarkersPluginApi<Time>;
 }
 
+export interface ChartWorkspace {
+  frame: BotChartTimeframeId;
+  changeFrame: (frame: BotChartTimeframeId) => void;
+  volume: boolean;
+  vwap: boolean;
+  averages: boolean;
+  ema: boolean;
+  fast: number;
+  slow: number;
+  toolbar: React.ReactNode;
+  connect: (chart: IChartApi, series: ISeriesApi<"Candlestick">, overlay: QqqOverlay) => () => void;
+  quote: (price: number | null, status: ReturnType<typeof resolvePriceFeedStatus>, warning?: string) => void;
+}
+
 interface BotSignalChartProps {
+  workspace?: ChartWorkspace;
   /** Monitoring view: candles, volume and recorded executions; no manual TA tools. */
   monitorOnly?: boolean;
   /** Latest decision confirmed by the live monitor for the running bot. */
@@ -349,7 +364,10 @@ interface LiquidityDragState {
 
 // Every chart, including the MNQ monitor, reads its exact contract's history
 // from ProjectX. The retired Databento archive is not a chart dependency.
-export function BotSignalChart({ monitorOnly = false, monitorDecision, bot: savedBot, market, demoMode = false, authenticatedCacheScope, activity, lastEvaluation, refreshToken, onMarketData }: BotSignalChartProps) {
+export function BotSignalChart({ workspace, monitorOnly = false, monitorDecision, bot: savedBot, market, demoMode = false, authenticatedCacheScope, activity, lastEvaluation, refreshToken, onMarketData }: BotSignalChartProps) {
+  const embedded = Boolean(workspace);
+  const connectWorkspace = workspace?.connect;
+  const publishQuote = workspace?.quote;
   const pageVisible = usePageVisibility();
   // Streams survive brief tab switches; polling still pauses immediately.
   const streamsEnabled = useStreamVisibility();
@@ -442,7 +460,7 @@ export function BotSignalChart({ monitorOnly = false, monitorDecision, bot: save
   const [lastLoadedAt, setLastLoadedAt] = useState<Date | null>(null);
   const [freshnessTick, setFreshnessTick] = useState(0);
   const [liquidityPriceOverrides, setLiquidityPriceOverrides] = useState<LiquidityPriceOverrides>({});
-  const [visibleChartLayers, setVisibleChartLayers] = useState<Record<ChartLayerId, boolean>>({
+  const [chartLayers, setVisibleChartLayers] = useState<Record<ChartLayerId, boolean>>({
     fastSma: !monitorOnly,
     slowSma: !monitorOnly,
     vwap: !monitorOnly,
@@ -452,6 +470,10 @@ export function BotSignalChart({ monitorOnly = false, monitorDecision, bot: save
     buyLiquidity: !monitorOnly,
     sellLiquidity: !monitorOnly,
   });
+  const visibleChartLayers = workspace ? {
+    ...chartLayers, buyLiquidity: false, sellLiquidity: false,
+    fastSma: workspace.averages, slowSma: workspace.averages, vwap: workspace.vwap, volume: workspace.volume,
+  } : chartLayers;
   const [drawingTool, setDrawingTool] = useState<DrawingTool>("cursor");
   const [drawings, setDrawings] = useState<DrawingShape[]>([]);
   const [hydratedDrawingScopeKey, setHydratedDrawingScopeKey] = useState<string | null>(null);
@@ -466,8 +488,8 @@ export function BotSignalChart({ monitorOnly = false, monitorDecision, bot: save
     key: buildBotTimeframeSelectionKey(bot),
     id: defaultChartTimeframeIdForBot(bot),
   }));
-  const selectedTimeframeId =
-    timeframeSelection.key === botTimeframeSelectionKey ? timeframeSelection.id : defaultChartTimeframeIdForBot(bot);
+  const selectedTimeframeId = workspace?.frame ??
+    (timeframeSelection.key === botTimeframeSelectionKey ? timeframeSelection.id : defaultChartTimeframeIdForBot(bot));
   const chartTimeframe = BOT_CHART_TIMEFRAMES.find((option) => option.id === selectedTimeframeId) ?? BOT_CHART_TIMEFRAMES[0];
   const chartConfig = useMemo<BotChartMarket | null>(() => {
     if (!bot) {
@@ -536,7 +558,8 @@ export function BotSignalChart({ monitorOnly = false, monitorDecision, bot: save
     const cutoffMs = chartNow(demoMode).getTime();
     return buildCandlestickData(marketDataMatchesContext ? candles.filter((candle) => isConfirmedClosedCandle(candle, cutoffMs)) : []);
   }, [candles, demoMode, marketDataMatchesContext]);
-  const indicators = resolveBotChartIndicators(bot);
+  const indicators = workspace ? { ...resolveBotChartIndicators(bot), ema: workspace.ema, showAverages: workspace.averages,
+    fastPeriod: workspace.fast, slowPeriod: workspace.slow } : resolveBotChartIndicators(bot);
   const usesEmaLayers = indicators.ema;
   const showAverageLayers = indicators.showAverages;
   const fastAverage = useMemo(
@@ -552,8 +575,8 @@ export function BotSignalChart({ monitorOnly = false, monitorDecision, bot: save
   // Liquidity detection is quadratic in the worst case; recent swings are what
   // matter, so cap the scan even when deep history has been paged in.
   const liquidityLevels = useMemo(
-    () => buildMarketLevels(closedChartCandles).liquidity,
-    [closedChartCandles],
+    () => embedded ? [] : buildMarketLevels(closedChartCandles).liquidity,
+    [closedChartCandles, embedded],
   );
   const displayedLiquidityLevels = useMemo(
     () =>
@@ -697,7 +720,9 @@ export function BotSignalChart({ monitorOnly = false, monitorDecision, bot: save
   const liquidityDragContextKey = chartViewportKey;
   const drawingStorageScope = useMemo<BotDrawingStorageScope | null>(
     () =>
-      !monitorOnly && savedBot && authenticatedCacheScope
+      embedded && bot && authenticatedCacheScope
+        ? { userScope: "terminal:"+authenticatedCacheScope, botId: 0, contractId: bot.contract_id, timeframe: selectedTimeframeId }
+        : !monitorOnly && savedBot && authenticatedCacheScope
         ? {
             userScope: authenticatedCacheScope,
             botId: savedBot.id,
@@ -705,7 +730,7 @@ export function BotSignalChart({ monitorOnly = false, monitorDecision, bot: save
             timeframe: selectedTimeframeId,
           }
         : null,
-    [authenticatedCacheScope, monitorOnly, savedBot, selectedTimeframeId],
+    [authenticatedCacheScope, monitorOnly, savedBot, selectedTimeframeId, embedded, bot],
   );
   const drawingStorageScopeKey = drawingStorageScope ? buildBotDrawingStorageKey(drawingStorageScope) : null;
   const chartViewportKeyRef = useRef(chartViewportKey);
@@ -1864,6 +1889,7 @@ export function BotSignalChart({ monitorOnly = false, monitorDecision, bot: save
     candleSeries.attachPrimitive(optionsOverlay);
     optionsOverlayRef.current = optionsOverlay;
     chartHandlesRef.current = { chart, candleSeries, volumeSeries, fastSeries, slowSeries, vwapSeries, markers };
+    const disconnectWorkspace = connectWorkspace?.(chart, candleSeries, optionsOverlay);
     const handleThemeChange = () => {
       const nextTheme = readBotChartThemeColors();
       setChartThemeColors(nextTheme);
@@ -1934,7 +1960,9 @@ export function BotSignalChart({ monitorOnly = false, monitorDecision, bot: save
         });
         appScale = nextScale;
       }
-      chart.resize(Math.max(container.clientWidth, 1), Math.max(container.clientHeight, 240 * appScale));
+      if (!embedded || (container.clientWidth && container.clientHeight)) {
+        chart.resize(Math.max(container.clientWidth, 1), Math.max(container.clientHeight, (embedded ? 100 : 240) * appScale));
+      }
       requestDrawingOverlayUpdate();
     };
     resize();
@@ -2589,6 +2617,7 @@ export function BotSignalChart({ monitorOnly = false, monitorDecision, bot: save
       if (editState) {
         releaseChartPointerCapture(container, editState.pointerId);
       }
+      disconnectWorkspace?.();
       candleSeries.detachPrimitive(optionsOverlay);
       optionsOverlayRef.current = null;
       markers.detach();
@@ -2609,7 +2638,7 @@ export function BotSignalChart({ monitorOnly = false, monitorDecision, bot: save
       lastDrawingPanePointRef.current = null;
       hoveredCandleTimeRef.current = null;
     };
-  }, []);
+  }, [connectWorkspace, embedded]);
 
   useEffect(() => {
     const handles = chartHandlesRef.current;
@@ -2832,13 +2861,15 @@ export function BotSignalChart({ monitorOnly = false, monitorDecision, bot: save
       pendingViewportRestoreRef.current = null;
       handles.chart.timeScale().setVisibleRange(timeframeViewport.range);
       timeframeViewportRef.current = null;
+    } else if (embedded) {
+      handles.chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, closedChartCandles.length - 125), to: closedChartCandles.length + 20 });
     } else if (monitorOnly) {
       handles.chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, closedChartCandles.length - 100), to: closedChartCandles.length + 3 });
     } else {
       handles.chart.timeScale().fitContent();
     }
     fittedViewportRef.current = { key: chartViewportKey, candleCount: closedChartCandles.length };
-  }, [bot, chartViewportKey, closedChartCandles.length, historyViewportReadyKey, monitorOnly]);
+  }, [bot, chartViewportKey, closedChartCandles.length, historyViewportReadyKey, monitorOnly, embedded]);
 
   useEffect(() => {
     const handles = chartHandlesRef.current;
@@ -2856,14 +2887,14 @@ export function BotSignalChart({ monitorOnly = false, monitorDecision, bot: save
 
     const priceLineOptions = {
       price: livePrice,
-      color: livePriceIsStale ? "rgb(245,158,11)" : "rgb(56,189,248)",
+      color: livePriceIsStale ? "rgb(245,158,11)" : embedded ? chartThemeColors.label : "rgb(56,189,248)",
       lineWidth: 2 as const,
       lineStyle: LineStyle.Dashed,
-      lineVisible: false,
+      lineVisible: embedded,
       axisLabelVisible: true,
       title: feedStatus.pricePrefix,
-      axisLabelColor: livePriceIsStale ? "rgb(217,119,6)" : "rgb(8,145,178)",
-      axisLabelTextColor: "rgb(240,249,255)",
+      axisLabelColor: livePriceIsStale ? "rgb(217,119,6)" : embedded ? chartThemeColors.label : "rgb(8,145,178)",
+      axisLabelTextColor: embedded && !livePriceIsStale ? chartThemeColors.background : "rgb(240,249,255)",
     };
 
     if (livePriceLineRef.current) {
@@ -2871,7 +2902,7 @@ export function BotSignalChart({ monitorOnly = false, monitorDecision, bot: save
     } else {
       livePriceLineRef.current = handles.candleSeries.createPriceLine(priceLineOptions);
     }
-  }, [feedStatus.pricePrefix, livePrice, livePriceIsStale]);
+  }, [feedStatus.pricePrefix, livePrice, livePriceIsStale, embedded, chartThemeColors]);
 
   useEffect(() => {
     // These requests use independent latest-wins lanes and merge with
@@ -3323,6 +3354,12 @@ export function BotSignalChart({ monitorOnly = false, monitorDecision, bot: save
     [fitPriceScaleToVisibleRange],
   );
   const activeOhlcCandle = hoveredCandle ?? latestOhlcCandle;
+  const warning = error || (dataIsStale ? "Stale candles" : gapChipTitle);
+  const { connection, label, pricePrefix, detail, streamHealthy } = feedStatus;
+  useEffect(() => {
+    publishQuote?.(livePrice ?? latestOhlcCandle?.close ?? null,
+      { connection, label, pricePrefix, detail, streamHealthy }, warning);
+  }, [publishQuote, livePrice, latestOhlcCandle?.close, connection, label, pricePrefix, detail, streamHealthy, warning]);
   const drawingOverlay = useMemo(
     () =>
       buildDrawingOverlayState(
@@ -3332,14 +3369,14 @@ export function BotSignalChart({ monitorOnly = false, monitorDecision, bot: save
         drawingAnchorPreview,
         selectedDrawingId,
         drawingOverlayRevision,
-        livePricePoint,
+        embedded ? null : livePricePoint,
       ),
-    [drawingAnchorPreview, drawingDraft, drawingOverlayRevision, drawings, livePricePoint, selectedDrawingId],
+    [drawingAnchorPreview, drawingDraft, drawingOverlayRevision, drawings, livePricePoint, selectedDrawingId, embedded],
   );
 
   return (
     <Card className="flex flex-col pb-3 md:pb-3">
-      <CardHeader className="shrink-0 !space-y-0">
+      {!embedded && <CardHeader className="shrink-0 !space-y-0">
         <div className="flex flex-col gap-3 md:flex-row md:items-start md:justify-between">
           <div className="min-w-0">
             <CardTitle>Signal Chart</CardTitle>
@@ -3426,8 +3463,8 @@ export function BotSignalChart({ monitorOnly = false, monitorDecision, bot: save
             ) : null}
           </div>
         </div>
-      </CardHeader>
-        <div className={`${monitorOnly ? "max-sm:order-last" : ""} mb-2 flex flex-col gap-2 rounded-lg border border-app-border/80 bg-app-bg/40 p-2 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between`}>
+      </CardHeader>}
+        <div className={embedded ? "tm-chart-tools" : `${monitorOnly ? "max-sm:order-last" : ""} mb-2 flex flex-col gap-2 rounded-lg border border-app-border/80 bg-app-bg/40 p-2 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between`}>
           <div className="flex flex-wrap items-center gap-2">
             <div className="inline-flex min-h-11 overflow-hidden rounded-md border border-app-border-strong/70 bg-app-surface/95 shadow-[0_10px_24px_-22px_rgb(var(--theme-shadow-color)/0.55)] sm:min-h-9" aria-label="Chart timeframe">
               {BOT_CHART_TIMEFRAMES.map((option) => {
@@ -3445,6 +3482,7 @@ export function BotSignalChart({ monitorOnly = false, monitorDecision, bot: save
                         ? { key: `${warmContractKey}:${option.id}`, range: { ...range } }
                         : null;
                       setTimeframeSelection({ key: botTimeframeSelectionKey, id: option.id });
+                      workspace?.changeFrame(option.id);
                     }}
                     disabled={!bot}
                     className={`min-h-11 min-w-11 border-r border-app-border/80 px-2.5 text-xs font-semibold transition last:border-r-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-accent/45 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-9 ${
@@ -3458,7 +3496,7 @@ export function BotSignalChart({ monitorOnly = false, monitorDecision, bot: save
                 );
               })}
             </div>
-            {footprintAvailable && <Button variant={footprintActive ? "primary" : "secondary"} size="sm"
+            {!embedded && footprintAvailable && <Button variant={footprintActive ? "primary" : "secondary"} size="sm"
               aria-pressed={footprintActive} onClick={() => setShowFootprint(value => !value)}>Footprint</Button>}
             {!monitorOnly && !footprintActive && <div className="inline-flex min-h-11 overflow-hidden rounded-md border border-app-border-strong/70 bg-app-surface/95 shadow-[0_10px_24px_-22px_rgb(var(--theme-shadow-color)/0.55)] sm:min-h-9" aria-label="Chart drawing tools">
               <ChartToolButton
@@ -3514,7 +3552,7 @@ export function BotSignalChart({ monitorOnly = false, monitorDecision, bot: save
               </ChartToolButton>
             </div>}
           </div>
-          {!footprintActive && <div className="flex flex-wrap items-center gap-2 sm:justify-end">
+          {workspace ? workspace.toolbar : !footprintActive && <div className="flex flex-wrap items-center gap-2 sm:justify-end">
             {!monitorOnly && <Button
               variant="secondary"
               size="sm"
@@ -3563,7 +3601,7 @@ export function BotSignalChart({ monitorOnly = false, monitorDecision, bot: save
           </div>}
         </div>
       <CardContent className="flex min-h-0 flex-col">
-        {!monitorOnly && !footprintActive && <div className="flex flex-wrap items-center gap-x-4 gap-y-2 rounded-lg border border-app-border bg-app-bg/35 px-3 py-2 text-xs text-app-muted">
+        {!embedded && !monitorOnly && !footprintActive && <div className="flex flex-wrap items-center gap-x-4 gap-y-2 rounded-lg border border-app-border bg-app-bg/35 px-3 py-2 text-xs text-app-muted">
           {showAverageLayers ? (
             <>
               <LegendDot
@@ -3607,12 +3645,12 @@ export function BotSignalChart({ monitorOnly = false, monitorDecision, bot: save
             onClick={() => toggleChartLayer("sellLiquidity")}
           />
         </div>}
-        {footprintAvailable && <NasdaqGexPanel key={warmContractKey} contract={footprintContract} onLines={drawGammaLevels}/>}
+        {!embedded && <>{footprintAvailable && <NasdaqGexPanel key={warmContractKey} contract={footprintContract} onLines={drawGammaLevels}/>}
         {!demoMode && authenticatedCacheScope && /^CON\.F\.US\.[EM]?NQ\.[HMUZ]\d{2}$/.test(footprintContract) &&
           <QqqLevelsPanel key={"qqq:"+warmContractKey} contract={footprintContract} owner={authenticatedCacheScope} onLines={drawOptions}/>}
         {footprintAvailable && <FootprintPanel key={chartViewportKey} contract={footprintContract}
           intervalMs={intervalSecondsFor(chartTimeframe.unit, chartTimeframe.unitNumber) * 1000}
-          label={chartTimeframe.label} active={footprintActive} streamsEnabled={streamsEnabled} marketOpen={chartSessionOpen} />}
+          label={chartTimeframe.label} active={footprintActive} streamsEnabled={streamsEnabled} marketOpen={chartSessionOpen} />}</>}
         <div hidden={footprintActive} className="bot-chart-viewport relative overflow-hidden rounded-xl border border-app-border bg-app-bg/45">
           <div
             ref={containerRef}

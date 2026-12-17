@@ -42,6 +42,60 @@ def snap():
     return dict(value, available=AT+1, duration=6)
 
 
+def test_terminal_chain_uses_exact_publication_and_isolates_custom_expiry():
+    from app.services.terminal_options import qqq_inputs, qqq_detail
+
+    collector = feed.Collector()
+    collector.owner = OWNER
+    other = DAY + timedelta(days=1)
+    chains = data()
+    chains[other] = ([Option(side, other, 645, 200, .02, .21, AT) for side in "CP"], Counter(C=1, P=1))
+    value = feed.build(list(chains), chains, Quote(630, AT-1), CONTRACT, Quote(26145, AT-2),
+                       41.5, AT, collector.intelligence)
+    value.update(available=AT+1, duration=6)
+    collector.publish(value, chains)
+
+    def read(scope, owner=OWNER, contract=CONTRACT):
+        return qqq_detail(*qqq_inputs(collector, owner, contract, scope, AT+2))
+
+    original = list(collector.intelligence.prior)
+    all_rows = read("all")
+    for side in "CP":
+        assert sum(r["exposure"] for r in all_rows["series"] if r["side"] == side) == pytest.approx(
+            all_rows["snapshot"]["totals"][side])
+    assert read("auto")["snapshot"]["expirations"] == [DAY.isoformat()]
+    custom = read("next")
+    assert custom["status"] == "live"
+    assert custom["series"] == read(other.isoformat())["series"]
+    assert custom["snapshot"]["expirations"] == [other.isoformat()]
+    assert custom["series"][0]["price"] == mapped(645, 41.5)
+    assert list(collector.intelligence.prior) == original
+    assert read("2027-01-01")["snapshot"] is None
+    assert "dates" not in read("next", owner="someone else")
+    assert "series" not in read("all", contract="CON.F.US.MNQ.M27")
+    collector.publish(value)
+    assert "series" not in read("auto")
+    assert read("next")["snapshot"] is None
+
+
+def test_terminal_route_uses_authenticated_scope_and_json_safe_values(monkeypatch):
+    from app.nasdaq_gex_routes import terminal_chain
+    from app.services.probabilistic_shadow import scope_hash
+
+    collector = feed.Collector()
+    collector.owner = scope_hash("owner")
+    chains = data()
+    value = feed.build([DAY], chains, Quote(630, AT-1), CONTRACT, Quote(26145, AT-2), 41.5, AT, collector.intelligence)
+    collector.publish(dict(value, available=AT+1, duration=6), chains)
+    monkeypatch.setattr(feed, "collector", collector)
+    monkeypatch.setattr("app.nasdaq_gex_routes.time", lambda: AT+5)
+    response = asyncio.run(terminal_chain(CONTRACT, "qqq", "auto", "owner"))
+    assert "no-store" in response.headers["cache-control"]
+    assert len(json.loads(response.body)["series"]) == 4
+    other = asyncio.run(terminal_chain(CONTRACT, "qqq", "auto", "other"))
+    assert "series" not in json.loads(other.body)
+
+
 def test_aggregates_calls_puts_and_oi_independently():
     result = calculate(data(), [DAY], 630, 41.5, AT)
     assert result["totals"] == pytest.approx({
