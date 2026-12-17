@@ -427,14 +427,21 @@ def local_headers() -> dict:
     return headers
 
 
+class StudyStarting(ValueError):
+    """A scoped study with raw data still needs a fresh processing heartbeat."""
+
+
 def study_freshness(configs):
     url = "http://127.0.0.1:8000/api/recording/health"
     with urlopen(Request(url, headers=local_headers()), timeout=15) as response:
         studies = json.load(response).get("independent_studies", [])
     if not studies or any(str(s.get("account")) != configs.get(str(s.get("config")), {}).get("account_id")
-                          or not s.get("contract_id") or not s.get("last_raw_at") or not s.get("helper_fresh")
-                          or s.get("state") not in {"processing", "scheduled_closure"} for s in studies):
+                          or not s.get("contract_id") or not s.get("last_raw_at")
+                          or s.get("state") not in {"processing", "scheduled_closure", "waiting_for_progress"}
+                          for s in studies):
         raise ValueError("Independent study freshness unavailable or stalled")
+    if any(not s.get("helper_fresh") or s["state"] == "waiting_for_progress" for s in studies):
+        raise StudyStarting("Independent study has not published fresh progress")
     return studies
 
 
@@ -559,6 +566,42 @@ def check_independent_recording(before: dict, after: dict) -> None:
         raise ValueError("Independent recording durability regressed")
 
 
+def recording_startup(config, configs, accounts, baseline):
+    """Require active captures and a fresh study before starting the two timed intervals."""
+    started = time.monotonic()
+    prior = baseline
+    seen = {}
+    history = []
+    while True:
+        independent = independent_recording(config)
+        check_independent_recording(baseline, independent)
+        check_independent_recording(prior, independent)
+        prior = independent
+        application = recording(accounts)
+        if set(application) != set(map(str, accounts)):
+            raise ValueError("Recording coverage changed during startup")
+        for key, row in application.items():
+            # A worker that has not yet registered its capture returns no
+            # recording fields. Never discard a partial or failed observation.
+            if key not in seen and all(value is None for value in row.values()):
+                continue
+            check_recording({key: seen.get(key, row)}, {key: row})
+            seen[key] = row
+        try:
+            study_freshness(configs)
+            fresh = True
+        except StudyStarting:
+            fresh = False
+        elapsed = time.monotonic() - started
+        if elapsed >= 90:
+            raise ValueError("Recording startup timed out before verification")
+        if fresh and len(seen) == len(accounts):
+            return independent, application, history, round(elapsed, 3)
+        history.append(dict(independent=independent, application=application, study_ready=fresh))
+        print(f"Waiting for recording startup ({len(seen)}/{len(accounts)} captures, study ready={fresh})", flush=True)
+        time.sleep(min(5, 90-elapsed))
+
+
 def monitor_recording(stage: Path, integrity_check=None) -> None:
     config = json.loads((stage / "host.json").read_text(encoding="utf-8"))
     latest = json.loads((stage / "broker-latest.json").read_text(encoding="utf-8"))
@@ -567,9 +610,14 @@ def monitor_recording(stage: Path, integrity_check=None) -> None:
     accounts = sorted({int(row["account_id"]) for key, row in latest["configs"].items()
                        if row["enabled"] == "True" and (latest["runs"].get(key) or {}).get("status") == "running"})
     baseline = json.loads((stage / "recorder-before.json").read_text(encoding="utf-8"))
-    independent = [independent_recording(config)]
-    check_independent_recording(baseline, independent[0])
-    samples = [recording(accounts)] if accounts else []
+    startup, startup_seconds = [], 0
+    if accounts:
+        initial, first, startup, startup_seconds = recording_startup(config, latest["configs"], accounts, baseline)
+        independent, samples = [initial], [first]
+    else:
+        independent = [independent_recording(config)]
+        check_independent_recording(baseline, independent[0])
+        samples = []
     integrity_seconds = None
     for index in range(2):
         if index == 0 and integrity_check is not None:
@@ -597,6 +645,7 @@ def monitor_recording(stage: Path, integrity_check=None) -> None:
             raise ValueError("Recovered MNQ recording stopped advancing after the switch")
         independent.append(settled)
     write_json(stage / "recording-verification.json", {"study_freshness": studies, "samples": samples, "active_accounts": accounts,
+               "startup_samples": startup, "startup_seconds": startup_seconds,
                "independent_samples": independent, "integrity_seconds": integrity_seconds, "verified": True})
 
 

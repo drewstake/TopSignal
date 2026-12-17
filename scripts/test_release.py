@@ -356,6 +356,78 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(json.loads((self.bundle / "recorder-before.json").read_bytes()), two)
         self.assertEqual(json.loads((self.bundle / "recorder-session-interrupted.json").read_bytes()), before)
 
+    def test_recording_startup_precedes_all_three_verified_samples(self):
+        self.bundle.mkdir(exist_ok=True)
+        baseline = {"pid": 123, "capture_id": "independent", "rejected_events": 0, "errors": 0, "durable_events": 10}
+        (self.bundle / "host.json").write_text("{}")
+        (self.bundle / "broker-latest.json").write_text(json.dumps({"configs": {"1": {
+            "account_id": "100", "enabled": "True"}}, "runs": {"1": {"status": "running"}}}))
+        (self.bundle / "recorder-before.json").write_text(json.dumps(baseline))
+        app = dict(state="recording", capture_id="worker", dropped_events=0, durable_events=1)
+        samples = [{"100": {k: None for k in app}}] + [{"100": dict(app, durable_events=i)} for i in range(1, 5)]
+        warming = host.StudyStarting("reconnecting")
+        receipt = self.bundle / "recording-verification.json"
+        with patch.object(host, "independent_recording", return_value=baseline) as independent, \
+                patch.object(host, "recording", side_effect=samples), patch.object(host.time, "sleep") as sleep, \
+                patch.object(host, "study_freshness", side_effect=[warming, warming, ["ready"], ["fresh"]]):
+            host.monitor_recording(self.bundle)
+            self.assertEqual(independent.call_count, 5)
+            self.assertEqual([c.args[0] for c in sleep.call_args_list], [5, 5, 10, 10])
+        result = json.loads(receipt.read_text())
+        self.assertEqual(len(result["startup_samples"]), 2)
+        self.assertEqual([row["100"]["durable_events"] for row in result["samples"]], [2, 3, 4])
+        self.assertEqual(result["study_freshness"], ["fresh"])
+        receipt.unlink()
+        with patch.object(host, "independent_recording", return_value=baseline), \
+                patch.object(host, "recording", return_value={"100": app}), patch.object(host.time, "sleep"), \
+                patch.object(host, "study_freshness", side_effect=[["fresh"], warming]):
+            with self.assertRaises(host.StudyStarting):
+                host.monitor_recording(self.bundle)
+        self.assertFalse(receipt.exists())
+
+    def test_recording_startup_does_not_retry_capture_faults_or_ignore_timeout(self):
+        raw = dict(pid=123, capture_id="independent", rejected_events=0, errors=0, durable_events=15)
+        app = dict(state="recording", capture_id="worker", dropped_events=0, durable_events=10)
+        for fault in (dict(dropped_events=1), dict(capture_id="new"), dict(durable_events=9),
+                      dict(state="failed"), {k: None for k in app}):
+            with self.subTest(fault=fault), patch.object(host, "independent_recording", return_value=raw), \
+                    patch.object(host, "recording", side_effect=[{"100": app}, {"100": {**app, **fault}}]), \
+                    patch.object(host.time, "sleep"), patch.object(host, "study_freshness", side_effect=host.StudyStarting):
+                with self.assertRaises(ValueError):
+                    host.recording_startup({}, {}, [100], raw)
+        with patch.object(host, "recording", return_value={"100": app}), patch.object(host.time, "sleep"), \
+                patch.object(host, "study_freshness", side_effect=host.StudyStarting) as study:
+            with patch.object(host, "independent_recording", side_effect=[dict(raw, durable_events=19), raw]):
+                with self.assertRaisesRegex(ValueError, "regressed"):
+                    host.recording_startup({}, {}, [100], raw)
+            with patch.object(host, "independent_recording", return_value=raw), \
+                    patch.object(host.time, "monotonic", side_effect=[0, 91]):
+                with self.assertRaisesRegex(ValueError, "timed out"):
+                    host.recording_startup({}, {}, [100], raw)
+            study.side_effect = ValueError("scope mismatch")
+            with patch.object(host, "independent_recording", return_value=raw):
+                with self.assertRaisesRegex(ValueError, "scope mismatch"):
+                    host.recording_startup({}, {}, [100], raw)
+
+    def test_only_processing_or_scheduled_closure_passes_freshness(self):
+        sample = dict(account=100, config=1, contract_id="MNQ", last_raw_at="now", helper_fresh=True)
+        with patch.object(host, "local_headers", return_value={}), patch.object(host, "urlopen"), \
+                patch.object(host.json, "load", return_value={"independent_studies": [sample]}):
+            for state in ("processing", "scheduled_closure"):
+                sample.update(state=state, helper_fresh=True)
+                self.assertEqual(host.study_freshness({"1": {"account_id": "100"}}), [sample])
+                sample["helper_fresh"] = False
+                with self.assertRaises(host.StudyStarting):
+                    host.study_freshness({"1": {"account_id": "100"}})
+            sample.update(state="waiting_for_progress", helper_fresh=True)
+            with self.assertRaises(host.StudyStarting):
+                host.study_freshness({"1": {"account_id": "100"}})
+            for fault in (dict(state="study_stalled"), dict(state="raw_feed_stale"), dict(account=42),
+                          dict(last_raw_at=None), dict(contract_id=None)):
+                with patch.dict(sample, fault), self.assertRaises(ValueError) as error:
+                    host.study_freshness({"1": {"account_id": "100"}})
+                self.assertNotIsInstance(error.exception, host.StudyStarting)
+
     def test_stopped_bots_still_require_independent_recording(self):
         self.bundle.mkdir(exist_ok=True)
         (self.bundle / "host.json").write_text(json.dumps({"runtime_root": str(self.root)}))

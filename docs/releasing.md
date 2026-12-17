@@ -220,6 +220,12 @@ diagnosis and separately reviewed transitions.
   and three recording observations over 20 seconds. Missing recording, new
   drops, capture restarts or durability regression fail verification. The API's
   local-device authentication is required for the recording check.
+  Active bots get up to 90 seconds for initial capture registration and a fresh
+  independent study heartbeat before the three required observations. During
+  startup the release checks independent continuity and tracks every registered
+  application capture. The receipt includes the startup observations separately.
+  Any loss, restart, regression, wrong scope or timeout fails the switch.
+  The study must also pass the final freshness check after both intervals.
   The independent recorder's fresh status, PID, capture, error counts and durable
   event index are checked from before the switch through final verification.
   Application captures are additionally required for enabled, running bots;
