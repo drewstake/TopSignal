@@ -95,3 +95,34 @@ controls, API incompatibility, stale/failed CI, asset integrity, interrupted
 switches, process/recorder changes, STOP ownership, rollback and rollback
 refusal with exposure. No live rollback, order, manual rearm, migration,
 research gap or additional production restart is needed for benchmarking.
+
+## Findings during rollout
+
+The [first verified full switch](https://github.com/drewstake/TopSignal/actions/runs/49976582966)
+took 379.8 seconds from push. Its outgoing server still used the original
+shutdown path. The 40.5-second stop coincided with 70.5 seconds of API and
+73.1 seconds of worker unavailability observed through the viewer. The first
+dashboard outage probe counted an HTTP 200 connecting page as available.
+Later probes require the previous or candidate HTML digest.
+
+The first dashboard publication passed CI and rolled back automatically at
+the served-file gate. Windows had dropped the limited service's read grant
+under an owner-only temporary folder. Staging now inherits the hardened
+frontend ACL outside dist. Both the viewer and the service read every
+immutable URL before the switch. A regression uses a separate reader identity
+on dummy files. The Windows test also checks that no write or delete rights
+were inherited.
+
+Five hosted runs on the three-group matrix (49976124214, 49976582966,
+49977435237, 49978112367 and 49978689634) measured a median 96.8 seconds
+of JUnit time in test_trade_history_sync. All five completed Windows pytest,
+including two runs subsequently blocked by script fixtures. Reusing the
+closed empty schema reduced one local ten-test comparison from 4.71 seconds
+to 3.08. Hosted results must be measured separately.
+
+An import race failed locally before it could reach the database contention
+under test. The disposable database recorded expiration 425 ms after preview
+creation against a 250 ms test lifetime. Driving the service clock from the
+claim event preserves the conditional update race and its original assertions.
+The three cases also passed with 450 ms of injected delay before dispatch.
+The production lifetime and database implementation are unchanged.

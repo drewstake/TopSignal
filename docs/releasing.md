@@ -261,9 +261,11 @@ suite uses the same ordering without partitioning. Update the estimates in
 job times drift. Cached uv downloads speed up fresh Windows test installs
 and pip checks the resulting environment. Production still uses its own
 verified dependencies. PostgreSQL safety acceptance remains serial.
-Manual-order tests copy a closed, empty schema into a fresh SQLite file for each
-test; real transactions, disk persistence and separate observer connections are
-preserved.
+Manual-order and trade-history tests copy a closed, empty schema into a fresh
+SQLite file for each test. Accounts, caches, real transactions, disk persistence
+and observer connections remain isolated. The import expiration race uses a
+test clock one microsecond before and after expiry, advancing only once the
+first confirmation owns its claim. Threads, SQL updates and timeouts are real.
 
 ## Benchmarking
 

@@ -11,7 +11,7 @@ from datetime import date, datetime, timedelta, timezone
 from threading import Barrier, Event
 from pathlib import Path
 from xml.sax.saxutils import escape
-from time import perf_counter, sleep
+from time import perf_counter
 from zipfile import ZIP_DEFLATED, ZipFile
 
 import pytest
@@ -1391,6 +1391,25 @@ def test_expiration_cannot_overwrite_a_confirmation_that_commits_while_update_wa
     expiration_update_started = Event()
     persist = trade_imports_module._persist_staged_import
 
+    if contender_kind != "cleanup":
+        # Keep the actual DB transactions and lock contention. A busy runner can
+        # spend the entire 250 ms preview lifetime starting the first thread.
+        # Cross the expiration boundary only once that thread owns the claim.
+        expires_at = preview["expires_at"]
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=timezone.utc)
+
+        class ClaimClock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                offset = 1 if confirmation_holds_claim.is_set() else -1
+                instant = expires_at + timedelta(microseconds=offset)
+                if tz is None:
+                    return instant.astimezone().replace(tzinfo=None)
+                return instant.astimezone(tz)
+
+        monkeypatch.setattr(trade_imports_module, "datetime", ClaimClock)
+
     def pause_before_persist(*args, **kwargs):
         confirmation_holds_claim.set()
         assert release_confirmation.wait(timeout=10)
@@ -1451,14 +1470,12 @@ def test_expiration_cannot_overwrite_a_confirmation_that_commits_while_update_wa
 
     try:
         with ThreadPoolExecutor(max_workers=2) as executor:
+            if contender_kind != "cleanup":
+                assert trade_imports_module.datetime.now(timezone.utc) < expires_at
             confirmation_future = executor.submit(confirm_once)
             assert confirmation_holds_claim.wait(timeout=10)
             if contender_kind != "cleanup":
-                expires_at = preview["expires_at"]
-                if expires_at.tzinfo is None:
-                    expires_at = expires_at.replace(tzinfo=timezone.utc)
-                while datetime.now(timezone.utc) <= expires_at:
-                    sleep(0.01)
+                assert trade_imports_module.datetime.now(timezone.utc) > expires_at
             contender_future = executor.submit(contend_once)
             assert expiration_update_started.wait(timeout=10)
             release_confirmation.set()

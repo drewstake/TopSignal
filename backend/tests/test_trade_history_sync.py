@@ -1,5 +1,6 @@
 from datetime import date, datetime, timedelta, timezone
 import json
+import shutil
 import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -18,19 +19,35 @@ def event(identity='1', account=10, **changes):
                 side='SELL',size=1,price=100,fees=.36,pnl=10,raw_payload={'id':identity,'voided':False}, **changes)
 
 
+@pytest.fixture(scope="module")
+def history_schema(tmp_path_factory):
+    # Only the closed, empty schema is shared. Each test still creates its own
+    # account, on-disk execution database, sessions and history cache.
+    path = tmp_path_factory.mktemp("history-schema") / "empty.sqlite3"
+    engine = create_engine("sqlite:///" + str(path))
+    try:
+        Base.metadata.create_all(engine)
+    finally:
+        engine.dispose()
+    return path
+
+
 @pytest.fixture
-def local(tmp_path, monkeypatch):
+def local(tmp_path, monkeypatch, history_schema):
     monkeypatch.setenv('TOPSIGNAL_DATABENTO_CACHE_DIR',str(tmp_path))
-    engine=create_engine('sqlite:///'+str(tmp_path/'execution.db'))
-    Base.metadata.create_all(engine)
+    path = tmp_path / "execution.db"
+    shutil.copyfile(history_schema, path)
+    engine = create_engine("sqlite:///" + str(path))
     sessions=sessionmaker(engine)
     with sessions() as db:
         db.add(Account(user_id='a',provider='projectx',external_id='10',trade_data_source='projectx'))
         db.commit()
     with sync.state(write=True):
         pass
-    yield sessions
-    engine.dispose()
+    try:
+        yield sessions
+    finally:
+        engine.dispose()
 
 
 def test_distinct_provider_legs_same_order_timestamp_and_owner_are_preserved(local):
