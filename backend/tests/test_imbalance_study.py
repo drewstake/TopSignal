@@ -1,13 +1,49 @@
 import sys
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
 
 from app.services.imbalance_study import Observations, open_store
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import track_imbalances
-from imbalance_report import observed, reconcile, version_label
+from imbalance_report import execution_rows, observed, reconcile, version_label
 from imbalance_study import EpisodeMatches
+
+
+def test_study_follows_wall_scope_without_instant_imbalance_episodes(monkeypatch):
+    client = Mock()
+    monkeypatch.setattr(track_imbalances, "pg", lambda _: nullcontext(client))
+    params = dict(revision="qqq_wall_reclaim_v2", imbalance_threshold=0.1, persistence_seconds=0)
+    client.execute.return_value.fetchone.return_value = (12, "MNQ", params)
+    cfg = dict(config=40, account=29)
+    assert track_imbalances.scope(None, cfg) == ("12", "MNQ", 0.1, 30)
+    assert client.execute.call_args.args[1] == (40, 29)
+    params.update(revision="dom_contrarian_v1", persistence_seconds=45)
+    assert track_imbalances.scope(None, cfg)[-1] == 45
+    params.update(revision="unknown")
+    with pytest.raises(ValueError, match="unavailable"):
+        track_imbalances.scope(None, cfg)
+    client.execute.return_value.fetchone.return_value = None
+    with pytest.raises(ValueError, match="unavailable"):
+        track_imbalances.scope(None, cfg)
+
+
+def test_wall_recovery_does_not_annotate_nearby_imbalance_episodes():
+    client = Mock()
+    now = datetime.now(UTC)
+    rules = {"entry": {"revision": "qqq_wall_reclaim_v2"}}
+    client.execute.return_value.fetchall.return_value = [
+        (1, "BUY", "blocked", "MNQ", 1, None, "wall-version", None, "recovery",
+         "capture", rules, {}, 1, None, now, "blocked"),
+    ]
+    _, _, _, matches = execution_rows(client, "owner", 29, 40)
+    result = matches.lookup("MNQ", "capture", "recovery", now.timestamp(), 1)
+    assert result["version"] is None and result["disposition"] == "Unknown"
+    assert not matches.timeline
 
 
 def test_version_labels_use_saved_rules_and_limits():
@@ -17,6 +53,7 @@ def test_version_labels_use_saved_rules_and_limits():
     limits = {"daily_profit_target": 800, "max_daily_loss": "800.000000"}
     assert version_label(trade, entry, plan, limits, 2) == "Follow imbalance · 2 MNQ · 25-pt fixed bracket · ±$800/day"
     assert version_label(trade, {"revision": "dom_contrarian_v1"}, plan, {}, 1).startswith("Contrarian · 1 MNQ")
+    assert version_label(trade, {"revision": "qqq_wall_reclaim_v2"}, plan, {}, 1).startswith("QQQ wall reclaim v2 · 1 MNQ")
     assert version_label(trade, {}, {}, {}, None) == "Fixed bracket"
 
 

@@ -36,6 +36,13 @@ experiment and its validation cohort are independent of this study.
   with the bot disarmed and the browser closed. Its receipt clock and book can
   differ from the worker. Its counts and controls form a separate sample.
 
+When QQQ wall reclaim v2 is selected, the worker and the independent study
+keep the 30-second imbalance reference series. The wall's instantaneous
+confirmation uses its own ten-level book. Wall trades have a separate version
+label and do not assign a direction or version to imbalance episodes. Use
+[Wall reclaim history](topbot-wall-reclaim.md#wall-reclaim-history) for their
+actual dispositions and the skipped wall setups.
+
 Each signal records local qualification time, contract, direction, rule, source,
 capture, episode, bid and ask. At 30, 120 and 300 seconds the first usable quote
 within two seconds marks the trade at the executable exit side. A long enters

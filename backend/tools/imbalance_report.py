@@ -15,7 +15,9 @@ from track_imbalances import iso, pg
 
 def version_label(trade, entry, plan, limits, quantity):
     parts = []
-    if entry.get("revision") == "dom_contrarian_v1":
+    if entry.get("revision") == "qqq_wall_reclaim_v2":
+        parts.append("QQQ wall reclaim v2")
+    elif entry.get("revision") == "dom_contrarian_v1":
         direction = entry.get("imbalance_direction", "contrarian")
         if direction in ("following", "contrarian"):
             parts.append("Follow imbalance" if direction == "following" else "Contrarian")
@@ -57,6 +59,10 @@ def execution_rows(db, owner, account, config):
     actual, attempts = [], []
     first_by_version = {}
     for id_, side, status, contract, size, runner, version, impl, episode, capture, rules, limits, quantity, order, created, reason in rows[:5000]:
+        # Wall timestamps identify recoveries, not imbalance episodes. Keep
+        # their fills in account results without inferring nearby DOM versions.
+        if ((rules or {}).get("entry") or {}).get("revision") == "qqq_wall_reclaim_v2":
+            episode = None
         attempts.append(dict(id=id_, user_id=owner, account_id=account, bot_config_id=config, side=side,
                              status=status, contract_id=contract, runner=runner or {}, capture=capture,
                              episode=episode, version=version, direction=saved_direction((rules or {}).get("entry") or {}),

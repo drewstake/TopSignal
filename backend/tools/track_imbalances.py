@@ -53,9 +53,16 @@ def scope(dsn, cfg):
             WHERE id=%s AND account_id=%s AND strategy_type='topbot_adaptive'""",
             (cfg["config"], cfg["account"]),
         ).fetchone()
-    if not row or (row[2] or {}).get("revision") != "dom_contrarian_v1":
+    params = (row[2] or {}) if row else {}
+    if params.get("revision") == "qqq_wall_reclaim_v2":
+        # Match BotWorker.feed.ensure. Zero belongs to the separate wall
+        # confirmation, not to the continuous imbalance reference series.
+        persistence = 30
+    elif params.get("revision") == "dom_contrarian_v1":
+        persistence = int(params["persistence_seconds"])
+    else:
         raise ValueError("Configured imbalance strategy unavailable")
-    return str(row[0]), row[1], float(row[2]["imbalance_threshold"]), int(row[2]["persistence_seconds"])
+    return str(row[0]), row[1], float(params["imbalance_threshold"]), persistence
 
 
 def start_anchor(cap, start):
