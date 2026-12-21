@@ -20,10 +20,13 @@ export function useProjectXChartConnection(enabled: boolean, retry = 0, includeN
       getAuthenticatedCacheScope(),
       botsApi.searchContracts({ searchText: "MNQ", live: false }, { signal: controller.signal }),
       includeNq ? botsApi.searchContracts({ searchText: "NQ", live: false }, { signal: controller.signal }).catch(() => []) : [],
-    ]).then(([scope, contracts, extra]) => {
+      // Only Terminal includes alternate deliveries. Keep the Bot's default contract lookup unchanged.
+      includeNq ? botsApi.searchContracts({ searchText: "MES", live: false }, { signal: controller.signal }).catch(() => []) : [],
+    ]).then(([scope, contracts, extra, mes]) => {
       if (controller.signal.aborted) return;
-      const available = includeNq ? [...new Map([...contracts, ...extra]
-        .filter(c => /^CON\.F\.US\.[EM]?NQ\.[HMUZ]\d{2}$/.test(c.id)).map(c => [c.id, c])).values()] : [];
+      const available = includeNq ? [...new Map([...contracts, ...extra, ...mes]
+        .filter(c => /^CON\.F\.US\.[EM]?NQ\.[HMUZ]\d{2}$/.test(c.id) ||
+          (c.active_contract && /^CON\.F\.US\.MES\.[HMUZ]\d{2}$/.test(c.id))).map(c => [c.id, c])).values()] : [];
       const contract = (includeNq ? available : contracts).find(row => row.active_contract === true && (
         row.symbol_id?.split(".").at(-1)?.toUpperCase() === "MNQ"
         || /^MNQ(?:[FGHJKMNQUVXZ]\d+)?$/i.test(row.name)

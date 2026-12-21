@@ -8,9 +8,11 @@ import type { Feed } from "../bot/qqqOverlay";
 import { OrderBookStore } from "../bot/orderBook";
 import { grid, loadLayouts, overview, panels } from "./layout";
 import { createDesk, flowStats, observeDepth, profile, summarize, TradeTape } from "./market";
-import { groupStrikes, nativeView, qqqView, showLine, spyLines, useLevels, useSpy, type Series } from "./options";
+import { groupStrikes, nativeView, qqqView, showLine, useLevels, type Series } from "./options";
+import { spyReader, useSpy } from "./spy";
 
 const id = "CON.F.US.MNQ.H27";
+const mes = "CON.F.US.MES.H27";
 const now = Date.parse("2026-12-16T15:01:00Z");
 function bar(timestamp: string, price: number): ProjectXMarketCandle {
   return { id:null, contract_id:id, symbol:"MNQ", live:false, unit:"minute", unit_number:5, timestamp,
@@ -18,21 +20,35 @@ function bar(timestamp: string, price: number): ProjectXMarketCandle {
 }
 afterEach(() => { vi.useRealTimers(); localStorage.clear(); });
 describe("Terminal market context", () => {
+  const book = {contractId:mes, generation:1, captureId:"mes", timestampMs:now,
+    bids:[[7299.75,1] as [number,number]], asks:[[7300.25,3] as [number,number]]};
+  const fresh = {status:"live" as const, contract:mes, server_time:now/1000, available:now/1000-1,
+    expires:now/1000+.8, call:730, put:730, spot:730, spot_at:now/1000};
+  it("never projects SPY onto Nasdaq, including an overlapping call and put", () => {
+    vi.useFakeTimers().setSystemTime(now);
+    const signal = {direction:"reject" as const, side:"both" as const, strike:730};
+    for (const contract of [id, "CON.F.US.ENQ.H27"]) {
+      const read = spyReader(contract);
+      expect(read({...fresh, contract, signal}, book, now/1000)).toMatchObject({lines:[],signal});
+      expect(read({...fresh, contract}, null, now/1000)).toMatchObject({lines:[], status:"Live"});
+      expect(read(fresh, book, now/1000).status).toBe("Unavailable");
+    }
+  });
   it("drops selected SPY levels on expiry without waiting for another response", async () => {
     vi.useFakeTimers().setSystemTime(now);
-    const desk = createDesk({contract_id:id, symbol:"MNQ", timeframe_unit:"minute",
+    const desk = createDesk({contract_id:mes, symbol:"MES", timeframe_unit:"minute",
       timeframe_unit_number:5, lookback_bars:300}, "viewer");
-    const request = vi.spyOn(api, "requestJson").mockResolvedValueOnce({
-      status:"live", contract:id, server_time:now/1000, available:now/1000-1, expires:now/1000+2,
-      ratio:36, walls:[{side:"C",strike:730,price:26280},{side:"P",strike:729,price:26244}],
-    });
+    desk.depth.set({...desk.depth.get(),book});
+    const request = vi.spyOn(api, "requestJson").mockResolvedValueOnce(fresh);
     const hook = renderHook(() => { useSpy(desk, true); useLevels(desk, overview); });
     try {
       await act(async () => { await vi.advanceTimersByTimeAsync(0); });
-      expect(desk.lines.get()).toHaveLength(2);
-      desk.selection.set(desk.lines.get()[0]);
-      act(() => { vi.advanceTimersByTime(2000); });
-      expect(desk.lines.get()).toEqual([]);
+      const walls = () => desk.lines.get().filter(l => l.id?.startsWith("spy:"));
+      expect(walls()).toHaveLength(2);
+      desk.selection.set(walls()[0]);
+      act(() => { vi.advanceTimersByTime(900); });
+      expect(walls()).toEqual([]);
+      expect(desk.lines.get().map(l => l.label)).toEqual(["Ask peak","Bid peak"]);
       expect(desk.selection.get()).toBeNull();
       expect(request).toHaveBeenCalledTimes(1);
     } finally {
@@ -43,24 +59,23 @@ describe("Terminal market context", () => {
   it("keeps coincident SPY sides and filters wall sources independently of QQQ scope", () => {
     vi.useFakeTimers().setSystemTime(now);
     const start = now/1000;
-    const feed = {status:"live" as const, contract:id, server_time:start+20, available:start+18,
-      expires:start+25, ratio:36, walls: [
-        {side:"C" as const, strike:730, price:26280}, {side:"P" as const, strike:730, price:26280},
-      ]};
-    const lines = spyLines(feed, id, start);
+    const read = spyReader(mes);
+    const lines = read(fresh, book, start).lines;
     expect(lines.map(l => l.label)).toEqual(["SPY Call $730", "SPY Put $730"]);
-    expect(lines.every(l => l.dashed && !l.secondary && l.price === 26280)).toBe(true);
+    expect(lines.every(l => l.dashed && !l.secondary && l.price === 7300)).toBe(true);
     const qqq = {...lines[0], id:"qqq:C:$655"};
     const visible = (flags: Partial<typeof overview.flags>) => [...lines, qqq].map(l =>
       showLine(l, {...overview, flags:{...overview.flags, ...flags}}));
     expect(visible({spy:false})).toEqual([false,false,true]);
     expect(visible({qqq:false})).toEqual([true,true,false]);
     expect(visible({calls:false})).toEqual([false,true,false]);
-    expect(spyLines(feed, "CON.F.US.ENQ.H27", start)).toHaveLength(2);
-    expect(spyLines(feed, "CON.F.US.MNQ.M27", start)).toEqual([]);
-    expect(spyLines({...feed,status:"closed"}, id, start)).toEqual([]);
+    expect(read(fresh, {...book,contractId:id}, start).lines).toEqual([]);
+    expect(read(fresh, {...book,timestampMs:now-1600}, start).lines).toEqual([]);
+    expect(read(fresh, {...book,asks:[[7301,2]]}, start).lines).toEqual([]);
+    expect(read(fresh, null, start).lines).toEqual([]);
+    expect(read({...fresh,status:"closed"}, book, start).lines).toEqual([]);
     vi.advanceTimersByTime(5000);
-    expect(spyLines(feed, id, start)).toEqual([]);
+    expect(read(fresh, book, start).lines).toEqual([]);
     localStorage.setItem("old", JSON.stringify({current:{flags:{puts:false}}}));
     expect(loadLayouts("old").current.flags).toMatchObject({spy:true, qqq:true, puts:false});
   });

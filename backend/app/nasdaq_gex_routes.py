@@ -1,5 +1,6 @@
 import asyncio
 import csv
+import re
 from datetime import datetime
 import sqlite3
 from threading import BoundedSemaphore
@@ -55,8 +56,8 @@ async def terminal_spy(response: Response, contract: str = Query(max_length=40),
                        user: str = Depends(market_data_user_id)):
     from .services.qqq_collector import collector
     from .services.qqq_levels import CONTRACT
-    if not CONTRACT.fullmatch(contract):
-        raise HTTPException(422, "Select a dated MNQ or NQ delivery.")
+    if not CONTRACT.fullmatch(contract) and not re.fullmatch(r"CON\.F\.US\.MES\.[HMUZ]\d{2}", contract):
+        raise HTTPException(422, "Select a dated MES, MNQ or NQ delivery.")
     response.headers["Cache-Control"] = "private, no-store"
     now = time()
     active = collector.spy_study

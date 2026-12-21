@@ -13,8 +13,9 @@ import { MarketAnalytics } from "./Flow";
 import { Header, KeyLevels, OrderBook } from "./MarketPanels";
 import { Options, OptionControls } from "./OptionsPanel";
 import { clamp, grid, loadLayouts, overview, panels, presets, tabs, type Change, type Layout, type Panel } from "./layout";
-import { createDesk, useMarket } from "./market";
-import { useLevels, useOptions, useSpy } from "./options";
+import { createDesk, useMarket, useRead, type Desk } from "./market";
+import { useLevels, useOptions } from "./options";
+import { useSpy } from "./spy";
 import "./terminal.css";
 
 function Divider({label, at, min, max, apply, area, vertical, top}: {
@@ -102,12 +103,25 @@ function Pane({panel, title, children, layout, change, area, header, visible}: {
   </section>;
 }
 
+function SpyToggle({desk, enabled, toggle}: {desk: Desk; enabled: boolean; toggle: () => void}) {
+  const {signal, status} = useRead(desk.spy);
+  const reclaim = signal?.direction === "reclaim";
+  const side = signal?.side === "both" ? "Call + put" : signal?.side === "C" ? "Call" : "Put";
+  const text = signal ? side+" $"+signal.strike+(reclaim ? " reclaimed" : " rejected")
+    : status === "Live" ? "No confirmation" : status;
+  return <button aria-label={desk.mes ? "SPY walls" : "SPY confirmation"} aria-pressed={enabled} onClick={toggle}
+    title={desk.mes ? "SPY 0DTE walls · estimated MES prices" :
+      "Latest SPY 0DTE reaction in the last 10 seconds · 5¢ return after touching the wall · display only"}>
+    SPY{!desk.mes && enabled && <span className={signal ? reclaim ? "tm-up" : "tm-down" : ""}> · {text}</span>}
+  </button>;
+}
+
 function Workspace({market, owner, state, update, contracts}: {
   market: BotChartMarket; owner: string; state: Saved; update: (fn: (s: Saved) => Saved) => void; contracts: ProjectXContract[];
 }) {
   const { selectedAccountId: account } = useOutletContext<AppShellOutletContext>();
   const desk = useMemo(() => createDesk(market, owner),[market,owner]);
-  const layout = state.current, tab = layout.tab;
+  const layout = state.current, tab = desk.mes && layout.tab === "GEX" ? "Options" : layout.tab;
   const change = useCallback<Change>(patch => update(s => ({...s,current:{...s.current,...patch}})), [update]);
   const select = useCallback((line: QqqLine) => {
     if (line.id === "hover") return;
@@ -137,17 +151,16 @@ function Workspace({market, owner, state, update, contracts}: {
   const names: Record<Panel,string> = {Chart:"Chart", "Order book":layout.flow ? "Time & Sales" : "Order book",
     "Key levels":layout.flow ? "Footprint" : "Key levels", Analytics:"Analytics"};
   const tools = <div className="tm-quick">
-    {(["qqq","spy"] as const).map(key => key === "qqq" && layout.source === "nq" ? null :
-      <button key={key} aria-pressed={layout.flags[key]} aria-label={key.toUpperCase()+" walls"}
-        title={key === "spy" ? "SPY 0DTE walls · dashed · estimated futures prices" : "QQQ walls · selected expiration scope"}
-        onClick={() => change({flags:{...layout.flags,[key]:!layout.flags[key]}})}>{key.toUpperCase()}</button>)}
-    {(["calls","puts","flip","liquidity"] as const).map((key,i) =>
+    {!desk.mes && layout.source !== "nq" && <button aria-pressed={layout.flags.qqq} aria-label="QQQ walls"
+      title="QQQ walls · selected expiration scope" onClick={() => change({flags:{...layout.flags,qqq:!layout.flags.qqq}})}>QQQ</button>}
+    <SpyToggle desk={desk} enabled={layout.flags.spy} toggle={() => change({flags:{...layout.flags,spy:!layout.flags.spy}})}/>
+    {(["calls","puts","flip","liquidity"] as const).map((key,i) => desk.mes && key === "flip" ? null :
     <button key={key} aria-pressed={layout.flags[key]} onClick={() => change({flags:{...layout.flags,[key]:!layout.flags[key]}})}>
       <i style={{background:["#ff727e","#37d9a0","#be94ff","#5caaff"][i]}}/>{["Calls","Puts","Flip","Liquidity"][i]}</button>)}</div>;
   const analytics = <><div className="tm-tabs" role="tablist" aria-label="Analytics views">
-    {tabs.map((name,i) => <button role="tab" key={name} title={name+" · "+(i+1)} aria-selected={tab === name}
+    {tabs.map((name,i) => desk.mes && name === "GEX" ? null : <button role="tab" key={name} title={name+" · "+(i+1)} aria-selected={tab === name}
       onClick={() => change({tab:name})}>{name}</button>)}</div>
-    {(tab === "Options" || tab === "GEX") && <OptionControls {...props}/>}</>;
+    {!desk.mes && (tab === "Options" || tab === "GEX") && <OptionControls {...props}/>}</>;
   return <div className="tm" aria-label="Terminal">
     <div className="tm-header">
       <div className="tm-symbol">

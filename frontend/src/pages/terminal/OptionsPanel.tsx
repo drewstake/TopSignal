@@ -268,8 +268,31 @@ const OptionsSource = memo(function OptionsSource(props: Props & {gex: boolean})
   </div>;
 });
 
+function SpyOptions({desk}: {desk: Desk}) {
+  const {status, lines, spot, ratio} = useRead(desk.spy);
+  const {price} = useRead(desk.quote);
+  return <div className="tm-options"><div className="tm-option-source">
+    <div className="tm-source-head"><div className="tm-source"><strong>SPY → MES</strong>
+      <span className={lines.length ? "tm-up" : ""}>{status || "Layer off"}</span>
+      <span>0DTE · Primary walls</span>
+      {spot && ratio && <span>SPY midpoint ${px(spot)} × {ratio.toFixed(4)}</span>}
+    </div></div>
+    {lines.length ? <div className="tm-spy-walls">{lines.map(line => {
+      const call = line.side === "C";
+      return <div key={line.id} className="tm-metrics">
+        {metric(call ? "SPY call wall" : "SPY put wall", "$"+line.strike, line.detail[0], call ? "tm-down" : "tm-up")}
+        {metric("SPY Δ ($)", spot == null ? "—" : signed(line.strike-spot), "SPY strike minus SPY midpoint")}
+        {metric("Est. MES", px(line.price), line.detail[1])}
+        {metric("MES Δ (pts)", price == null ? "—" : signed(line.price-price), "Estimated wall minus last MES price")}
+      </div>;
+    })}</div> : <div className="tm-empty">{status ? "Waiting for fresh SPY walls and synchronized MES quotes." :
+      "Enable SPY in the chart header to show same-day walls."}</div>}
+  </div></div>;
+}
+
 export function Options({desk,select,gex}: {desk: Desk; select: Props["select"]; gex: boolean}) {
   const views = useRead(desk.options);
   useEffect(() => () => desk.hover.set(null), [desk,gex]);
+  if (desk.mes) return <SpyOptions desk={desk}/>;
   return <div className="tm-options">{views.map(view => <OptionsSource key={view.source+view.scope} desk={desk} select={select} view={view} gex={gex}/>)}</div>;
 }

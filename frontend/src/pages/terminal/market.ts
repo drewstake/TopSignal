@@ -11,6 +11,7 @@ import { useOrderBookStream } from "../bot/useOrderBookStream";
 import { useStreamVisibility } from "../bot/useStreamVisibility";
 import { price, type QqqLine } from "../bot/qqqOverlay";
 import type { OptionView } from "./options";
+import type { SpyView } from "./spy";
 
 export function atom<T>(initial: T) {
   let value = initial;
@@ -226,7 +227,7 @@ export function createDesk(market: BotChartMarket, owner: string) {
   const id = market.contract_id;
   const quote = atom<{ price: number | null; status?: PriceFeedStatus; warning?: string; move: number }>({ price: null, move: 0 });
   return {
-    market, owner, id, quote, tape: new TradeTape(id), store: new OrderBookStore(id, 10, 250),
+    market, owner, id, mes: id.startsWith("CON.F.US.MES."), quote, tape: new TradeTape(id), store: new OrderBookStore(id, 10, 250),
     publish(price: number | null, status: PriceFeedStatus, warning?: string) {
       const last = quote.get().price;
       quote.set({ price, status, warning, move: price != null && last != null ? price-last : 0 });
@@ -236,7 +237,7 @@ export function createDesk(market: BotChartMarket, owner: string) {
     sessionError: atom(false), now: atom(Date.now()),
     hover: atom<number | null>(null), selection: atom<QqqLine | null>(null),
     options: atom<OptionView[]>([]),
-    spy: atom<{status: string; lines: QqqLine[]}>({status: "", lines: []}),
+    spy: atom<SpyView>({status: "", lines: []}),
     lines: atom<QqqLine[]>([]),
   };
 }

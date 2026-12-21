@@ -189,6 +189,7 @@
 .tm-selection button { margin-left:auto; }
 .tm-metrics { display:flex; flex-wrap:wrap; gap: 12px 24px; justify-content:space-between; padding: 10px 0 13px; border-block:1px solid var(--line); }
 .tm-metrics strong { font-size:17px; }
+.tm-spy-walls { display:grid; grid-template-columns:repeat(auto-fit, minmax(min(100%, 420px), 1fr)); gap:12px 4%; }
 .tm-breakdown { display:grid; grid-template-columns: 1fr 1fr minmax(250px,.8fr); gap: min(2vw,36px); padding:10px 0; }
 .tm-walls > * { display:grid; width:100%; grid-template-columns: 1.1fr 1fr 1fr .75fr; text-align:right; align-items:center; padding: 3px 8px; gap:6px; }
 .tm-walls button { position:relative; line-height:1.6; font-family:var(--numbers); }

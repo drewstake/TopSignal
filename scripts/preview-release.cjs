@@ -13,6 +13,7 @@ const origin = "http://127.0.0.1:45819";
 const api = "http://127.0.0.1:8000";
 const id = "CON.F.US.MNQ.H27";
 const contract = { name: "MNQH27", id, tick_size: 0.25, symbol_id: "F.US.MNQ", active_contract: true };
+const mes = { ...contract, name:"MESH27", id:"CON.F.US.MES.H27", symbol_id:"F.US.MES" };
 
 function readBars(file) {
   if (!file) return [];
@@ -34,9 +35,10 @@ function candles(params, sample) {
   for (let i = Math.min(700, Number(params.limit)+1); i >= 0; i--) {
     const t = end-i*step;
     if (t < Date.parse(params.start) || (t+step > now && params.include_partial_bar !== "true")) continue;
-    const open = 26143+Math.round((Math.sin(i/8)*13+Math.sin(i/3)*3-i*.18)*4)/4;
+    const center = params.contract_id === mes.id ? 7303 : 26143;
+    const open = center+Math.round((Math.sin(i/8)*13+Math.sin(i/3)*3-i*.18)*4)/4;
     const close = open+Math.round(Math.sin(i*6.85)*16)/4;
-    const bar = sample.at(-1-i) ?? [open, Math.max(open,close)+2, Math.min(open,close)-2,
+    const bar = (params.contract_id === mes.id ? undefined : sample.at(-1-i)) ?? [open, Math.max(open,close)+2, Math.min(open,close)-2,
       close, Math.round(1500+1100*Math.sin(i*1.4))];
     rows.push({ id: null, contract_id: params.contract_id, symbol: params.symbol, unit: params.unit, unit_number,
       live: false, timestamp: new Date(t).toISOString(), open: bar[0], high: bar[1], low: bar[2], close: bar[3],
@@ -75,6 +77,7 @@ function marketStreams(apiOrigin) {
     if (u.origin !== apiOrigin || !/^\/api\/projectx\/market-(price|depth|trades)\/stream$/.test(u.pathname) ||
         (init?.method ?? "GET") !== "GET") return fallback(url, init);
     const contract_id = u.searchParams.get("contract_id");
+    const center = contract_id.includes(".MES.") ? 7303 : 26143;
     let timer, sequence = 0;
     const body = new ReadableStream({
       start(controller) {
@@ -84,10 +87,10 @@ function marketStreams(apiOrigin) {
         state();
         timer = setInterval(() => {
           if (window.offline) return state();
-          const timestamp = new Date().toISOString(), price = 26143+Math.round(3*Math.sin(++sequence*.35))*.25;
+          const timestamp = new Date().toISOString(), price = center+Math.round(3*Math.sin(++sequence*.35))*.25;
           if (u.pathname.includes("depth")) {
             const rows = side => Array.from({ length: 48 }, (_, i) => ({
-              price: 26143+side*(i+(side<0 ? 0 : 1))*.25, size: 3+((i*77+234+30*side+sequence)%19)+(i===2 ? 22 : 0) }));
+              price: center+side*(i+(side<0 ? 0 : 1))*.25, size: 3+((i*77+234+30*side+sequence)%19)+(i===2 ? 22 : 0) }));
             send("snapshot", { sequence, timestamp, bids: rows(-1), asks: rows(1) });
           } else if (u.pathname.includes("trades")) {
             send("trades", { dropped: 0, trades: [{ id: "trade"+sequence, timestamp, price, volume: sequence%21+1,
@@ -120,6 +123,7 @@ async function preview() {
   }
   const errors = [], captures = [];
   let status = "live";
+  let signal = {direction:"reject", side:"C", strike:731};
   const browser = await chromium.launch({ headless: true, args: ["--proxy-server=http://127.0.0.1:0", "--proxy-bypass-list=<-loopback>"] });
   try {
     const context = await browser.newContext({ serviceWorkers: "block", viewport: { width: 1920, height: 1080 } });
@@ -141,13 +145,18 @@ async function preview() {
         if (request.method() === "GET") {
           if (p === "/auth/local/status") return json({ enabled: true, mode: "trusted_device" });
           if (p === "/auth/local/session") return json({ user: { id: "fixture" }, expires_at: Date.now()/1000+3600 });
-          if (p.endsWith("/contracts/search")) return json([contract]);
+          if (p.endsWith("/contracts/search")) return json([params.search_text === "MES" ? mes : contract]);
           if (p.endsWith("/candles")) return json(candles(params, bars));
-          if (p.endsWith("/nasdaq-gex/terminal")) return json(options(status));
+          if (p.endsWith("/nasdaq-gex/terminal")) {
+            if (params.contract === mes.id) errors.push("Nasdaq chain requested for MES");
+            return json(options(status));
+          }
           if (p.endsWith("/nasdaq-gex/terminal/spy")) {
             const now = Date.now()/1000;
-            return json({ status, contract: id, available: now-2, server_time: now, expires: now+8,
-              ratio: 35.7743, walls: [{side:"C", strike:731, price:26151}, {side:"P", strike:730, price:26115.25}] });
+            const feed = {status, contract:params.contract, server_time:now, expires:now+2.5};
+            return json(params.contract === mes.id ?
+              {...feed, available:now-2, spot:730.5, spot_at:now-.1, call:731, put:730} :
+              {...feed, signal});
           }
           if (p.startsWith("/api/")) return json([]);
         }
@@ -178,8 +187,9 @@ async function preview() {
     const spyPut = page.locator(".tm-level").filter({hasText: "SPY Put $730"});
     const qqqCall = page.locator(".tm-level").filter({hasText: "QQQ Call wall"}).first();
     const toggle = name => page.getByRole("button", {name: name+" walls", exact:true}).click();
-    await spyCall.waitFor();
-    await spyPut.waitFor();
+    const indicator = page.getByRole("button", {name:"SPY confirmation"});
+    await indicator.filter({hasText:"Call $731 rejected"}).waitFor();
+    assert.equal(await spyCall.count()+await spyPut.count(), 0);
     async function liveChart() {
       await page.keyboard.press("l");
       await page.waitForTimeout(1200);
@@ -190,22 +200,40 @@ async function preview() {
       await page.waitForTimeout(350);
       await capture("terminal-"+width);
     }
+    await indicator.click();
+    await qqqCall.waitFor();
+    await page.reload();
+    await qqqCall.waitFor();
+    assert.equal(await indicator.getAttribute("aria-pressed"), "false");
+    await indicator.click();
+    await toggle("QQQ");
+    await qqqCall.waitFor({state:"detached"});
+    await indicator.filter({hasText:"Call $731 rejected"}).waitFor();
+    await toggle("QQQ");
+    const symbol = page.getByRole("combobox", {name:"Active contract"});
+    await symbol.selectOption(mes.id);
+    await qqqCall.waitFor({state:"detached"});
+    await spyCall.waitFor();
+    await spyPut.waitFor();
+    assert.equal(await indicator.count(), 0);
+    assert.match(await spyCall.innerText(), /7,308\.00/);
+    await liveChart();
+    await capture("spy-walls");
     await spyCall.click();
     await toggle("SPY");
     await spyCall.waitFor({state:"detached"});
     await spyPut.waitFor({state:"detached"});
-    await qqqCall.waitFor();
-    await page.reload();
-    await qqqCall.waitFor();
-    assert.equal(await page.getByRole("button", {name:"SPY walls"}).getAttribute("aria-pressed"), "false");
     await toggle("SPY");
-    await toggle("QQQ");
-    await qqqCall.waitFor({state:"detached"});
-    await spyCall.waitFor();
     await spyPut.waitFor();
+    signal = {direction:"reclaim", side:"P", strike:730};
+    await symbol.selectOption(id);
+    await qqqCall.waitFor();
+    await indicator.filter({hasText:"Put $730 reclaimed"}).waitFor();
+    assert.equal(await spyCall.count()+await spyPut.count(), 0);
     await liveChart();
-    await capture("spy-walls");
-    await toggle("QQQ");
+    await capture("spy-reclaim");
+    signal = undefined;
+    await indicator.filter({hasText:"No confirmation"}).waitFor();
     await page.getByRole("tab", { name: "GEX", exact: true }).click();
     await page.locator(".tm-strike").first().waitFor();
     await capture("gex");

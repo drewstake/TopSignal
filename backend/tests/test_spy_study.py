@@ -115,7 +115,7 @@ def test_quote_recorder_and_asof_join(tmp_path, monkeypatch):
     with closing(study.open_store(folder)) as db:
         s.wall = (NOW-1, NOW-2, 731, 733, 729, NOW+20, 20, 25)
         s.poll(db, None, folder, OWNER, None)
-        assert s.published == s.wall and s.quotes[-1].received == NOW
+        assert s.samples[-1][3] == s.wall and s.samples[-1][0] == NOW
         assert not list(analysis.spy_samples(db, NOW-.1))
         assert list(analysis.spy_samples(db, NOW))[0][3] == [('C', 733), ('P', 729)]
         db.execute('update walls set available=?', (NOW+1,))
@@ -125,7 +125,7 @@ def test_quote_recorder_and_asof_join(tmp_path, monkeypatch):
         study.open_store(folder)
 
 
-def test_terminal_spy_owner_delivery_freshness_and_shared_strike(monkeypatch):
+def test_terminal_spy_owner_delivery_and_freshness(monkeypatch):
     from fastapi import Response
     from app import nasdaq_gex_routes as routes
     from app.services.qqq_collector import collector
@@ -142,25 +142,37 @@ def test_terminal_spy_owner_delivery_freshness_and_shared_strike(monkeypatch):
         return asyncio.run(routes.terminal_spy(response, delivery, user))
     assert read()["status"] == "unavailable"
     s.spot = (NOW, 732)
-    s.quotes = (study.Quote(730, NOW-4), study.Quote(732, NOW))
-    s.wall = (NOW-1, NOW-2, 731, 731, 731, NOW+20, 20, 25)
-    with pytest.raises(ValueError):
-        s.project(contract, study.Quote(26280, NOW-2), NOW)
-    s.project(contract, study.Quote(26280, NOW-3.9), NOW)
-    assert "walls" not in read()  # not committed
-    s.published = s.wall
-    assert read()["walls"] == [dict(side=k, strike=731, price=26316) for k in "CP"]
+    s.wall = (NOW-1, NOW-2, 731, 733, 729, NOW+20, 20, 25)
+    assert "spot" not in read(delivery="CON.F.US.MES.H27")  # not committed
+    s.samples = ((NOW, NOW-.1, 732, s.wall),)
+    assert read()["status"] == "waiting"
     assert response.headers["Cache-Control"] == "private, no-store"
-    assert read(delivery="CON.F.US.ENQ.H27")["ratio"] == 36
-    assert "walls" not in read(delivery="CON.F.US.MNQ.M27")
-    assert "walls" not in read("other")
-    assert "walls" not in s.chart(contract, NOW+8)
+    mes = read(delivery="CON.F.US.MES.H27")
+    assert (mes["spot"], mes["call"], mes["put"]) == (732, 733, 729)
+    assert "spot" not in read("other", "CON.F.US.MES.H27")
+    assert "spot" not in read(delivery="CON.F.US.ENQ.H27")
+    assert s.chart(contract, NOW+3)["status"] == "unavailable"
     assert s.chart(contract, NOW+6*3600)["status"] == "closed"
-    s.quotes = (study.Quote(730, NOW+12),)
-    assert "walls" not in s.chart(contract, NOW+12)  # old projection
-    s.project(contract, study.Quote(26280, NOW+12), NOW+12)
-    s.wall = s.published = (*s.wall[:5], NOW+12, 20, 25)
-    assert "walls" not in s.chart(contract, NOW+12)  # expired chain
+    s.wall = None
+    assert read()["status"] == "unavailable"
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_terminal_spy_matches_report_without_nasdaq_price_lines(sign):
+    s = study.Study()
+    contract = "CON.F.US.MNQ.H27"
+    s.spot = (NOW, 730+sign*.10)
+    s.wall = (NOW-12, NOW-13, 730, 730, 730, NOW+15, 20, 25)
+    s.samples = tuple((t, p, m, s.wall) for t, p, m, _, _ in samples(sign))
+    result = s.chart(contract, NOW)
+    assert result["signal"] == dict(side="both", strike=730, direction="reclaim" if sign > 0 else "reject")
+    assert not {"call", "put", "walls", "ratio", "price", "spot"}.intersection(result)
+    s.samples += tuple((NOW+i, NOW+i-.1, 730+sign*.10, s.wall) for i in range(1, 8))
+    assert "signal" not in s.chart(contract, NOW+7)
+    final = (*s.wall[:3], 735, 725, *s.wall[5:])
+    s.wall = final
+    s.samples = (*s.samples[:-8], (NOW, NOW-.1, 730, final))
+    assert "signal" not in s.chart(contract, NOW)
 
 
 def samples(sign, start=-30):

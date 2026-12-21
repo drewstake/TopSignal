@@ -21,23 +21,25 @@ function ChartWarning({desk}: {desk: Desk}) {
   return <div className="tm-chart-note">
     {warning && <span className="tm-warn" title={warning}>{warning.includes("Stale") ? "Stale candles" : "Check candle coverage"}</span>}
     {note && <span>{note}</span>}
-    {spy.status && spy.status !== "Live" && <span>SPY · {spy.status}</span>}
+    {desk.mes && spy.status && spy.status !== "Live" && <span>SPY · {spy.status}</span>}
     {price != null && <strong>↕ {px(price)}</strong>}
   </div>;
 }
 
-function Settings({layout: l, change}: {layout: Layout; change: Change}) {
+function Settings({layout: l, change, mes}: {layout: Layout; change: Change; mes: boolean}) {
   return <Popup title="Layers & appearance" icon="layers" caption="Layers">
-    <div className="tm-checks">{(Object.keys(layers) as Layer[]).map(k => <label key={k}>
+    <div className="tm-checks">{(Object.keys(layers) as Layer[]).map(k =>
+      mes && ["qqq","secondary","flip","clusters","move","weighted"].includes(k) ? null : <label key={k}>
       <input type="checkbox" checked={l.flags[k]} onChange={() => change({flags: {...l.flags, [k]: !l.flags[k]}})}/>
-      {layers[k]}</label>)}</div>
+      {k === "spy" && !mes ? "SPY confirmation" : layers[k]}</label>)}</div>
     <div className="tm-row">
-      <label>Walls per side<select value={l.count} onChange={e => change({ count: Number(e.target.value) })}>
-        {[1,2,3,4,5].map(n => <option key={n}>{n}</option>)}</select></label>
+      {!mes && <label>Walls per side<select value={l.count} onChange={e => change({ count: Number(e.target.value) })}>
+        {[1,2,3,4,5].map(n => <option key={n}>{n}</option>)}</select></label>}
       <NumberField label="Fast" value={l.fast} max={500} set={fast => change({fast})}/>
       <NumberField label="Slow" value={l.slow} max={500} set={slow => change({slow})}/>
     </div>
-    <p>Dashed SPY lines show the strongest same-day call and put walls at estimated futures prices. Calls and Puts filter both ETFs. Wall zones extend halfway to neighboring strikes. Hover for the range and source. The VWAP curve uses chart bars. The right-side VWAP uses five-minute bars. Both reset at 18:00 ET. Volume profile uses observed trades since connection.</p>
+    <p>{mes ? "Dashed SPY lines show the primary 0DTE walls at estimated MES prices." :
+      "SPY confirmation shows the latest reclaim or rejection on SPY itself for up to 10 seconds. Wall zones extend halfway to neighboring strikes."} Hover for details. The VWAP curve uses chart bars. The right-side VWAP uses five-minute bars. Both reset at 18:00 ET. Volume profile uses observed trades since connection.</p>
   </Popup>;
 }
 
@@ -117,7 +119,7 @@ function ChartTools({handles, layout, change, desk}: {handles: Handles | null; l
   }, [live]);
   return <div className="tm-tool-row">
     <Measure handles={handles} frame={layout.frame}/>
-    <Settings layout={layout} change={change}/>
+    <Settings layout={layout} change={change} mes={desk.mes}/>
     <Tool icon="live" title="Return to live · L" onClick={live}>Live</Tool>
   </div>;
 }
