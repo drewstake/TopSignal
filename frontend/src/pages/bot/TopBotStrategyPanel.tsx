@@ -152,7 +152,7 @@ export function TopBotStrategyPanel({ accountId, bot, demoMode, versionLabels }:
       TopBot closes any open position it manages at the cutoff. Exchange early closes can shorten the window.</p>
     {stats?.depth && <p className="topbot-muted">Entry check: {stats.depth.ready
       ? `${stats.depth.bid_total} bid / ${stats.depth.ask_total} ask · ${((stats.depth.imbalance ?? 0) * 100).toFixed(1)}% imbalance` +
-        (reclaim ? " · First confirmed reclaim" : ` · ${(stats.depth.persistence_seconds ?? 0).toFixed(0)}s sustained`)
+        (reclaim ? " · Confirmed reclaim" : ` · ${(stats.depth.persistence_seconds ?? 0).toFixed(0)}s sustained`)
       : stats.depth.reason}</p>}
     <p className="topbot-footnote">Stopping entries keeps protection and position management active. {future && (fixed ? "The fixed stop and target stay at the broker if the worker disconnects." : "The broker stop stays in place if the worker disconnects. Trailing resumes with the worker.")}</p>
     {error && <p aria-live="polite" className="text-app-warning">{error}{stats && " Showing the last received results."}</p>}

@@ -70,7 +70,9 @@ def decisions(events):
         s = d['setup']
         wall = s['side'], s['strike']
         directional = (*wall, s['direction'])
-        if d['reason'] == 'confirmed':
+        # A wall can confirm repeatedly before a fill. Keep this study's
+        # first confirmation and first opposite direction per wall.
+        if d['reason'] == 'confirmed' and wall not in used:
             used.add(wall)
             scope = 'current'
         elif wall not in used or directional in used:

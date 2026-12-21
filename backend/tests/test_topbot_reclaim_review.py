@@ -28,7 +28,7 @@ def monitored(tmp_path, monkeypatch):
         stream = {"state": WorkerDepthState(CONTRACT_ID)}
         monkeypatch.setitem(feed.streams, (str(USER_A), CONTRACT_ID), stream)
         wakes = []
-        wall.release(wall.checkpoint(run, config, lambda: wakes.append(True), NOW))
+        wall.release(wall.checkpoint(run, config, lambda: wakes.append(True), NOW, set()))
         publish(monkeypatch)
         detector = stream["reclaims"][9001]
         def step(seconds, distance, **kwargs):
@@ -80,7 +80,7 @@ def test_reservation_is_observation_only_and_tracks_executable_prices(db_session
     detector, step, wakes, _, _ = monitored
     for i, offset in enumerate([7, 0, 2, 2, 7, 0, 2, 2, 39, 38]):
         step(i*.3, offset, weight=0 if i == 2 else 1)
-    assert wakes == [True] and detector.used == {"C:500"} and not detector.signal
+    assert wakes == [True] and not detector.used and not detector.signal
     assert detector.until == pytest.approx(NOW.timestamp()+126.6, abs=.001, rel=0)
     reserved, first = history(db_session)
     assert first["decision"]["reason"] == "confirmed" and reserved["reason"] == "reservation"
@@ -110,7 +110,7 @@ def test_wait_expiry_finishes_only_the_observed_approach(db_session, monitored):
     # A distinct subsequent approach remains eligible for the first trade.
     step(2.4, 0)
     step(2.7, 2)
-    assert wakes == [True] and detector.signal and detector.used == {"C:500"}
+    assert wakes == [True] and detector.signal and not detector.used
     assert len(history(db_session)) == 2
 
 
@@ -118,7 +118,7 @@ def test_routing_reason_and_interrupted_outcome(db_session, monitored):
     _, step, _, run, config = monitored
     for i, offset in enumerate([7, 0, 2]):
         step(i*.3, offset)
-    ticket = wall.checkpoint(run, config, lambda: None, NOW+timedelta(seconds=1))
+    ticket = wall.checkpoint(run, config, lambda: None, NOW+timedelta(seconds=1), set())
     wall.release(ticket)
     route(ticket, "risk_blocked", codes=["proposed_stop_risk_exceeds_daily_loss_budget"], decision_id=81)
     route(ticket, "second_call")
@@ -146,6 +146,7 @@ def test_verified_trade_supersedes_simulation_and_acceptance_is_not_a_fill(db_se
     db_session.commit()
     row, = history(db_session)
     assert row["status"] == "unresolved" and row["actual"]["status"] == "submitted"
+    assert not wall.filled_levels(db_session, run, NOW)
     assert row["simulation"]["net"] < 0 and "net_pnl_usd" not in row["actual"]
     filled = dict(stats_status="complete", entry_at=NOW.isoformat(), entry_price=20000., exit_price=20036.,
                   exit_reason="take_profit", net_pnl_usd=70.78, fees_usd=1.22)
@@ -154,11 +155,45 @@ def test_verified_trade_supersedes_simulation_and_acceptance_is_not_a_fill(db_se
     row, = history(db_session)
     assert row["status"] == "closed" and row["reason"] == "take_profit"
     assert row["actual"]["net_pnl_usd"] == 70.78
+    assert wall.filled_levels(db_session, run, NOW) == {"C:500"}
     assert row["simulation"]["net"] < 0
     attempt.bot_run_id = 999
     db_session.commit()
     rows = history(db_session)
     assert any(r.get("missing_approach") and r.get("actual") for r in rows)
+
+
+def test_filled_walls_are_scoped_to_bot_and_eastern_day_across_runs(db_session):
+    run = fake_run()
+
+    def order(strike, side="C", *, filled=True, revision=wall.REVISION, **changes):
+        setup = dict(side=side, strike=strike)
+        request = {"entryEvidence": {"signal": {"reclaim": setup}},
+                   "strategySnapshot": {"rules": {"entry": {"revision": revision}}},
+                   "timeExit": {"runner": {"entry_at": NOW.isoformat()} if filled else {}}}
+        values = dict(user_id=USER_A, account_id=9001, bot_config_id=40, bot_run_id=99,
+                      execution_mode="live", size=1, contract_id=CONTRACT_ID, status="submitted",
+                      created_at=NOW, raw_request=request, side="BUY")
+        db_session.add(BotOrderAttempt(**{**values, **changes}))
+
+    order(500, contract_id="CON.F.US.MNQ.H27")
+    order(500, "P", status="cancelled")
+    order(501, created_at=NOW.replace(hour=4, minute=59))
+    order(502, user_id="00000000-0000-0000-0000-000000000099")
+    order(503, account_id=9002)
+    order(504, bot_config_id=41)
+    order(505, execution_mode="dry_run")
+    order(506, revision="dom_contrarian_v1")
+    for strike, status in enumerate(("submitted", "cancelled", "pending", "submission_unknown",
+                                     "blocked", "rejected", "error"), 510):
+        order(strike, status=status, filled=False)
+    db_session.commit()
+    assert wall.filled_levels(db_session, run, NOW) == {"C:500", "P:500"}
+    assert not wall.filled_levels(db_session, run, NOW+timedelta(days=1))
+    order(520, side=None)
+    db_session.commit()
+    with pytest.raises(ValueError, match="Cannot identify"):
+        wall.filled_levels(db_session, run, NOW)
 
 
 def test_short_stop_and_session_cutoff_simulation():

@@ -141,14 +141,14 @@ def test_pending_write_cannot_override_invalid_inputs(monkeypatch, fault):
     assert wall.primary_walls(owner, CONTRACT_ID, NOW+timedelta(seconds=1)) is None
 
 
-def approach(monkeypatch, run, now=NOW, direction=1, weight=1):
+def approach(monkeypatch, run, now=NOW, direction=1, weight=1, *, filled=()):
     publish(monkeypatch, now)
     book = WorkerDepthState(CONTRACT_ID)
     stream = {"state": book}
     monkeypatch.setitem(feed.streams, (str(USER_A), CONTRACT_ID), stream)
     config = SimpleNamespace(contract_id=CONTRACT_ID)
     wakes = []
-    wall.release(wall.checkpoint(run, config, lambda: wakes.append(1), now))
+    wall.release(wall.checkpoint(run, config, lambda: wakes.append(1), now, set(filled)))
     detector = stream["reclaims"][9001]
     for i, offset in enumerate([6, 4, 0, 2]):
         at = now + timedelta(seconds=i*.3)
@@ -159,11 +159,11 @@ def approach(monkeypatch, run, now=NOW, direction=1, weight=1):
 
 
 def fake_run(**kwargs):
-    return SimpleNamespace(user_id=USER_A, account_id=9001, id=1, raw_state=kwargs)
+    return SimpleNamespace(user_id=USER_A, account_id=9001, bot_config_id=40, id=1, raw_state=kwargs)
 
 
 @pytest.mark.parametrize("direction,side", [(1, "BUY"), (-1, "SELL")])
-def test_freeze_first_level_commit_before_release_and_never_reuse(monkeypatch, direction, side):
+def test_reserve_before_release_and_retry_only_a_new_reclaim_after_wait(monkeypatch, direction, side):
     run = fake_run()
     book, detector, wakes = approach(monkeypatch, run, direction=direction)
     assert wakes == [1]
@@ -171,24 +171,48 @@ def test_freeze_first_level_commit_before_release_and_never_reuse(monkeypatch, d
     at = NOW + timedelta(seconds=1)
     def snapshot():
         return wall.snapshot(USER_A, 9001, CONTRACT_ID, now=at)
-    ticket = wall.checkpoint(run, SimpleNamespace(contract_id=CONTRACT_ID), lambda: None, at)
+    config = SimpleNamespace(contract_id=CONTRACT_ID)
+    ticket = wall.checkpoint(run, config, lambda: None, at, set())
     assert not snapshot()["ready"]
     wall.release(ticket)
     assert strategy.qualifying_action(snapshot(), PARAMS) == side
     assert not wall.snapshot(USER_A, 9002, CONTRACT_ID, now=at)["ready"]
     assert not wall.snapshot(USER_A, 9001, CONTRACT_ID, now=at+timedelta(seconds=2))["ready"]
-    assert run.raw_state["wall_reclaim"]["used"] == ["C:500"]
-    _, restarted, wakes = approach(monkeypatch, run, NOW+timedelta(seconds=150), -direction)
+    assert run.raw_state["wall_reclaim"]["used"] == []
+    assert wall.checkpoint(run, config, lambda: None, at, set()) is None
+    assert not snapshot()["ready"]
+    _, waiting, wakes = approach(monkeypatch, run, NOW+timedelta(seconds=125), -direction)
+    assert not wakes and waiting.signal is None
+    _, retry, wakes = approach(monkeypatch, run, NOW+timedelta(seconds=127), direction)
+    assert wakes == [1] and strategy.qualifying_action(retry.signal, PARAMS) == side
+    assert retry.signal["episode_at"] != detector.signal["episode_at"]
+
+
+def test_old_confirmations_are_replaced_by_fills_across_runs_and_days(monkeypatch):
+    run = fake_run(wall_reclaim=dict(day="2026-12-16", used=["C:500", "C:501"], until=NOW.timestamp()+10))
+    _, waiting, wakes = approach(monkeypatch, run, filled={"C:501"})
+    assert not wakes and not waiting.signal
+    assert run.raw_state["wall_reclaim"] == dict(day="2026-12-16", used=["C:501"], until=NOW.timestamp()+10)
+    _, retry, _ = approach(monkeypatch, run, NOW+timedelta(seconds=15), filled={"C:501"})
+    assert retry.signal
+    # A fill recorded before this signal is released vetoes it even on the same worker.
+    config = SimpleNamespace(contract_id=CONTRACT_ID)
+    at = NOW+timedelta(seconds=16)
+    wall.release(wall.checkpoint(run, config, lambda: None, at, {"C:500", "C:501"}))
+    assert not wall.snapshot(USER_A, 9001, CONTRACT_ID, now=at)["ready"]
+    assert run.raw_state["wall_reclaim"]["used"] == ["C:500", "C:501"]
+    run.id += 1
+    _, restarted, wakes = approach(monkeypatch, run, NOW+timedelta(seconds=150), -1, filled={"C:500", "C:501"})
     assert wakes == [1] and restarted.signal is None and restarted.reason == "Level already used today"
-    _, tomorrow, _ = approach(monkeypatch, run, NOW+timedelta(days=1), -direction)
+    _, tomorrow, _ = approach(monkeypatch, run, NOW+timedelta(days=1), -1)
     assert tomorrow.signal
 
 
 @pytest.mark.parametrize("direction,side", [(1, "BUY"), (-1, "SELL")])
 @pytest.mark.parametrize("weight", [0, .3, -3])
-def test_price_reclaim_trades_once_and_records_imbalance(monkeypatch, direction, side, weight):
+def test_price_reclaim_reserves_once_and_records_imbalance(monkeypatch, direction, side, weight):
     book, detector, wakes = approach(monkeypatch, fake_run(), direction=direction, weight=weight)
-    assert wakes == [1] and detector.used == {"C:500"}
+    assert wakes == [1] and not detector.used
     assert detector.signal["imbalance"] == pytest.approx(direction*weight/10)
     assert detector.signal["reclaim"]["imbalance_required"] is False
     assert strategy.qualifying_action(detector.signal, PARAMS) == side
@@ -309,7 +333,7 @@ def test_broker_dispatch_brackets_and_session_close(db_session, monkeypatch, ope
     monkeypatch.setattr(wall, "equity_window", lambda dt: (now.timestamp()-3600, now.timestamp()+3600))
     book, detector, _ = approach(monkeypatch, armed.run, now-timedelta(seconds=1),
                                  weight=0 if scenario == "weaken" else 1)
-    ticket = wall.checkpoint(armed.run, config, lambda: None, now)
+    ticket = wall.checkpoint(armed.run, config, lambda: None, now, wall.filled_levels(db_session, armed.run, now))
     db_session.commit()
     wall.release(ticket)
     assert detector.released
@@ -328,6 +352,7 @@ def test_broker_dispatch_brackets_and_session_close(db_session, monkeypatch, ope
         client=client, run=armed.run, dry_run=False, confirm_live_order_routing=True, worker_lease_token=token)
     entry = result.order_attempt
     assert entry, [(e.code, e.message) for e in result.risk_events]
+    assert not wall.filled_levels(db_session, armed.run, now)
     if scenario == "incomplete":
         assert entry.status == "blocked" and not client.place_order_calls
         assert "depth_unavailable" in entry.raw_request["entryEvidence"]["dispatch"]["failed_checks"]
@@ -369,6 +394,7 @@ def test_broker_dispatch_brackets_and_session_close(db_session, monkeypatch, ope
         db_session.commit()
         return entry.raw_request["timeExit"]
     plan = check(3)
+    assert wall.filled_levels(db_session, armed.run, now) == {"C:500"}
     assert plan["runner"]["confirmed_target"] == 20038.25
     if scenario == "legacy":
         assert datetime.fromisoformat(plan["deadline"]) == fill+timedelta(seconds=120)
@@ -385,6 +411,7 @@ def test_broker_dispatch_brackets_and_session_close(db_session, monkeypatch, ope
             client.trades.append(dict(account_id=9001, contract_id=CONTRACT_ID, order_id=order_id,
                 side="SELL", size=1, price=price, timestamp=fill+timedelta(seconds=900), fees=.61, voided=False))
             closed = check(901)["runner"]
+            assert wall.filled_levels(db_session, armed.run, now) == {"C:500"}
             assert closed["stats_status"] == "complete" and closed["exit_reason"] == scenario
             assert closed["hold_seconds"] == 900 and closed["exit_price"] == price
             assert not client.close_position_calls

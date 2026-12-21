@@ -204,6 +204,13 @@ def test_comparison_excludes_gaps_and_unscored_paths():
     assert d["both_minus_qqq_only"] == dict(win_rate=1, average_net=20)
 
 
+def test_retries_do_not_duplicate_the_first_confirmation_study():
+    events = [(i, str(i), dict(setup=dict(side='C', strike=680, direction=sign),
+                                recovered=True, reason='confirmed'))
+              for i, sign in enumerate((-1, -1, 1, 1))]
+    assert [(t, scope) for t, _, _, scope in analysis.decisions(events)] == [(0, 'current'), (2, 'additional')]
+
+
 def test_report_uses_existing_history_and_separates_simulations(tmp_path):
     def database(name, filename):
         folder = tmp_path/name/OWNER

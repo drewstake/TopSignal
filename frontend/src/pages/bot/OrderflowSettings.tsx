@@ -76,7 +76,7 @@ export function OrderflowSettings({ bot, onChanged }: { bot: BotConfig; onChange
     {reclaim ? <>
       <p className="topbot-muted">TopBot watches the strongest same-day QQQ call and put levels. Once MNQ comes within 5 points, it has 30 seconds to touch the level and recover 2 points without leaving that band.</p>
       <p className="topbot-muted">A bounce from above signals a long. A rejection from below signals a short. The spread must be 1 point or less. TopBot records imbalance across the nearest 10 levels per side for review only.</p>
-      <p className="topbot-muted">Only the first qualifying reclaim per strike and option type each day can trigger a trade. The 126-second wait after each candidate applies only to new entries.</p>
+      <p className="topbot-muted">TopBot counts a wall as used only after an entry fills. The limit is one trade per strike and option type each New York day. After each candidate, TopBot waits 126 seconds and requires a fresh setup.</p>
     </> : <p className="topbot-muted">{current.strategy_params.imbalance_direction === "following" ? "Bid-heavy → long · Ask-heavy → short" : "Bid-heavy → short · Ask-heavy → long"}
       {" · "}{timerPercent}% imbalance for {current.strategy_params.persistence_seconds ?? 30} seconds to qualify</p>}
     <div className="my-3">

@@ -1,10 +1,10 @@
 """One Eastern day of setup evidence, joined to authoritative order attempts."""
-from datetime import datetime, time, timedelta, timezone
+from datetime import datetime, timezone
 import sqlite3
 
 from ..models import BotOrderAttempt
 from .topbot_depth import feed
-from .topbot_reclaim import REVISION
+from .topbot_reclaim import day_attempts
 from .topbot_reclaim_log import read, writer
 from .topbot_reclaim_review import identity
 from .trading_day import TRADING_TZ
@@ -22,17 +22,6 @@ def _worker(scope, now):
                 if now - detector.touched <= 30:
                     result.update(heartbeat=detector.touched, sample=detector.last or None, reason=detector.reason)
     return result
-
-
-def _attempts(db, scope, day):
-    owner, account, config = scope
-    start = datetime.combine(day, time.min, TRADING_TZ)
-    end = start+timedelta(days=1)
-    return db.query(BotOrderAttempt).filter_by(user_id=owner, account_id=account, bot_config_id=config).filter(
-        BotOrderAttempt.created_at >= start.astimezone(timezone.utc),
-        BotOrderAttempt.created_at < end.astimezone(timezone.utc),
-        BotOrderAttempt.raw_request["strategySnapshot"]["rules"]["entry"]["revision"].as_string() == REVISION
-    ).order_by(BotOrderAttempt.id).all()
 
 
 def _actual(order):
@@ -107,7 +96,7 @@ def report(db, owner, account, config, day=None, *, now=None):
             continue
         row = rows.setdefault(key, dict(id=key, at=at))
         row[stage] = {**data, "at": at}
-    for order in _attempts(db, scope, day):
+    for order in day_attempts(db, scope, day).order_by(BotOrderAttempt.id):
         request = order.raw_request
         signal = (request.get("entryEvidence") or {}).get("signal") or {}
         s = signal.get("reclaim") or {}

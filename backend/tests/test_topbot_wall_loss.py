@@ -58,7 +58,7 @@ def test_locked_dispatch_uses_bot_budget_and_account_target(db_session, monkeypa
     db_session.commit()
     monkeypatch.setattr(wall, "equity_window", lambda dt: (now.timestamp()-3600, now.timestamp()+3600))
     approach(monkeypatch, armed.run, now-timedelta(seconds=1), weight=1)
-    ticket = wall.checkpoint(armed.run, config, lambda: None, now)
+    ticket = wall.checkpoint(armed.run, config, lambda: None, now, wall.filled_levels(db_session, armed.run, now))
     db_session.commit()
     wall.release(ticket)
     result = bot_service.evaluate_bot_config(db_session, user_id=USER_A, config=config, account=None,
@@ -81,6 +81,41 @@ def config(db_session):
 def check(db, config, client, now=NOW):
     return guard.poll(USER_A, 9001, CONTRACT_ID, client, LIMITS, now=now,
                       load_loss_scope=lambda at: WallLoss.load(db, USER_A, 9001, config.id, at))
+
+
+def test_worker_refreshes_fills_while_reconciliation_blocks_entries(session_factory, monkeypatch):
+    import app.bot_worker as worker
+    from app.models import BotConfig, BotRun
+    from app.services.topbot_depth import WorkerDepthState, feed
+
+    _seed_run(session_factory, dry_run=False, started_at=NOW-timedelta(hours=1))
+    until = NOW.timestamp()+45
+    with session_factory() as db:
+        config, run = db.get(BotConfig, 1), db.get(BotRun, 1)
+        config.strategy_type, config.strategy_params = "topbot_adaptive", PARAMS
+        run.raw_state = {**run.raw_state, "wall_reclaim": dict(day="2026-12-17", used=["C:500"], until=until)}
+        request = {"entryEvidence": {"signal": {"reclaim": dict(side="C", strike=501)}},
+                   "strategySnapshot": {"rules": {"entry": PARAMS}}, "timeExit": {"runner": {}}}
+        order = attempt(db, config, "accepted", user_id=run.user_id, account_id=run.account_id, raw_request=request)
+        monkeypatch.setitem(feed.streams, (run.user_id, config.contract_id), {"state": WorkerDepthState(config.contract_id)})
+        db.commit()
+
+    runtime = _runtime(session_factory)
+    monkeypatch.setattr(runtime, "_client_for_user", lambda owner: object())
+    monkeypatch.setattr(worker, "evaluate_bot_config", lambda *a, **k: pytest.fail("Awaiting reconciliation"))
+    for filled in (False, True):
+        if filled:
+            with session_factory() as db:
+                db.get(BotOrderAttempt, order.id).raw_request = {
+                    **request, "timeExit": {"runner": {"entry_at": NOW.isoformat()}}}
+                db.commit()
+        result = runtime._process_run(run_id=1, now=NOW, startup_recovery=False,
+                                      blocked_accounts={("user-a", 101)}, probe_provider=False, probed_users=set())
+        assert not result["evaluated"]
+        with session_factory() as db:
+            ledger = db.get(BotRun, 1).raw_state["wall_reclaim"]
+            assert ledger["used"] == (["C:501"] if filled else [])
+            assert ledger["until"] == until
 
 
 def test_background_poll_still_waits_for_manual_position_without_latching(session_factory, monkeypatch):

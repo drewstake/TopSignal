@@ -1,11 +1,12 @@
-"""First MNQ price reclaim of each published QQQ 0DTE primary wall.
+"""One filled MNQ entry per published QQQ 0DTE primary wall each day.
 
 Only the worker registers a detector. Book callbacks are in-memory only and
 run under the existing depth lock. The worker commits reservations before
 exposing an episode to the ordinary entry, risk and dispatch checks.
 """
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
+import math
 from time import time
 
 from .trading_day import TRADING_TZ
@@ -18,6 +19,43 @@ RESERVE = 126
 
 def selected(params):
     return isinstance(params, dict) and params.get("revision") == REVISION
+
+
+def day_attempts(db, scope, day):
+    """All runs and deliveries of one wall bot on one New York calendar day."""
+    from ..models import BotOrderAttempt
+    owner, account, config = scope
+    start = datetime.combine(day, datetime.min.time(), TRADING_TZ)
+    end = start + timedelta(days=1)
+    return db.query(BotOrderAttempt).filter_by(user_id=owner, account_id=account, bot_config_id=config).filter(
+        BotOrderAttempt.created_at >= start.astimezone(timezone.utc),
+        BotOrderAttempt.created_at < end.astimezone(timezone.utc),
+        BotOrderAttempt.raw_request["strategySnapshot"]["rules"]["entry"]["revision"].as_string() == REVISION
+    )
+
+
+def level_key(setup):
+    strike = setup.get("strike") if isinstance(setup, dict) else None
+    if (type(strike) not in (int, float) or not math.isfinite(strike) or strike <= 0
+            or setup.get("side") not in ("C", "P")):
+        raise ValueError("Cannot identify the QQQ wall for this entry")
+    return f"{setup['side']}:{strike:g}"
+
+
+def filled_levels(db, run, now):
+    """Read verified entry fills before taking the depth lock, including open trades."""
+    from ..models import BotOrderAttempt
+    scope = run.user_id, run.account_id, run.bot_config_id
+    orders = day_attempts(db, scope, now.astimezone(TRADING_TZ).date())
+    request = BotOrderAttempt.raw_request
+    # The runner stamps entry_at only after matching broker executions. A
+    # cancelled parent can have a fill. An acknowledged order may have none.
+    fills = orders.filter(
+        BotOrderAttempt.execution_mode == "live",
+        BotOrderAttempt.status.in_(("submitted", "cancelled")),
+        request["timeExit"]["runner"]["entry_at"].as_string().isnot(None),
+    ).with_entities(request["entryEvidence"]["signal"]["reclaim"])
+    return {level_key(setup) for setup, in fills}
 
 
 def equity_window(now):
@@ -127,7 +165,9 @@ class Detector:
         self.run_id = run_id
         self.wake = wake
         self.day = saved.get("day")
-        self.used = set(saved.get("used", []))
+        # Older ledgers counted confirmations. Rebuild from fills at each
+        # checkpoint, retaining the independent reservation across restarts.
+        self.used = set()
         self.until = saved.get("until", 0)
         self.last = self.touched = 0
         self.signal = self.released = None
@@ -150,6 +190,12 @@ class Detector:
     def ledger(self):
         return dict(day=self.day, used=sorted(self.used), until=self.until)
 
+    def start_day(self, now):
+        day = now.astimezone(TRADING_TZ).date().isoformat()
+        if day != self.day:
+            self.reset("Waiting for a new approach", now.timestamp())
+            self.day, self.used, self.until = day, set(), 0
+
     def observe(self, book, now, *, discontinuity=False):
         at = now.timestamp()
         if discontinuity or at < self.last:
@@ -169,10 +215,7 @@ class Detector:
                 log_review(self.review, "reserved", at, None, None, book, False)
             self.reset("Worker inactive" if at - self.touched > 30 else "Outside the QQQ entry window", at)
             return
-        day = now.astimezone(TRADING_TZ).date().isoformat()
-        if day != self.day:
-            self.reset("Waiting for a new approach", at)
-            self.day, self.used, self.until = day, set(), 0
+        self.start_day(now)
         if at < self.until:
             if self.signal and not self.valid(book, now):
                 self.reset("Reclaim expired", at)
@@ -213,13 +256,11 @@ class Detector:
             return
         self.previous = None
         self.until = at + RESERVE
-        key = f"{s['side']}:{s['strike']:g}"
-        if key in self.used:
+        if level_key(s) in self.used:
             self.reason = "Level already used today"
             reason = "level_used"
         else:
-            self.used.add(key)
-            self.reason = "First confirmed reclaim"
+            self.reason = "Confirmed reclaim"
             reason = "confirmed"
             self.signal = dict(**quote, reclaim=s, ready=True, reason=self.reason, evidence=book.evidence_snapshot(),
                                episode_at=now.isoformat(), persistence_seconds=0)
@@ -241,7 +282,7 @@ class Detector:
         return q
 
 
-def checkpoint(run, config, wake, now):
+def checkpoint(run, config, wake, now, filled):
     """Called with runner and config locked. Return a token for post-commit release."""
     from .topbot_depth import feed
     with feed.lock:
@@ -267,9 +308,17 @@ def checkpoint(run, config, wake, now):
         detector.touched = now.timestamp()
         detector.wake = wake
         detector.released = None
+        detector.start_day(now)
+        detector.used = filled
+        if detector.signal and level_key(detector.signal["reclaim"]) in filled:
+            detector.signal = None
+            detector.reason = "Level already used today"
         if saved == detector.ledger():
             return None
         run.raw_state = {**state, "wall_reclaim": detector.ledger()}
+        # A fill update alone must never release an old signal again.
+        if saved.get("until") == detector.until:
+            return None
         return detector, detector.signal
 
 

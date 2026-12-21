@@ -802,7 +802,10 @@ class BotWorkerRuntime:
             from .services import topbot_reclaim as reclaim
             from .services.topbot_reclaim_review import route
             wall = dom_run and reclaim.selected(dom_params)
-            ticket = reclaim.checkpoint(run, config, self._wake_for_entry, now) if wall else None
+            ticket = None
+            if wall:
+                filled = reclaim.filled_levels(db, run, now)
+                ticket = reclaim.checkpoint(run, config, self._wake_for_entry, now, filled)
             db.commit()
             reclaim.release(ticket)
             account_blocked = (user_id, account_id) in blocked_accounts

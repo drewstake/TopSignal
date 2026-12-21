@@ -14,6 +14,8 @@ it("shows imbalance as observation only for wall reclaims and keeps the fixed ex
   expect(screen.queryByText(/seconds to qualify/)).toBeNull();
   expect(screen.getByLabelText<HTMLInputElement>(/Contracts/).disabled).toBe(true);
   expect(screen.getByText(/records imbalance.*for review only/)).toBeTruthy();
+  expect(screen.getByText(/only after an entry fills.*126 seconds.*fresh setup/)).toBeTruthy();
+  expect(screen.queryByText(/first qualifying reclaim/i)).toBeNull();
   expect(screen.queryByLabelText(/Minimum entry/)).toBeNull();
   expect(screen.queryByText(/checks the entry imbalance|10%/)).toBeNull();
   expect(screen.getByLabelText<HTMLInputElement>(/Stop-loss/).value).toBe("24");
