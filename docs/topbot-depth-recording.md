@@ -184,8 +184,12 @@ The service and the API use the same credential-scoped market login in
 encrypted with a key derived from the broker credential and refreshed under a
 cross-process lock. The API resolves this directory from its existing recorder
 status path. Only Market Hub connections use the cache. The study and MNQ chart
-share their read-only market subscription. Account subscriptions, broker REST
-requests and the worker's own depth book retain their original paths.
+share their read-only market subscription. On this host the MES chart requests
+depth and trades for its own delivery on the same user's existing connection.
+The last price comes from a ProjectX trade with its original timestamp. A
+rejected trade subscription leaves the book available and marks the trade
+feed unavailable. MES prints stay out of the MNQ study. Account subscriptions,
+broker REST requests and the worker's own depth book retain their original paths.
 
 Install recorder upgrades into a new protected tool directory. Preserve the
 old task XML, configuration, code hashes, interpreter, service identity,

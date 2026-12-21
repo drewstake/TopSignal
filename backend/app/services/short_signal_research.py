@@ -17,6 +17,7 @@ from .projectx_order_book import ProjectXMarketDepthSession, _parse_decimal, _pa
 from .trading_day import futures_session_is_open
 
 MNQ = re.compile(r"CON\.F\.US\.MNQ\.[A-Z]\d{2}")
+MES = re.compile(r"CON\.F\.US\.MES\.[HMUZ]\d{2}")
 MAX_PRINT_SILENCE = 10  # Seconds. A quiet or stalled trade subscription is uncertain.
 MAX_PROVIDER_LAG = 2
 TAPES = {}
@@ -124,8 +125,9 @@ class StudyChartSubscriber:
         return False
 
     def put_nowait(self, event):
-        if event["event"] == "state":
-            self.deliver(event)
+        # Ignore the book fan-out. The session delivers trade-specific
+        # state separately because ProjectX can accept depth alone.
+        pass
 
     def deliver(self, event):
         if self.trades:
@@ -137,13 +139,21 @@ class StudyChartSubscriber:
             self.output.put_nowait(event)
 
 
+def _shares_depth_hub(user_id, contract):
+    # The recording host already has a per-user Market Hub connection.
+    # MES needs its own trade subscription there, without an MNQ study tape.
+    return bool(os.getenv("TOPSIGNAL_DEPTH_RECORDER_STATUS")
+                and (MES.fullmatch(contract) or (user_id, contract) in TAPES))
+
+
 async def subscribe_chart(depth, prices, *, user_id, client, contract_id, trades=False):
     args = dict(user_id=user_id, client=client, contract_id=contract_id)
-    if (user_id, contract_id.strip()) not in TAPES or not os.getenv("TOPSIGNAL_DEPTH_RECORDER_STATUS"):
+    if not _shares_depth_hub(user_id, contract_id.strip()):
         return await prices.subscribe(**args, **({"queue_factory": MarketTradeQueue} if trades else {}))
     sub = await depth.subscribe(**args, queue_factory=lambda maxsize: StudyChartSubscriber(maxsize, trades=trades))
+    initial = [sub.session.chart_state(e) for e in sub.initial_events if e["event"] == "state"]
     return SimpleNamespace(session=sub.session, contract_id=sub.contract_id, queue=sub.queue.output,
-                           initial_events=[e for e in sub.initial_events if e["event"] == "state"], close=sub.close)
+                           initial_events=initial, close=sub.close)
 
 
 class ShortResearchDepthSession(ProjectXMarketDepthSession):
@@ -153,14 +163,30 @@ class ShortResearchDepthSession(ProjectXMarketDepthSession):
         self.prints = MarketTradePublisher()
         self.last_prices = {}
         self.last_events = {}
+        self.failed_trades = {}
+
+    def _trade_status(self, data):
+        # A depth acknowledgment or heartbeat cannot clear a trade rejection.
+        if (data["state"] == "connected"
+                and self.failed_trades.get(data["contract_id"]) == self._connection_generation):
+            return {**data, "state": "unavailable"}
+        return data
+
+    def chart_state(self, event):
+        return dict(event="state", data=self._trade_status(event["data"]))
+
+    def feed_status(self, contract_id):
+        return self._trade_status(super().feed_status(contract_id))
 
     def last_price_event(self, contract_id):
         if self._websocket is not None and futures_session_is_open(self._now(), symbol=contract_id):
             return self.last_events.get(contract_id)
 
     def _observes_trades(self, contract_id):
-        return super()._observes_trades(contract_id) or bool(
-            os.getenv("TOPSIGNAL_BOT_WORKER_ENABLED", "false").lower() == "true" and MNQ.fullmatch(contract_id))
+        return (super()._observes_trades(contract_id)
+                or _shares_depth_hub(self._observation_user_id, contract_id)
+                or bool(os.getenv("TOPSIGNAL_BOT_WORKER_ENABLED", "false").lower() == "true"
+                        and MNQ.fullmatch(contract_id)))
 
     def _broadcast_to_channel_locked(self, channel, event):
         if event["event"] == "state":
@@ -171,6 +197,9 @@ class ShortResearchDepthSession(ProjectXMarketDepthSession):
             tape = TAPES.get((self._observation_user_id, contract))
             if tape is not None:
                 tape.offer(event)
+            for q in channel.subscribers:
+                if isinstance(q, StudyChartSubscriber):
+                    q.deliver(self.chart_state(event))
         super()._broadcast_to_channel_locked(channel, event)
 
     def _observe(self, method, **kwargs):
@@ -182,13 +211,19 @@ class ShortResearchDepthSession(ProjectXMarketDepthSession):
             trade_queues = [q.output for q in viewers if q.trades]
             if tape is not None:
                 trade_queues.append(tape)
-            if tape is not None or viewers:
+            # A warm MES book can outlive the chart. Keep its most recent
+            # provider trade current for a returning viewer, even without a tape.
+            if tape is not None or viewers or (channel and _shares_depth_hub(self._observation_user_id, contract)):
                 try:
                     if method == "capture_gap":
                         for q in trade_queues:
                             q.offer(dict(event="trade_gap", data={"dropped": 0}))
                         self.last_prices.pop(contract, None)
                         self.last_events.pop(contract, None)
+                        if kwargs.get("reason") in ("trade_subscription_rejected", "trade_subscription_transport_error"):
+                            self.failed_trades[contract] = self._connection_generation
+                            for q in viewers:
+                                q.deliver(dict(event="state", data=dict(contract_id=contract, state="unavailable")))
                     else:
                         # A current-generation GatewayTrade proves receipt even
                         # when config discovery followed the connection handshake.
@@ -196,13 +231,17 @@ class ShortResearchDepthSession(ProjectXMarketDepthSession):
                             tape.offer(dict(event="state", data={"state": "connected"}))
                         trade = kwargs["payload"]
                         price, stamp = _parse_decimal(trade.get("price")), _parse_timestamp(trade.get("timestamp"))
-                        self.prints.publish(trade_queues, contract, trade, price, stamp, self._now)
                         event = new_price_event(self.last_prices, contract, trade, price, stamp)
                         if event is not None:
+                            if self.failed_trades.pop(contract, None) == self._connection_generation:
+                                for q in viewers:
+                                    q.deliver(dict(event="state", data=dict(contract_id=contract, state="connected")))
                             self.last_events[contract] = event
                             for q in viewers:
                                 if not q.trades:
                                     q.deliver(event)
+                        if trade_queues:
+                            self.prints.publish(trade_queues, contract, trade, price, stamp, self._now)
                 except (TypeError, ValueError, KeyError, OverflowError, OSError):
                     for queue in trade_queues:
                         queue.offer(dict(event="trade_gap", data={"dropped": 1}))

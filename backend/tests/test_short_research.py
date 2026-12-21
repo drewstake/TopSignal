@@ -69,14 +69,15 @@ def test_missing_minute_stale_interruption_and_late_arrival_stay_unknown():
         "unknown", "missing_trade_minute", 26855, None)
 
 
+class StudyDepth(research.ShortResearchDepthSession):
+    def __init__(self, **kwargs):
+        super().__init__(now=lambda: AT, **kwargs)
+
+    async def _run_connection_loop(self):
+        await asyncio.Event().wait()
+
+
 def test_study_and_chart_share_one_depth_connection_and_private_print_tape(monkeypatch):
-    class StudyDepth(research.ShortResearchDepthSession):
-        def __init__(self, **kwargs):
-            super().__init__(now=lambda: AT, **kwargs)
-
-        async def _run_connection_loop(self):
-            await asyncio.Event().wait()
-
     async def scenario():
         monkeypatch.setenv("TOPSIGNAL_BOT_WORKER_ENABLED", "true")
         monkeypatch.setenv("TOPSIGNAL_RAW_MARKET_CAPTURE_ENABLED", "false")
@@ -127,6 +128,133 @@ def test_study_and_chart_share_one_depth_connection_and_private_print_tape(monke
             assert not ProjectXMarketDepthSession(client=object())._observes_trades(CONTRACT)
         finally:
             await registry.close()
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("depth_first", [True, False])
+def test_mes_prices_and_prints_share_depth_without_joining_mnq_research(monkeypatch, depth_first):
+    mes = "CON.F.US.MES.H27"
+    monkeypatch.setenv("TOPSIGNAL_DEPTH_RECORDER_STATUS", "/private/recorder/status.json")
+    monkeypatch.setenv("TOPSIGNAL_RAW_MARKET_CAPTURE_ENABLED", "false")
+    monkeypatch.setenv("TOPSIGNAL_BOT_WORKER_ENABLED", "true")
+    monkeypatch.setattr(research, "TAPES", {("owner", CONTRACT): research.PrintWindow()})
+    raw_write = Mock()
+    monkeypatch.setattr(market_observations.writer, "enqueue", raw_write)
+
+    async def scenario():
+        registry = ProjectXOrderBookRegistry(session_factory=StudyDepth, keep_alive_without_viewers=True)
+        args = dict(user_id="owner", client=object(), contract_id=mes)
+        try:
+            mnq = await research.subscribe_chart(registry, None, **dict(args, contract_id=CONTRACT))
+            session = mnq.session
+            socket = AsyncMock()
+            generation = await session._activate_connection(socket)
+            await session._sync_provider_subscriptions(websocket=socket, connection_generation=generation)
+            if depth_first:
+                book = await registry.subscribe(**args)
+            prices = await research.subscribe_chart(registry, None, **args)
+            prints = await research.subscribe_chart(registry, None, **args, trades=True)
+            if not depth_first:
+                book = await registry.subscribe(**args)
+            assert book.session is prices.session is prints.session is session
+            sent = [json.loads(call.args[0].rstrip("\x1e")) for call in socket.send.call_args_list]
+            assert [(m["target"], m["arguments"]) for m in sent] == [
+                (target, [contract]) for contract in (CONTRACT, mes)
+                for target in ("SubscribeContractMarketDepth", "SubscribeContractTrades")]
+
+            def trade(price):
+                data = dict(price=price, volume=2, timestamp=AT.isoformat())
+                return dict(type=1, target="GatewayTrade", arguments=[mes, data])
+
+            await session.process_signalr_frame(trade(7400), connection_generation=generation-1)
+            assert prices.queue.empty() and prints.queue.empty()
+            await session.process_signalr_frame(trade(7400.25), connection_generation=generation)
+            assert prices.queue.get_nowait()["data"] == dict(contract_id=mes, price=7400.25,
+                                                            symbol=None, timestamp=AT.isoformat())
+            assert prints.queue.get_nowait()["data"]["price"] == 7400.25
+            assert book.queue.empty() and mnq.queue.empty()
+            assert list(research.TAPES) == [("owner", CONTRACT)]
+            assert research.TAPES[("owner", CONTRACT)].last_received is None
+
+            await prints.close()
+            await prices.close()
+            await session.process_signalr_frame(trade(7400.5), connection_generation=generation)
+            again = await research.subscribe_chart(registry, None, **args)
+            assert again.session.last_price_event(mes)["data"]["price"] == 7400.5
+            assert socket.send.await_count == 4
+            await session._clear_books_for_reconnect()
+            assert session.last_price_event(mes) is None
+            raw_write.assert_not_called()
+        finally:
+            await registry.close()
+    asyncio.run(scenario())
+
+
+def test_mes_rejection_marks_only_trade_viewers_unavailable_until_recovery(monkeypatch):
+    monkeypatch.setenv("TOPSIGNAL_DEPTH_RECORDER_STATUS", "/private/recorder/status.json")
+    monkeypatch.setenv("TOPSIGNAL_RAW_MARKET_CAPTURE_ENABLED", "false")
+    mes = "CON.F.US.MES.H27"
+
+    async def scenario():
+        registry = ProjectXOrderBookRegistry(session_factory=StudyDepth, keep_alive_without_viewers=True)
+        args = dict(user_id="owner", client=object(), contract_id=mes)
+        try:
+            book = await registry.subscribe(**args)
+            session = book.session
+            socket = AsyncMock()
+            generation = await session._activate_connection(socket)
+            await session._subscribe_provider_if_active(mes)
+            await session._broadcast_state("connected")
+            prices = await research.subscribe_chart(registry, None, **args)
+            assert prices.initial_events[0]["data"]["state"] == "connected"
+            sent = [json.loads(call.args[0].rstrip("\x1e")) for call in socket.send.call_args_list]
+            rejected = dict(type=3, invocationId=sent[1]["invocationId"], error="rejected")
+            await session.process_signalr_frame(rejected, connection_generation=generation)
+            assert prices.queue.get_nowait()["data"]["state"] == "unavailable"
+            # A later depth acknowledgment is valid for the book alone.
+            await session.process_signalr_frame(dict(type=3, invocationId=sent[0]["invocationId"], result=0),
+                                                connection_generation=generation)
+            assert prices.queue.get_nowait()["data"]["state"] == "unavailable"
+            assert session.feed_status(mes)["state"] == "unavailable"
+            assert book.queue.get_nowait()["data"]["state"] == "connected"
+            assert book.queue.get_nowait()["data"]["state"] == "connected"
+            late = await research.subscribe_chart(registry, None, trades=True, **args)
+            assert late.initial_events[0]["data"]["state"] == "unavailable"
+
+            trade = dict(price=7400.25, volume=1, timestamp=AT.isoformat())
+            await session.process_signalr_frame(dict(type=1, target="GatewayTrade", arguments=[mes, trade]),
+                                                connection_generation=generation)
+            assert prices.queue.get_nowait()["data"]["state"] == "connected"
+            assert prices.queue.get_nowait()["data"]["price"] == trade["price"]
+            assert session.feed_status(mes)["state"] == "connected"
+            assert late.queue.get_nowait()["data"]["state"] == "connected"
+            assert late.queue.get_nowait()["event"] == "trade"
+            await session.process_signalr_frame(rejected, connection_generation=generation)
+            assert session.last_price_event(mes) is None
+            new_generation = await session._activate_connection(AsyncMock())
+            assert new_generation != generation
+            await session._broadcast_state("connected")
+            assert session.feed_status(mes)["state"] == "connected"
+        finally:
+            await registry.close()
+    asyncio.run(scenario())
+
+
+def test_mes_routing_is_scoped_to_recording_host_and_exact_delivery(monkeypatch):
+    async def scenario():
+        prices = SimpleNamespace(subscribe=AsyncMock())
+        args = dict(user_id="owner", client=object(), contract_id="CON.F.US.MES.H27")
+        monkeypatch.delenv("TOPSIGNAL_DEPTH_RECORDER_STATUS", raising=False)
+        await research.subscribe_chart(None, prices, **args)
+        prices.subscribe.assert_awaited_once_with(**args)
+        assert not StudyDepth(client=object())._observes_trades(args["contract_id"])
+        monkeypatch.setenv("TOPSIGNAL_DEPTH_RECORDER_STATUS", "/private/recorder/status.json")
+        for contract in ("CON.F.US.ES.H27", "CON.F.US.MES.H27.extra", "CON.F.US.MES"):
+            args["contract_id"] = contract
+            await research.subscribe_chart(None, prices, **args)
+            prices.subscribe.assert_awaited_with(**args)
+            assert not StudyDepth(client=object())._observes_trades(contract)
+    monkeypatch.setenv("TOPSIGNAL_RAW_MARKET_CAPTURE_ENABLED", "false")
     asyncio.run(scenario())
 
 
