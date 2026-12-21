@@ -57,12 +57,27 @@ function sanitize(value: unknown): Layout {
   return result;
 }
 
-export function loadLayouts(key: string): { current: Layout; saved: Layout[]; instrument: string } {
+export interface Saved {
+  current: Layout; saved: Layout[]; instrument: string;
+  paired: boolean; mnq: Layout; mes: Layout;
+}
+export function loadLayouts(key: string): Saved {
   try {
     const raw = JSON.parse(localStorage.getItem(key) || "{}");
+    const mnq = sanitize(raw.mnq);
     return { current: sanitize(raw.current), saved: Array.isArray(raw.saved) ? raw.saved.slice(0, 20).map(sanitize) : [],
+      paired: raw.paired === true, mnq, mes: {...sanitize(raw.mes), frame:mnq.frame},
       instrument: typeof raw.instrument === "string" ? raw.instrument : "" };
-  } catch { return { current: overview, saved: [], instrument: "" }; }
+  } catch { return { current: overview, saved: [], instrument: "", paired:false, mnq:overview, mes:overview }; }
+}
+
+export function updatePair(state: Saved, side: "mnq" | "mes", patch: Partial<Layout>): Saved {
+  const next = {...state, [side]:{...state[side], ...patch}};
+  if (patch.frame) {
+    next.mnq = {...next.mnq, frame:patch.frame};
+    next.mes = {...next.mes, frame:patch.frame};
+  }
+  return next;
 }
 
 export function grid(layout: Layout) {

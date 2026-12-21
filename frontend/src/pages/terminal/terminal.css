@@ -120,6 +120,53 @@
 .tm-quick button { border-radius:5px; padding:4px 9px; color:var(--muted); white-space:nowrap; font-size: 13px; }
 .tm .tm-quick button[aria-pressed=true] { background: var(--raised); color: var(--soft); }
 .tm-quick button[aria-pressed=false] i { opacity:.24; }
+.tm .tm-quick > .tm-tool, .tm .tm-pair-header .tm-tool {
+  color:var(--accent); background:var(--wash); padding:4px 9px; gap:6px;
+}
+.tm .tm-pair-header { padding:7px 14px; gap:12px; color:var(--muted); }
+.tm-pair-header strong { color:var(--soft); font-size:16px; }
+.tm-pair-header svg { color:var(--accent); }
+.tm-pair-header span { padding-left:12px; border-left:1px solid var(--line); font-size:13px; }
+.tm-pair-header button { margin-left:auto; }
+.tm-pair { flex:1; min-height:0; display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); grid-template-rows:minmax(0,1fr); gap:8px; }
+.tm-pair-side > .tm-chart { flex:1; min-height:0; }
+/* Put the candle readout above the plot so a nearby wall stays readable. */
+.tm-pair-side .bot-chart-viewport {
+  display:grid; grid-template-columns:minmax(0,1fr); grid-template-rows:auto minmax(0,1fr);
+}
+.tm-pair-side .bot-chart-viewport > :is(.bot-chart-canvas, svg) { grid-area:2 / 1; min-height:0; }
+.tm .tm-pair-side .bot-chart-viewport > [role=status][aria-atomic=true] {
+  position:static; grid-area:1 / 1; max-width:100%; border-radius:0; padding:6px 12px;
+  gap:3px 10px; box-shadow:none; border-bottom:1px solid var(--line);
+}
+.tm-pair-quote { display:flex; align-items:center; justify-content:space-between; gap:14px; padding:12px 15px; overflow-x:auto; }
+.tm-pair-quote .tm-stat:first-child strong { font-size:20px; color:var(--accent); }
+.tm-pair-quote .tm-stat { white-space:nowrap; }
+.tm .tm-pair-walls { padding:5px 10px; border-block:1px solid var(--line); flex:none; min-height:40px; }
+.tm-wall-prices { margin-left:auto; display:flex; gap:4px; }
+.tm-wall-prices b { margin-left:6px; font:600 14px var(--numbers); color:var(--soft); }
+@container (max-width: 850px) {
+  .tm-pair-side .bot-chart-viewport > [role=status][aria-atomic=true] > span:first-child { flex-basis:100%; }
+}
+@container (max-width: 680px) {
+  .tm-pair-quote .tm-stat:last-child { display:none; }
+  .tm .tm-pair-side .tm-chart-tools { padding-inline:4px; gap:3px; }
+  .tm .tm-pair-side .tm-chart-tools button { padding-inline:5px; min-width:26px; }
+  .tm .tm-pair-side .tm-tool-row { gap:2px; }
+}
+@container (max-width: 520px) {
+  .tm-pair-quote .tm-stat:nth-last-child(2) { display:none; }
+  .tm .tm-pair-walls { flex-wrap:wrap; }
+}
+@media (max-width: 980px) {
+  .tm-pair { grid-template-columns:1fr; grid-template-rows:repeat(2,minmax(330px,1fr)); overflow-y:auto; }
+  .tm .tm-pair-side { height:auto; min-height:0; }
+  .tm-pair-header span:last-of-type { display:none; }
+}
+@media (max-width: 760px) {
+  .tm-pair { flex:none; grid-template-rows:repeat(2,max(390px,55dvh)); }
+  .tm-pair-header span { display:none; }
+}
 .tm-chart { height:100%; position:relative; min-height: 172px; }
 .tm .tm-chart > .panel-bg {
   display: flex; flex-direction: column; height:100%; border:none; border-radius:0; box-shadow:none; background:none;

@@ -6,7 +6,7 @@ import type { ProjectXMarketCandle } from "../../lib/types";
 import type { Snapshot } from "../bot/NasdaqGexPanel";
 import type { Feed } from "../bot/qqqOverlay";
 import { OrderBookStore } from "../bot/orderBook";
-import { grid, loadLayouts, overview, panels } from "./layout";
+import { grid, loadLayouts, overview, panels, updatePair } from "./layout";
 import { createDesk, flowStats, observeDepth, profile, summarize, TradeTape } from "./market";
 import { groupStrikes, nativeView, qqqView, showLine, useLevels, type Series } from "./options";
 import { spyReader, useSpy } from "./spy";
@@ -197,6 +197,21 @@ describe("Terminal model and layout isolation", () => {
 });
 
 describe("Terminal layouts across monitor changes", () => {
+  it("links timeframe changes from either chart and restores independent walls without changing the single layout", () => {
+    localStorage.setItem("workspace", JSON.stringify({instrument:mes, current:{frame:"15m"}}));
+    const original = loadLayouts("workspace");
+    expect(original.paired).toBe(false);
+    const one = updatePair({...original,paired:true}, "mes", {frame:"1m",flags:{...overview.flags,spy:false}});
+    expect(one.mnq.frame).toBe("1m");
+    expect(one.mnq.flags.spy).toBe(true);
+    const two = updatePair(one, "mnq", {frame:"1h", flags:{...overview.flags,qqq:false}});
+    expect(two.mes.frame).toBe("1h");
+    localStorage.setItem("workspace", JSON.stringify(two));
+    const restored = loadLayouts("workspace");
+    expect(restored).toMatchObject({instrument:mes,paired:true, current:original.current,
+      mnq:{frame:"1h", flags:{spy:true,qqq:false}}, mes:{frame:"1h", flags:{spy:false,qqq:true}}});
+    expect(loadLayouts("other").paired).toBe(false);
+  });
   it("restores the reordered panes and only the dividers for visible neighbors", () => {
     localStorage.setItem("desk", JSON.stringify({ current: {
       order: ["Analytics", "Order book", "Chart", "Key levels"],

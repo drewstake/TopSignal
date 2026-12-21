@@ -35,9 +35,10 @@ function candles(params, sample) {
   for (let i = Math.min(700, Number(params.limit)+1); i >= 0; i--) {
     const t = end-i*step;
     if (t < Date.parse(params.start) || (t+step > now && params.include_partial_bar !== "true")) continue;
-    const center = params.contract_id === mes.id ? 7303 : 26143;
-    const open = center+Math.round((Math.sin(i/8)*13+Math.sin(i/3)*3-i*.18)*4)/4;
-    const close = open+Math.round(Math.sin(i*6.85)*16)/4;
+    const isMes = params.contract_id === mes.id;
+    const open = isMes ? 7303+Math.round((Math.sin(i/8.6)*6+Math.sin(i/2.7)*1.7-i*.07)*4)/4
+      : 26143+Math.round((Math.sin(i/8)*13+Math.sin(i/3)*3-i*.18)*4)/4;
+    const close = open+Math.round(Math.sin(i*6.85)*(isMes ? 7 : 16))/4;
     const bar = (params.contract_id === mes.id ? undefined : sample.at(-1-i)) ?? [open, Math.max(open,close)+2, Math.min(open,close)-2,
       close, Math.round(1500+1100*Math.sin(i*1.4))];
     rows.push({ id: null, contract_id: params.contract_id, symbol: params.symbol, unit: params.unit, unit_number,
@@ -72,6 +73,7 @@ function options(status) {
 // updates, unsubscribe behavior and reconnect UI, substituting only the bytes.
 function marketStreams(apiOrigin) {
   const fallback = window.fetch;
+  window.fixtureStreams = new Map();
   window.fetch = async (url, init) => {
     const u = new URL(url instanceof Request ? url.url : url, location.href);
     if (u.origin !== apiOrigin || !/^\/api\/projectx\/market-(price|depth|trades)\/stream$/.test(u.pathname) ||
@@ -79,6 +81,7 @@ function marketStreams(apiOrigin) {
     const contract_id = u.searchParams.get("contract_id");
     const center = contract_id.includes(".MES.") ? 7303 : 26143;
     let timer, sequence = 0;
+    const release = () => { clearInterval(timer); window.fixtureStreams.delete(timer); };
     const body = new ReadableStream({
       start(controller) {
         const send = (event, data) => controller.enqueue(new TextEncoder().encode(
@@ -97,9 +100,12 @@ function marketStreams(apiOrigin) {
               side: sequence%3 ? "buy" : "sell" }] });
           } else send("price", { price, timestamp, symbol: u.searchParams.get("symbol") });
         }, 175);
-        init?.signal?.addEventListener("abort", () => { clearInterval(timer); controller.close(); }, { once: true });
+        window.fixtureStreams.set(timer, contract_id+":"+u.pathname.split("/").at(-2));
+        init?.signal?.addEventListener("abort", () => {
+          if (window.fixtureStreams.has(timer)) { release(); controller.close(); }
+        }, { once: true });
       },
-      cancel() { clearInterval(timer); },
+      cancel: release,
     });
     return new Response(body, { headers: { "content-type": "text/event-stream" } });
   };
@@ -179,6 +185,18 @@ async function preview() {
       captures.push({ name, ...layout });
       assert.ok(layout.scroll <= layout.width + 1, "Horizontal viewport overflow at "+name);
       assert.ok(layout.panels.length && layout.panels.every(([w,h]) => w > 0 && h > 0), "Collapsed panel at "+name);
+      if (name.startsWith("paired-")) {
+        const charts = await page.locator(".tm-pair-side").evaluateAll(nodes => nodes.map(node => {
+          const plot = node.querySelector(".bot-chart-canvas").getBoundingClientRect();
+          const readout = node.querySelector('[role=status][aria-atomic=true]').getBoundingClientRect();
+          return {left:plot.left, top:plot.top, height:plot.height, readout:readout.bottom};
+        }));
+        assert.equal(charts.length, 2);
+        assert.ok(charts.every(c => c.height > 150 && c.readout <= c.top+1), "Readout covers plot at "+name);
+        if (layout.width > 980) {
+          assert.ok(charts[0].left < charts[1].left && Math.abs(charts[0].top-charts[1].top) < 2, "Misaligned charts at "+name);
+        } else assert.ok(charts[0].top < charts[1].top);
+      }
     }
     await page.goto(origin+"/terminal");
     await page.locator(".tm-book .best").first().waitFor();
@@ -262,6 +280,46 @@ async function preview() {
     await page.evaluate(() => { window.offline = false; });
     await page.locator(".tm-book .best").first().waitFor();
     await capture("recovered");
+    signal = {direction:"reclaim", side:"P", strike:730};
+    await page.getByRole("button", {name:"MNQ + MES", exact:true}).click();
+    const left = page.getByRole("region", {name:"MNQ chart"});
+    const right = page.getByRole("region", {name:"MES chart"});
+    const checkPair = async () => {
+      await left.locator(".tm-wall-prices").filter({hasText:"26,155.50"}).waitFor();
+      await right.locator(".tm-wall-prices").filter({hasText:"7,308.00"}).waitFor();
+      await left.locator(".tm-price").filter({hasText:"26,14"}).waitFor();
+      await right.locator(".tm-price").filter({hasText:"7,30"}).waitFor();
+      await indicator.filter({hasText:"Put $730 reclaimed"}).waitFor();
+      await page.waitForFunction(() => window.fixtureStreams.size === 4);
+      assert.deepEqual(await page.evaluate(() => [...window.fixtureStreams.values()].sort()),
+        [id,mes.id].flatMap(c => [c+":market-price", c+":market-depth"]).sort());
+    };
+    await checkPair();
+    await page.waitForTimeout(700);
+    await capture("paired-1920");
+    await toggle("SPY");
+    await right.locator(".tm-wall-prices button").first().waitFor({state:"detached"});
+    await indicator.filter({hasText:"Put $730 reclaimed"}).waitFor();
+    await toggle("SPY");
+    await left.getByRole("button", {name:"Show 1m candles"}).click();
+    await right.locator('[aria-label="Show 1m candles"][aria-pressed=true]').waitFor();
+    await page.reload();
+    await checkPair();
+    await left.locator('[aria-label="Show 1m candles"][aria-pressed=true]').waitFor();
+    await page.setViewportSize({width:1366, height:768});
+    await liveChart();
+    await capture("paired-1366");
+    await page.setViewportSize({width:760, height:1024});
+    await page.waitForTimeout(500);
+    await capture("paired-narrow");
+    await page.setViewportSize({width:1920, height:1080});
+    await page.getByRole("button", {name:"Single chart", exact:true}).click();
+    await qqqCall.waitFor();
+    await page.waitForFunction(() => window.fixtureStreams.size === 3);
+    assert.deepEqual(await page.evaluate(() => [...window.fixtureStreams.values()].sort()),
+      [id+":market-depth",id+":market-price",id+":market-trades"]);
+    assert.equal(await symbol.inputValue(), id);
+    await page.locator('[aria-label="Show 5m candles"][aria-pressed=true]').waitFor();
     assert.deepEqual(errors, []);
     console.log("Preview passed", captures.length, "captures");
   } finally {

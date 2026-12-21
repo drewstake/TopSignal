@@ -12,7 +12,7 @@ function Clock({desk}: {desk: Desk}) {
     time >= "09:30" && time < "16:00" ? "US regular" : "Overnight";
   return <div className="tm-stat"><small>{session}</small><strong>{time} ET</strong></div>;
 }
-function Quote({desk}: {desk: Desk}) {
+export function Quote({desk}: {desk: Desk}) {
   const { price, status, move } = useRead(desk.quote);
   const open = useRead(desk.session)?.open;
   const delta = open && price != null ? price-open : null;
@@ -25,7 +25,7 @@ function Quote({desk}: {desk: Desk}) {
       <strong className={direction(delta ?? 0)}>{delta != null && open ? signed(delta)+" ("+signed(delta/open*100)+"%)" : "—"}</strong></div>
   </>;
 }
-function Spread({desk}: {desk: Desk}) {
+export function Spread({desk}: {desk: Desk}) {
   const { book, status } = useRead(desk.depth);
   const bid = book?.bids[0]?.[0], ask = book?.asks[0]?.[0];
   return <><div className="tm-stat" title={"Depth · "+status}><small>Bid / Ask</small>

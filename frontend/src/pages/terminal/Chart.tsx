@@ -26,10 +26,11 @@ function ChartWarning({desk}: {desk: Desk}) {
   </div>;
 }
 
-function Settings({layout: l, change, mes}: {layout: Layout; change: Change; mes: boolean}) {
+function Settings({layout: l, change, desk}: {layout: Layout; change: Change; desk: Desk}) {
+  const {mes, paired} = desk;
   return <Popup title="Layers & appearance" icon="layers" caption="Layers">
     <div className="tm-checks">{(Object.keys(layers) as Layer[]).map(k =>
-      mes && ["qqq","secondary","flip","clusters","move","weighted"].includes(k) ? null : <label key={k}>
+      (paired && k === "profile") || (mes && ["qqq","secondary","flip","clusters","move","weighted"].includes(k)) ? null : <label key={k}>
       <input type="checkbox" checked={l.flags[k]} onChange={() => change({flags: {...l.flags, [k]: !l.flags[k]}})}/>
       {k === "spy" && !mes ? "SPY confirmation" : layers[k]}</label>)}</div>
     <div className="tm-row">
@@ -39,7 +40,7 @@ function Settings({layout: l, change, mes}: {layout: Layout; change: Change; mes
       <NumberField label="Slow" value={l.slow} max={500} set={slow => change({slow})}/>
     </div>
     <p>{mes ? "Dashed SPY lines show the primary 0DTE walls at estimated MES prices." :
-      "SPY confirmation shows the latest reclaim or rejection on SPY itself for up to 10 seconds. Wall zones extend halfway to neighboring strikes."} Hover for details. The VWAP curve uses chart bars. The right-side VWAP uses five-minute bars. Both reset at 18:00 ET. Volume profile uses observed trades since connection.</p>
+      "SPY confirmation shows the latest reclaim or rejection on SPY itself for up to 10 seconds. Wall zones extend halfway to neighboring strikes."} Hover for details. The VWAP curve uses chart bars. The right-side VWAP uses five-minute bars. Both reset at 18:00 ET.{!paired && " Volume profile uses observed trades since connection."}</p>
   </Popup>;
 }
 
@@ -119,7 +120,7 @@ function ChartTools({handles, layout, change, desk}: {handles: Handles | null; l
   }, [live]);
   return <div className="tm-tool-row">
     <Measure handles={handles} frame={layout.frame}/>
-    <Settings layout={layout} change={change} mes={desk.mes}/>
+    <Settings layout={layout} change={change} desk={desk}/>
     <Tool icon="live" title="Return to live · L" onClick={live}>Live</Tool>
   </div>;
 }

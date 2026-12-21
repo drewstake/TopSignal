@@ -10,11 +10,11 @@ import type { QqqLine } from "../bot/qqqOverlay";
 import { Chart } from "./Chart";
 import { Glyph, Popup, Tool } from "./controls";
 import { MarketAnalytics } from "./Flow";
-import { Header, KeyLevels, OrderBook } from "./MarketPanels";
+import { Header, KeyLevels, OrderBook, Quote, Spread } from "./MarketPanels";
 import { Options, OptionControls } from "./OptionsPanel";
-import { clamp, grid, loadLayouts, overview, panels, presets, tabs, type Change, type Layout, type Panel } from "./layout";
-import { createDesk, useMarket, useRead, type Desk } from "./market";
-import { useLevels, useOptions } from "./options";
+import { clamp, grid, loadLayouts, overview, panels, presets, tabs, updatePair, type Change, type Layout, type Panel } from "./layout";
+import { createDesk, px, useMarket, useRead, type Desk } from "./market";
+import { showLine, useLevels, useOptions } from "./options";
 import { useSpy } from "./spy";
 import "./terminal.css";
 
@@ -116,7 +116,57 @@ function SpyToggle({desk, enabled, toggle}: {desk: Desk; enabled: boolean; toggl
   </button>;
 }
 
-function Workspace({market, owner, state, update, contracts}: {
+function WallPrices({desk, layout, select}: {desk: Desk; layout: Layout; select: (line: QqqLine) => void}) {
+  const lines = useRead(desk.lines);
+  const current = useRead(desk.selection);
+  const source = desk.mes ? "spy" : "qqq";
+  return <div className="tm-wall-prices">{(["C","P"] as const).map(side => {
+    const line = lines.find(l => !l.secondary && l.id?.startsWith(source+":"+side+":") && showLine(l,layout));
+    if (!line) return null;
+    return <button key={side} disabled={line.muted} aria-pressed={line.id === current?.id}
+      title={[line.label, ...line.detail, "Click to show level"].join(" · ")} onClick={() => select(line)}>
+      <span className={side === "C" ? "tm-down" : "tm-up"}>{side === "C" ? "Call" : "Put"}</span>
+      <b>{px(line.price)}</b>{line.muted && <small> · {line.freshness?.split(" ·")[0]}</small>}
+    </button>;
+  })}</div>;
+}
+
+function PairSide({contract, market, owner, layout, change}: {
+  contract: ProjectXContract; market: BotChartMarket; owner: string; layout: Layout; change: Change;
+}) {
+  const desk = useMemo(() => createDesk({...market, contract_id:contract.id,
+    symbol:contract.symbol_id ?? contract.name, tick_size:contract.tick_size}, owner, true), [contract,market,owner]);
+  useMarket(desk);
+  useOptions(desk, "qqq", "auto");
+  useSpy(desk, layout.flags.spy);
+  useLevels(desk, layout);
+  const select = useCallback((line: QqqLine) => {
+    if (line.id !== "hover") desk.selection.set({...line});
+  }, [desk]);
+  useEffect(() => {
+    function clear(event: KeyboardEvent) {
+      if (event.key === "Escape") desk.selection.set(null);
+    }
+    window.addEventListener("keydown", clear);
+    return () => window.removeEventListener("keydown", clear);
+  }, [desk]);
+  return <section className="tm-pane tm-pair-side" aria-label={desk.mes ? "MES chart" : "MNQ chart"}>
+    <header className="tm-pair-quote">
+      <div className="tm-stat"><small>{desk.mes ? "S&P 500" : "Nasdaq-100"}</small><strong>{contract.name}</strong></div>
+      <Quote desk={desk}/><Spread desk={desk}/>
+    </header>
+    <div className="tm-quick tm-pair-walls">
+      {!desk.mes && <button aria-pressed={layout.flags.qqq} aria-label="QQQ walls"
+        onClick={() => change({flags:{...layout.flags,qqq:!layout.flags.qqq}})}>QQQ</button>}
+      <SpyToggle desk={desk} enabled={layout.flags.spy} toggle={() => change({flags:{...layout.flags,spy:!layout.flags.spy}})}/>
+      <WallPrices desk={desk} layout={layout} select={select}/>
+    </div>
+    <Chart desk={desk} layout={layout} change={change} select={select}/>
+  </section>;
+}
+
+function Workspace({market, owner, state, update, contracts, canPair}: {
+  canPair: boolean;
   market: BotChartMarket; owner: string; state: Saved; update: (fn: (s: Saved) => Saved) => void; contracts: ProjectXContract[];
 }) {
   const { selectedAccountId: account } = useOutletContext<AppShellOutletContext>();
@@ -151,6 +201,8 @@ function Workspace({market, owner, state, update, contracts}: {
   const names: Record<Panel,string> = {Chart:"Chart", "Order book":layout.flow ? "Time & Sales" : "Order book",
     "Key levels":layout.flow ? "Footprint" : "Key levels", Analytics:"Analytics"};
   const tools = <div className="tm-quick">
+    <Tool icon="pair" title={canPair ? "MNQ + MES" : "MNQ + MES requires both active contracts"}
+      disabled={!canPair} onClick={() => update(s => ({...s,paired:true}))}>MNQ + MES</Tool>
     {!desk.mes && layout.source !== "nq" && <button aria-pressed={layout.flags.qqq} aria-label="QQQ walls"
       title="QQQ walls · selected expiration scope" onClick={() => change({flags:{...layout.flags,qqq:!layout.flags.qqq}})}>QQQ</button>}
     <SpyToggle desk={desk} enabled={layout.flags.spy} toggle={() => change({flags:{...layout.flags,spy:!layout.flags.spy}})}/>
@@ -205,6 +257,8 @@ function Preferences({connection, contracts}: {connection: {scope:string;market:
   const key = "topsignal.terminal.v1."+owner;
   const [state,update] = useState(() => loadLayouts(key));
   const fallback = connection.market;
+  const active = (symbol: string) => contracts.find(c => c.active_contract && c.id.startsWith("CON.F.US."+symbol+"."));
+  const mnq = active("MNQ"), mes = active("MES");
   const selected = contracts.find(c => c.id === state.instrument) ?? contracts.find(c => c.id === fallback.contract_id);
   const market = useMemo(() => selected ? { ...fallback, contract_id:selected.id, symbol:selected.symbol_id ?? selected.name, tick_size:selected.tick_size } : fallback, [fallback,selected]);
   const failed = useRef<HTMLSpanElement>(null);
@@ -212,8 +266,21 @@ function Preferences({connection, contracts}: {connection: {scope:string;market:
     try { localStorage.setItem(key,JSON.stringify(state)); }
     catch { if (failed.current) failed.current.hidden = false; }
   }, [key,state]);
+  const changeMnq = useCallback<Change>(patch => update(s => updatePair(s, "mnq", patch)), []);
+  const changeMes = useCallback<Change>(patch => update(s => updatePair(s, "mes", patch)), []);
   return <><span ref={failed} hidden>Browser storage unavailable. Changes are temporary.</span>
-    <Workspace key={market.contract_id} market={market} contracts={contracts} owner={owner} state={state} update={update}/></>;
+    {state.paired && mnq && mes ? <div className="tm" aria-label="Terminal">
+      <header className="tm-header tm-pair-header">
+        <Glyph name="pair"/><strong>MNQ + MES</strong><span>Linked timeframe · {state.mnq.frame}</span>
+        <span>Press L to return both charts to live</span>
+        <Tool icon="chart" title="Single chart" onClick={() => update(s => ({...s,paired:false}))}>Single chart</Tool>
+      </header>
+      <div className="tm-pair">
+        <PairSide key={mnq.id} contract={mnq} market={fallback} owner={owner} layout={state.mnq} change={changeMnq}/>
+        <PairSide key={mes.id} contract={mes} market={fallback} owner={owner} layout={state.mes} change={changeMes}/>
+      </div>
+    </div> : <Workspace key={market.contract_id} market={market} contracts={contracts} canPair={!!mnq && !!mes}
+      owner={owner} state={state} update={update}/>}</>;
 }
 function Connect() {
   const [retry,setRetry] = useState(0);

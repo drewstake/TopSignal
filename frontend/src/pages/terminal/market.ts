@@ -223,11 +223,11 @@ export function observeDepth(store: OrderBookStore, last: Book | null): Depth {
   return { book, status, changes, removed };
 }
 
-export function createDesk(market: BotChartMarket, owner: string) {
+export function createDesk(market: BotChartMarket, owner: string, paired = false) {
   const id = market.contract_id;
   const quote = atom<{ price: number | null; status?: PriceFeedStatus; warning?: string; move: number }>({ price: null, move: 0 });
   return {
-    market, owner, id, mes: id.startsWith("CON.F.US.MES."), quote, tape: new TradeTape(id), store: new OrderBookStore(id, 10, 250),
+    market, owner, id, paired, mes: id.startsWith("CON.F.US.MES."), quote, tape: new TradeTape(id), store: new OrderBookStore(id, 10, 250),
     publish(price: number | null, status: PriceFeedStatus, warning?: string) {
       const last = quote.get().price;
       quote.set({ price, status, warning, move: price != null && last != null ? price-last : 0 });
@@ -245,29 +245,34 @@ export type Desk = ReturnType<typeof createDesk>;
 
 export function useMarket(desk: Desk) {
   const { id, store, tape } = desk;
+  const withTape = !desk.paired;
   const enabled = useStreamVisibility();
   useOrderBookStream(id, store);
   useEffect(() => {
     if (!enabled) return;
     let active = true;
-    const stop = streamProjectXMarketTrades(id, {
+    // The two-chart workspace needs only price and depth per contract. Leave
+    // browser connections available for candle and option reads.
+    const stop = withTape && streamProjectXMarketTrades(id, {
       onState: s => { if (active) tape.status(s); }, onTrades: batch => { if (active) tape.add(batch); },
     });
     const paint = window.setInterval(() => {
-      tape.paint();
+      if (withTape) tape.paint();
       const next = observeDepth(store, desk.depth.get().book);
       if (next.book || desk.depth.get().status !== next.status) desk.depth.set(next);
     }, 200);
-    const clock = window.setInterval(() => { desk.now.set(Date.now()); tape.updateProfile(); }, 1000);
+    const clock = window.setInterval(() => { desk.now.set(Date.now()); if (withTape) tape.updateProfile(); }, 1000);
     return () => {
       active = false;
-      stop();
-      tape.status({ contract_id: id, state: "disconnected" });
+      if (stop) {
+        stop();
+        tape.status({ contract_id: id, state: "disconnected" });
+      }
       desk.depth.set({ book: null, status: "Paused", changes: new Map(), removed: 0 });
       window.clearInterval(paint);
       window.clearInterval(clock);
     };
-  }, [desk, enabled, id, store, tape]);
+  }, [desk, enabled, id, store, tape, withTape]);
   useEffect(() => {
     // One fixed 5m context, independent of viewport, pan and timeframe. Refresh just the tail.
     const bars = new Map<number, ProjectXMarketCandle>();

@@ -2,6 +2,7 @@ import { useRef, type ButtonHTMLAttributes, type ReactNode } from "react";
 import { clamp } from "./layout";
 
 const glyphs = {
+  pair: "M3 4h18v16H3zM12 4v16M6 13l2-3 2 1M14 14l2-4 2 2",
   screen: "M3 4h18v13H3zM9 21h6m-3-4v4",
   maximize: "M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5",
   restore: "M4 9h5V4m6 0v5h5m0 6h-5v5m-6 0v-5H4",
