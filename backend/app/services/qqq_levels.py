@@ -22,6 +22,7 @@ MULTIPLIER = 100
 EQUITY_CLOSE_LEAD = 15 * 60
 CONTRACT = re.compile(r"CON\.F\.US\.[EM]?NQ\.([HMUZ]\d{2})")
 OSI = re.compile(r"QQQ(\d{6})([CP])(\d{8})")
+SPY_OSI = re.compile(r"SPY(\d{6})([CP])(\d{8})")
 MAX_WALLS = 5
 
 
@@ -177,9 +178,9 @@ def signed_delta(value, side):
     return None
 
 
-def parse_option(row, day, side):
+def parse_option(row, day, side, *, pattern=OSI):
     instrument = row["instrument"]
-    symbol = OSI.fullmatch(instrument["symbol"])
+    symbol = pattern.fullmatch(instrument["symbol"])
     detail = row["optionDetails"]
     strike = number(detail["strikePrice"], 1e4)
     if (row.get("outcome") != "SUCCESS" or instrument["type"] != "OPTION" or not symbol
@@ -210,8 +211,8 @@ def parse_option(row, day, side):
                   *(greek(greeks.get(k)) for k in ("theta", "vega", "rho")))
 
 
-def parse_chain(chain, day):
-    if chain["baseSymbol"] != "QQQ":
+def parse_chain(chain, day, *, underlying="QQQ"):
+    if underlying not in ("QQQ", "SPY") or chain["baseSymbol"] != underlying:
         raise ValueError("Unexpected underlying")
     rows, counts = {}, Counter()
     for side, key in (("C", "calls"), ("P", "puts")):
@@ -220,7 +221,7 @@ def parse_chain(chain, day):
         counts[side] = len(chain[key])
         for raw in chain[key]:
             try:
-                row = parse_option(raw, day, side)
+                row = parse_option(raw, day, side, pattern=OSI if underlying == "QQQ" else SPY_OSI)
             except (TypeError, ValueError, OverflowError, KeyError, AttributeError):
                 counts["invalid"] += 1
                 continue

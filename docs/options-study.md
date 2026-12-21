@@ -2,6 +2,26 @@
 
 This is a private, observational study. QQQ levels prefer Webull with Public as secondary. Other levels come from the separate [native NQ model](nasdaq-gex.md). Neither the trading worker nor the independent recorder reads the study. No API order permissions, routing changes, account changes, billing changes, or scheduled-task changes are needed.
 
+## SPY and QQQ wall rejections
+
+This forward study starts with the first observed SPY session after activation. It never supplies a signal to trading. The production collector uses the recorder owner, even with no open browser or armed account. Setup comparisons require the worker's existing observation history.
+
+Webull's [stock depth endpoint](https://developer.webull.com/apis/docs/reference/quotes/) supplies SPY best quotes at up to 120 requests per minute with a separate endpoint budget. Public supplies the same-day SPY chain at most once every ten seconds through the existing authenticated account pacer. SPY yields to queued QQQ requests. A provider throttle still applies to the whole Public account. No additional subscription, login or order path is installed.
+
+Use the top same-day call and put by gamma times open interest, with the same strike tie rules as QQQ. SPY requires fresh positive-sided quotes within 15 seconds and valid gamma and OI for at least 90% of the listed strikes within 1% of spot on each side, with at least five strikes per side. Far strikes with missing data are excluded. Levels expire 30 seconds after the oldest included quote. No wall is attached to an earlier receipt. Both ETFs use observed midpoints, with a five-cent maximum spread and two-second quote-age limit.
+
+At each eligible MNQ confirmation, read only the preceding 30 seconds of ETF receipts. For a short, the midpoint must come from below, touch or cross the wall, then fall at least five cents below it. Reverse this for a long. Require the same primary wall throughout the reaction and a return within the final ten seconds before confirmation. QQQ must match the setup strike and option type. SPY can react at either primary wall. A change of capture, invalid sample or gap over three seconds interrupts the sequence. Without a fresh observed reaction, incomplete coverage is unknown. The report separates both, QQQ only, SPY only, neither and unknown. This definition is a research assumption.
+
+From the deployed backend, query up to 92 calendar days using the scoped practice account and configuration.
+
+```powershell
+.\.venv\Scripts\python.exe -B tools/spy_wall_report.py --account $account --config $config --start 2026-12-21 --end 2026-12-31
+```
+
+Compare win fraction and mean net dollars per scored signal between both and QQQ only. A missing difference means at least one group has no completed outcomes. Current uses first confirmations. Directional adds the first opposite-direction confirmation per strike and option type each Eastern day, including after an expired signal. Both exclude observations suppressed during the 126-second wait. Only completed one-MNQ sampled simulations count toward outcomes. Hypothetical trades can overlap and omit broker and final execution checks. Avoid summing them as portfolio P&L. Check sample sizes, missing observations and session coverage before drawing conclusions.
+
+Inspect `spy-walls-v1/<owner-hash>/status.json` under the private market cache and check that both tables in `study.sqlite3` advance during regular equity hours. The archive contains compact wall pairs, coverage and quote receipts. Budget roughly 4–8 MiB per full session. SQLite stops growing at 2 GiB and capture pauses below 10 GiB free. No automatic deletion. Verify full-cache backup coverage separately.
+
 ## Data review on December 16, 2026
 
 At 10:59 ET on peteamdpc, the existing archive had 216 publications beginning at 10:20:11 ET. In the last 180, median sweep time was 6.968 s, p95 was 8.500 s and the median publication interval was 10.038 s. The longest gap was 120.605 s. The median age of the older underlying was 3.194 s. There were 180 same-day, 179 week and 173 all-expiry results. Median used-row fractions were 99.7%, 97.5% and 92.9%, respectively. These are conditional on publication. Failed cycles were absent from v1. A full list at that time contained 31 expirations. A change in market activity also changes coverage.

@@ -93,11 +93,13 @@ class PublicQQQ:
         self.front_ms = None
         self.repairs = 0
 
-    async def request(self, path, payload=None, *, front=False, timed=False, batch=None):
+    async def request(self, path, payload=None, *, front=False, timed=False, batch=None, research=None):
         route = {TOKEN: "token", ACCOUNTS: "accounts"}.get(path) or {
             "option-expirations": "expirations", "quotes": "quotes", "option-chain": "chains",
         }[path.rsplit("/", 1)[-1]]
-        meter = public[route]
+        meter = public[route] if research is None else research
+        if research is not None and (self.pacer.locked() or time.perf_counter() < self.next_request):
+            return None  # Research never queues ahead of the QQQ sweep.
         async with self.pacer:
             while (delay := self.next_request-time.perf_counter()) > 0:
                 await asyncio.sleep(delay)
@@ -142,12 +144,15 @@ class PublicQQQ:
         try:
             response, received = await task
             meter.finish(started)
-            if not self.paused:
+            if research is None and not self.paused:
                 self.throttles = 0
             if front:
                 self.front_ms = round(1000*(time.monotonic()-started))
             return (response, received) if timed else response
         except FeedError as exc:
+            if research is not None and not exc.retry:
+                meter.finish(started, "unavailable")
+                raise
             if exc.retry:
                 self.throttles = min(7, self.throttles+1)
                 exc.retry = max(exc.retry, 2**self.throttles)

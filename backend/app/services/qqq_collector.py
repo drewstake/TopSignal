@@ -240,6 +240,7 @@ def last_observations(path, cutoff):
 class Collector:
     def __init__(self):
         self.owner = None
+        self.public_client = None
         self.latest = {}
         self.committed = None
         self.archiving = None
@@ -738,9 +739,17 @@ class Collector:
         except Exception:
             self.storage_warning = True
         handles = await asyncio.to_thread(hold_archives, (path, root/qqq_chain.STORE/owner/"public.sqlite3"))
+        study = None
         try:
+            if os.getenv("TOPSIGNAL_ENV") == "production":
+                from .spy_study import capture
+                study = asyncio.create_task(capture(self, root, owner, status), name="spy-wall-research")
             await self.collect(PublicQQQ(secret) if secret else None, status, root, path)
         finally:
+            self.public_client = None
+            if study:
+                study.cancel()
+                await asyncio.gather(study, return_exceptions=True)
             try:
                 if self.wide_task:
                     await self.wide_task
@@ -767,6 +776,7 @@ class Collector:
                             client = PublicQQQ(secret)
                     except Exception:
                         self.public_retry = start+60
+                self.public_client = client
                 await self.cycle(client, status, root, path)
                 adjustment = self.phase_adjustment
                 failures = 0
