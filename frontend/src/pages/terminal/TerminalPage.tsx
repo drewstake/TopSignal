@@ -14,7 +14,7 @@ import { Header, KeyLevels, OrderBook } from "./MarketPanels";
 import { Options, OptionControls } from "./OptionsPanel";
 import { clamp, grid, loadLayouts, overview, panels, presets, tabs, type Change, type Layout, type Panel } from "./layout";
 import { createDesk, useMarket } from "./market";
-import { useLevels, useOptions } from "./options";
+import { useLevels, useOptions, useSpy } from "./options";
 import "./terminal.css";
 
 function Divider({label, at, min, max, apply, area, vertical, top}: {
@@ -111,7 +111,7 @@ function Workspace({market, owner, state, update, contracts}: {
   const change = useCallback<Change>(patch => update(s => ({...s,current:{...s.current,...patch}})), [update]);
   const select = useCallback((line: QqqLine) => {
     if (line.id === "hover") return;
-    const option = !line.id?.startsWith("market:");
+    const option = !line.id?.startsWith("market:") && !line.id?.startsWith("spy:");
     desk.selection.set({...line});
     update(s => ({...s,current:{ ...s.current, max:null,
       hidden:s.current.hidden.filter(p => p !== "Chart" && (!option || p !== "Analytics")),
@@ -119,6 +119,7 @@ function Workspace({market, owner, state, update, contracts}: {
   }, [desk,update]);
   useMarket(desk);
   useOptions(desk, layout.source, layout.scope);
+  useSpy(desk, layout.flags.spy);
   useLevels(desk,layout);
   useEffect(() => {
     const key = (event: KeyboardEvent) => {
@@ -135,7 +136,12 @@ function Workspace({market, owner, state, update, contracts}: {
   const props = {desk,layout,change,account};
   const names: Record<Panel,string> = {Chart:"Chart", "Order book":layout.flow ? "Time & Sales" : "Order book",
     "Key levels":layout.flow ? "Footprint" : "Key levels", Analytics:"Analytics"};
-  const tools = <div className="tm-quick">{(["calls","puts","flip","liquidity"] as const).map((key,i) =>
+  const tools = <div className="tm-quick">
+    {(["qqq","spy"] as const).map(key => key === "qqq" && layout.source === "nq" ? null :
+      <button key={key} aria-pressed={layout.flags[key]} aria-label={key.toUpperCase()+" walls"}
+        title={key === "spy" ? "SPY 0DTE walls · dashed · estimated futures prices" : "QQQ walls · selected expiration scope"}
+        onClick={() => change({flags:{...layout.flags,[key]:!layout.flags[key]}})}>{key.toUpperCase()}</button>)}
+    {(["calls","puts","flip","liquidity"] as const).map((key,i) =>
     <button key={key} aria-pressed={layout.flags[key]} onClick={() => change({flags:{...layout.flags,[key]:!layout.flags[key]}})}>
       <i style={{background:["#ff727e","#37d9a0","#be94ff","#5caaff"][i]}}/>{["Calls","Puts","Flip","Liquidity"][i]}</button>)}</div>;
   const analytics = <><div className="tm-tabs" role="tablist" aria-label="Analytics views">

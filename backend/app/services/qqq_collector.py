@@ -241,6 +241,7 @@ class Collector:
     def __init__(self):
         self.owner = None
         self.public_client = None
+        self.spy_study = None
         self.latest = {}
         self.committed = None
         self.archiving = None

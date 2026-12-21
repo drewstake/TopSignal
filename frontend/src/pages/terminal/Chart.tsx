@@ -16,10 +16,12 @@ function ChartWarning({desk}: {desk: Desk}) {
   const { warning } = useRead(desk.quote);
   const price = useRead(desk.hover);
   const views = useRead(desk.options);
+  const spy = useRead(desk.spy);
   const note = views.filter(v => v.status !== "Live").map(v => v.source.toUpperCase()+" · "+v.status).join("   ");
   return <div className="tm-chart-note">
     {warning && <span className="tm-warn" title={warning}>{warning.includes("Stale") ? "Stale candles" : "Check candle coverage"}</span>}
     {note && <span>{note}</span>}
+    {spy.status && spy.status !== "Live" && <span>SPY · {spy.status}</span>}
     {price != null && <strong>↕ {px(price)}</strong>}
   </div>;
 }
@@ -35,7 +37,7 @@ function Settings({layout: l, change}: {layout: Layout; change: Change}) {
       <NumberField label="Fast" value={l.fast} max={500} set={fast => change({fast})}/>
       <NumberField label="Slow" value={l.slow} max={500} set={slow => change({slow})}/>
     </div>
-    <p>Wall zones extend halfway to neighboring strikes. Hover for the range and source. The VWAP curve uses chart bars. The right-side VWAP uses five-minute bars. Both reset at 18:00 ET. Volume profile uses observed trades since connection.</p>
+    <p>Dashed SPY lines show the strongest same-day call and put walls at estimated futures prices. Calls and Puts filter both ETFs. Wall zones extend halfway to neighboring strikes. Hover for the range and source. The VWAP curve uses chart bars. The right-side VWAP uses five-minute bars. Both reset at 18:00 ET. Volume profile uses observed trades since connection.</p>
   </Popup>;
 }
 

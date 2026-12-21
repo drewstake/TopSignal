@@ -11,7 +11,7 @@ import time
 import requests
 
 from .qqq_health import Endpoint
-from .qqq_levels import EQUITY_CLOSE_LEAD, TRADING_TZ, number, parse_chain, session
+from .qqq_levels import Basis, CONTRACT, EQUITY_CLOSE_LEAD, Quote, TRADING_TZ, mapped, number, parse_chain, session
 from .webull_chain import get
 from .webull_tape import PURPOSE, load_config, owner_hash, report
 
@@ -95,6 +95,54 @@ class Study:
         self.depth = Endpoint(300, 120, precise=True)
         self.public = Endpoint(600, 6)
         self.wall = self.spot = None
+        self.quotes = ()
+        self.published = None
+        self.basis = Basis()
+        self.projection = None
+
+    def project(self, contract, future, now):
+        # Match by provider time. The recorder can publish several seconds after
+        # the book tick, so the most recent SPY midpoint isn't always the match.
+        spot = min(self.quotes, key=lambda q: abs(q.at-future.at))
+        ratio = self.basis.update(contract, spot, future, now)
+        self.projection = (contract, min(spot.at, future.at), ratio)
+
+    async def follow_delivery(self, status, root, owner):
+        from .qqq_collector import recorder
+        previous = None
+        while True:
+            try:
+                if self.spot and active_day(time.time()):
+                    contract, future = await asyncio.to_thread(recorder, status, root, owner)
+                    key = (contract, future.received)
+                    if key != previous or not self.projection:
+                        self.project(contract, future, time.time())
+                        previous = key
+                else:
+                    self.projection = None
+            except Exception:
+                # A missing basis must never interrupt the raw research capture.
+                self.projection = None
+            await asyncio.sleep(2)
+
+    def chart(self, contract, now):
+        day, wall, quotes = active_day(now), self.published, self.quotes
+        if not day:
+            return dict(status="closed", server_time=now)
+        unavailable = dict(status="unavailable", server_time=now)
+        if not self.projection or not wall or wall != self.wall or not self.spot or not quotes:
+            return unavailable
+        delivery, paired, ratio = self.projection
+        if CONTRACT.fullmatch(contract)[1] != CONTRACT.fullmatch(delivery)[1]:
+            return unavailable
+        start, close = session(day)
+        expires = min(wall[5], paired+15, quotes[-1].at+8, close-EQUITY_CLOSE_LEAD)
+        if not (start <= min(paired, wall[0]) and max(paired, wall[0], quotes[-1].at) <= now < expires):
+            return unavailable
+        return dict(status="live", server_time=now, contract=delivery, expires=expires,
+                    available=wall[0], ratio=ratio,
+                    walls=[dict(side=side, strike=strike, price=mapped(strike, ratio))
+                           for side, strike in zip("CP", wall[3:5])])
 
     async def refresh(self, collector):
         while True:
@@ -183,6 +231,9 @@ class Study:
                 if wall:
                     db.execute("INSERT OR IGNORE INTO walls VALUES (?,?,?,?,?,?,?,?)", wall)
                 db.execute("INSERT INTO quotes VALUES (?,?,?,?,?)", (received, at, bid, ask, wall and wall[0]))
+            # Publish only committed observations. Swap immutable tuples across threads.
+            self.quotes = (*self.quotes[-17:], Quote((bid+ask)/2, at, received))
+            self.published = wall
             self.stats.update(quotes=self.stats["quotes"]+1, last_quote=received)
 
 
@@ -191,8 +242,13 @@ async def capture(collector, root, owner, status):
         return
     study = Study()
     task = asyncio.create_task(asyncio.to_thread(study.record, root, owner, status.parent.parent/(PURPOSE+".fernet")))
+    projection = asyncio.create_task(study.follow_delivery(status, root, owner))
+    collector.spy_study = (owner, study)
     try:
         await study.refresh(collector)
     finally:
+        collector.spy_study = None
         study.stop.set()
+        projection.cancel()
+        await asyncio.gather(projection, return_exceptions=True)
         await task

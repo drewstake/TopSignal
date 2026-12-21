@@ -144,6 +144,11 @@ async function preview() {
           if (p.endsWith("/contracts/search")) return json([contract]);
           if (p.endsWith("/candles")) return json(candles(params, bars));
           if (p.endsWith("/nasdaq-gex/terminal")) return json(options(status));
+          if (p.endsWith("/nasdaq-gex/terminal/spy")) {
+            const now = Date.now()/1000;
+            return json({ status, contract: id, available: now-2, server_time: now, expires: now+8,
+              ratio: 35.7743, walls: [{side:"C", strike:731, price:26151}, {side:"P", strike:730, price:26115.25}] });
+          }
           if (p.startsWith("/api/")) return json([]);
         }
       }
@@ -169,11 +174,38 @@ async function preview() {
     await page.goto(origin+"/terminal");
     await page.locator(".tm-book .best").first().waitFor();
     await page.locator(".tm-level").filter({ hasText: "QQQ Call wall" }).first().waitFor();
+    const spyCall = page.locator(".tm-level").filter({hasText: "SPY Call $731"});
+    const spyPut = page.locator(".tm-level").filter({hasText: "SPY Put $730"});
+    const qqqCall = page.locator(".tm-level").filter({hasText: "QQQ Call wall"}).first();
+    const toggle = name => page.getByRole("button", {name: name+" walls", exact:true}).click();
+    await spyCall.waitFor();
+    await spyPut.waitFor();
+    async function liveChart() {
+      await page.keyboard.press("l");
+      await page.waitForTimeout(1200);
+    }
+    await liveChart();
     for (const [width,height] of [[1366,768],[2560,1440],[3440,1440],[1920,1080]]) {
       await page.setViewportSize({ width, height });
       await page.waitForTimeout(350);
       await capture("terminal-"+width);
     }
+    await spyCall.click();
+    await toggle("SPY");
+    await spyCall.waitFor({state:"detached"});
+    await spyPut.waitFor({state:"detached"});
+    await qqqCall.waitFor();
+    await page.reload();
+    await qqqCall.waitFor();
+    assert.equal(await page.getByRole("button", {name:"SPY walls"}).getAttribute("aria-pressed"), "false");
+    await toggle("SPY");
+    await toggle("QQQ");
+    await qqqCall.waitFor({state:"detached"});
+    await spyCall.waitFor();
+    await spyPut.waitFor();
+    await liveChart();
+    await capture("spy-walls");
+    await toggle("QQQ");
     await page.getByRole("tab", { name: "GEX", exact: true }).click();
     await page.locator(".tm-strike").first().waitFor();
     await capture("gex");
@@ -189,6 +221,8 @@ async function preview() {
     await page.reload();
     assert.equal(await divider.getAttribute("aria-valuenow"), after);
     await page.locator(".tm-source").getByText("Stale", { exact: true }).first().waitFor();
+    await page.getByText("SPY · Unavailable").first().waitFor();
+    assert.equal(await spyCall.count(), 0);
     await capture("stale");
     await page.evaluate(() => { window.offline = true; });
     await page.getByText(/disconnected|reconnecting/i).first().waitFor();

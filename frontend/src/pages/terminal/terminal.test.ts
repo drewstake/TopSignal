@@ -1,12 +1,14 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { act, renderHook } from "@testing-library/react";
+import * as api from "../../lib/api";
 import type { ProjectXMarketCandle } from "../../lib/types";
 import type { Snapshot } from "../bot/NasdaqGexPanel";
 import type { Feed } from "../bot/qqqOverlay";
 import { OrderBookStore } from "../bot/orderBook";
 import { grid, loadLayouts, overview, panels } from "./layout";
-import { flowStats, observeDepth, profile, summarize, TradeTape } from "./market";
-import { groupStrikes, nativeView, qqqView, showLine, type Series } from "./options";
+import { createDesk, flowStats, observeDepth, profile, summarize, TradeTape } from "./market";
+import { groupStrikes, nativeView, qqqView, showLine, spyLines, useLevels, useSpy, type Series } from "./options";
 
 const id = "CON.F.US.MNQ.H27";
 const now = Date.parse("2026-12-16T15:01:00Z");
@@ -16,6 +18,52 @@ function bar(timestamp: string, price: number): ProjectXMarketCandle {
 }
 afterEach(() => { vi.useRealTimers(); localStorage.clear(); });
 describe("Terminal market context", () => {
+  it("drops selected SPY levels on expiry without waiting for another response", async () => {
+    vi.useFakeTimers().setSystemTime(now);
+    const desk = createDesk({contract_id:id, symbol:"MNQ", timeframe_unit:"minute",
+      timeframe_unit_number:5, lookback_bars:300}, "viewer");
+    const request = vi.spyOn(api, "requestJson").mockResolvedValueOnce({
+      status:"live", contract:id, server_time:now/1000, available:now/1000-1, expires:now/1000+2,
+      ratio:36, walls:[{side:"C",strike:730,price:26280},{side:"P",strike:729,price:26244}],
+    });
+    const hook = renderHook(() => { useSpy(desk, true); useLevels(desk, overview); });
+    try {
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      expect(desk.lines.get()).toHaveLength(2);
+      desk.selection.set(desk.lines.get()[0]);
+      act(() => { vi.advanceTimersByTime(2000); });
+      expect(desk.lines.get()).toEqual([]);
+      expect(desk.selection.get()).toBeNull();
+      expect(request).toHaveBeenCalledTimes(1);
+    } finally {
+      hook.unmount();
+      request.mockRestore();
+    }
+  });
+  it("keeps coincident SPY sides and filters wall sources independently of QQQ scope", () => {
+    vi.useFakeTimers().setSystemTime(now);
+    const start = now/1000;
+    const feed = {status:"live" as const, contract:id, server_time:start+20, available:start+18,
+      expires:start+25, ratio:36, walls: [
+        {side:"C" as const, strike:730, price:26280}, {side:"P" as const, strike:730, price:26280},
+      ]};
+    const lines = spyLines(feed, id, start);
+    expect(lines.map(l => l.label)).toEqual(["SPY Call $730", "SPY Put $730"]);
+    expect(lines.every(l => l.dashed && !l.secondary && l.price === 26280)).toBe(true);
+    const qqq = {...lines[0], id:"qqq:C:$655"};
+    const visible = (flags: Partial<typeof overview.flags>) => [...lines, qqq].map(l =>
+      showLine(l, {...overview, flags:{...overview.flags, ...flags}}));
+    expect(visible({spy:false})).toEqual([false,false,true]);
+    expect(visible({qqq:false})).toEqual([true,true,false]);
+    expect(visible({calls:false})).toEqual([false,true,false]);
+    expect(spyLines(feed, "CON.F.US.ENQ.H27", start)).toHaveLength(2);
+    expect(spyLines(feed, "CON.F.US.MNQ.M27", start)).toEqual([]);
+    expect(spyLines({...feed,status:"closed"}, id, start)).toEqual([]);
+    vi.advanceTimersByTime(5000);
+    expect(spyLines(feed, id, start)).toEqual([]);
+    localStorage.setItem("old", JSON.stringify({current:{flags:{puts:false}}}));
+    expect(loadLayouts("old").current.flags).toMatchObject({spy:true, qqq:true, puts:false});
+  });
   it("separates sessions, overnight and 09:30–09:45 ET, retaining coverage limits", () => {
     const result = summarize([bar("2026-12-15T21:55:00Z", 220),bar("2026-12-15T23:00:00Z", 190),
       bar("2026-12-16T14:30:00Z",195),bar("2026-12-16T14:40:00Z",202),bar("2026-12-16T14:45:00Z",209)],now);

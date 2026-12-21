@@ -4,6 +4,10 @@ This is a private, observational study. QQQ levels prefer Webull with Public as 
 
 ## SPY and QQQ wall rejections
 
+Terminal has separate QQQ and SPY wall toggles in the chart header and Layers. Both default on. Calls and Puts filter by side. SPY always shows the primary 0DTE levels, independent of the QQQ expiration selection. Dashed red and green lines show the original SPY strikes and estimated futures prices. SPY and Nasdaq track different indexes, so this projection is only for visual comparison.
+
+The projection uses a separate rolling MNQ/SPY midpoint ratio with the same median smoothing, synchronization checks and tick rounding as QQQ. The chart reads committed SPY observations and hides levels when the chain, spot or paired quotes expire, the contract month differs or the session closes. The study below uses ETF prices directly and runs with either toggle off.
+
 This forward study starts with the first observed SPY session after activation. It never supplies a signal to trading. The production collector uses the recorder owner, even with no open browser or armed account. Setup comparisons require the worker's existing observation history.
 
 Webull's [stock depth endpoint](https://developer.webull.com/apis/docs/reference/quotes/) supplies SPY best quotes at up to 120 requests per minute with a separate endpoint budget. Public supplies the same-day SPY chain at most once every ten seconds through the existing authenticated account pacer. SPY yields to queued QQQ requests. A provider throttle still applies to the whole Public account. No additional subscription, login or order path is installed.

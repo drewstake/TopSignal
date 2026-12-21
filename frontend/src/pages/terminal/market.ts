@@ -236,6 +236,7 @@ export function createDesk(market: BotChartMarket, owner: string) {
     sessionError: atom(false), now: atom(Date.now()),
     hover: atom<number | null>(null), selection: atom<QqqLine | null>(null),
     options: atom<OptionView[]>([]),
+    spy: atom<{status: string; lines: QqqLine[]}>({status: "", lines: []}),
     lines: atom<QqqLine[]>([]),
   };
 }

@@ -175,8 +175,77 @@ export function useOptions(desk: Desk, source: Layout["source"], scope: string) 
   }, [desk, source, scope]);
 }
 
+interface SpyFeed {
+  status: "live" | "closed" | "unavailable"; server_time: number;
+  contract?: string; available?: number; expires?: number; ratio?: number;
+  walls?: {side: Side; strike: number; price: number}[];
+}
+
+export function spyLines(feed: SpyFeed, contract: string, start: number): QqqLine[] {
+  const { available, expires, walls, ratio, server_time: now } = feed;
+  const clockOffset = now-start;
+  if (feed.status !== "live" || feed.contract !== contract.replace(/\.[EM]?NQ\./, ".MNQ.") ||
+      !available || !expires || !ratio || !(available <= now && Date.now()/1000+clockOffset < expires) ||
+      walls?.length !== 2 || walls[0].side !== "C" || walls[1].side !== "P" ||
+      walls.some(w => !(w.strike > 0 && w.price > 0))) return [];
+  return walls.map(({side, strike, price}) => ({
+    id: "spy:"+side+":"+strike, label: "SPY "+(side === "C" ? "Call" : "Put")+" $"+strike,
+    price, color: wallColor[side], secondary: false, dashed: true, muted: false,
+    quoted: available, clockOffset, source: "Public · Webull · MNQ", freshness: "Published ",
+    detail: ["SPY 0DTE "+(side === "C" ? "call" : "put")+" wall · $"+strike,
+      "Estimated futures price · SPY × "+ratio.toFixed(4), "Cross-index comparison only"],
+  }));
+}
+
+export function useSpy(desk: Desk, enabled: boolean) {
+  useEffect(() => {
+    let active = true, pending: AbortController | undefined, expiry: number | undefined;
+    function publish(status: string, lines: QqqLine[] = []) {
+      window.clearTimeout(expiry);
+      const id = desk.selection.get()?.id;
+      if (id?.startsWith("spy:") && !lines.some(l => l.id === id)) desk.selection.set(null);
+      desk.spy.set({status, lines});
+    }
+    async function read() {
+      if (pending || document.hidden) return;
+      const start = Date.now()/1000;
+      pending = new AbortController();
+      const timeout = window.setTimeout(() => pending?.abort(), 5000);
+      try {
+        const feed = await requestJson<SpyFeed>("/api/market-data/nasdaq-gex/terminal/spy",
+          {query: {contract: desk.id}, signal: pending.signal});
+        if (!active) return;
+        const lines = spyLines(feed, desk.id, start);
+        if (!lines.length) return publish(feed.status === "closed" ? "Closed" : "Unavailable");
+        publish("Live", lines);
+        expiry = window.setTimeout(() => publish("Stale"), (feed.expires! - lines[0].clockOffset)*1000-Date.now());
+      } catch {
+        if (active) publish("Unavailable");
+      } finally { window.clearTimeout(timeout); pending = undefined; }
+    }
+    publish(enabled ? "Connecting" : "");
+    if (!enabled) return;
+    void read();
+    const poll = window.setInterval(read, 3000);
+    document.addEventListener("visibilitychange", read);
+    return () => {
+      active = false;
+      pending?.abort();
+      window.clearTimeout(expiry);
+      window.clearInterval(poll);
+      document.removeEventListener("visibilitychange", read);
+    };
+  }, [desk, enabled]);
+}
+
+function sourceEnabled(l: QqqLine, layout: Layout) {
+  if (l.id?.startsWith("spy:")) return layout.flags.spy;
+  return layout.flags.qqq || !/^qqq:[CP]:/.test(l.id ?? "");
+}
+
 export function showLine(l: QqqLine, layout: Layout) {
   const k = l.id?.split(":")[1], f = layout.flags;
+  if (!sourceEnabled(l, layout)) return false;
   if (k === "C" || k === "P") return (k === "C" ? f.calls : f.puts) && (!l.secondary || f.secondary);
   if (k === "flip") return f.flip;
   if (k === "move") return f.move;
@@ -188,7 +257,9 @@ export function showLine(l: QqqLine, layout: Layout) {
 export function useLevels(desk: Desk, layout: Layout) {
   useEffect(() => {
     function compute() {
-      const lines = desk.options.get().flatMap(view => view.lines).filter(l => {
+      const lines = desk.options.get().flatMap(view => view.lines).concat(desk.spy.get().lines).filter(l => {
+        if (!sourceEnabled(l, layout)) return false;
+        if (l.id?.startsWith("spy:")) return showLine(l, layout);
         const rank = l.label.match(/wall #(\d+)/);
         if (rank) return Number(rank[1]) <= layout.count || desk.selection.get()?.id === l.id;
         return !l.band && !l.id?.includes(":cluster:") || showLine(l, layout);
@@ -228,7 +299,7 @@ export function useLevels(desk: Desk, layout: Layout) {
       desk.lines.set(lines.sort((a,b) => b.price-a.price));
     }
     compute();
-    const stops = [desk.options, desk.selection, desk.session, desk.sessionError, desk.depth, desk.tape.distribution].map(s => s.subscribe(compute));
+    const stops = [desk.options, desk.spy, desk.selection, desk.session, desk.sessionError, desk.depth, desk.tape.distribution].map(s => s.subscribe(compute));
     return () => stops.forEach(stop => stop());
   }, [desk, layout]);
 }

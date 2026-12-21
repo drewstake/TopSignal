@@ -115,6 +115,7 @@ def test_quote_recorder_and_asof_join(tmp_path, monkeypatch):
     with closing(study.open_store(folder)) as db:
         s.wall = (NOW-1, NOW-2, 731, 733, 729, NOW+20, 20, 25)
         s.poll(db, None, folder, OWNER, None)
+        assert s.published == s.wall and s.quotes[-1].received == NOW
         assert not list(analysis.spy_samples(db, NOW-.1))
         assert list(analysis.spy_samples(db, NOW))[0][3] == [('C', 733), ('P', 729)]
         db.execute('update walls set available=?', (NOW+1,))
@@ -122,6 +123,44 @@ def test_quote_recorder_and_asof_join(tmp_path, monkeypatch):
     monkeypatch.setattr(study.shutil, 'disk_usage', lambda _: SimpleNamespace(free=0))
     with pytest.raises(OSError):
         study.open_store(folder)
+
+
+def test_terminal_spy_owner_delivery_freshness_and_shared_strike(monkeypatch):
+    from fastapi import Response
+    from app import nasdaq_gex_routes as routes
+    from app.services.qqq_collector import collector
+    from app.services.probabilistic_shadow import scope_hash
+
+    s = study.Study()
+    contract = "CON.F.US.MNQ.H27"
+    owner = scope_hash("viewer")
+    monkeypatch.setattr(collector, "owner", owner)
+    monkeypatch.setattr(collector, "spy_study", (owner, s))
+    monkeypatch.setattr(routes, "time", lambda: NOW)
+    response = Response()
+    def read(user="viewer", delivery=contract):
+        return asyncio.run(routes.terminal_spy(response, delivery, user))
+    assert read()["status"] == "unavailable"
+    s.spot = (NOW, 732)
+    s.quotes = (study.Quote(730, NOW-4), study.Quote(732, NOW))
+    s.wall = (NOW-1, NOW-2, 731, 731, 731, NOW+20, 20, 25)
+    with pytest.raises(ValueError):
+        s.project(contract, study.Quote(26280, NOW-2), NOW)
+    s.project(contract, study.Quote(26280, NOW-3.9), NOW)
+    assert "walls" not in read()  # not committed
+    s.published = s.wall
+    assert read()["walls"] == [dict(side=k, strike=731, price=26316) for k in "CP"]
+    assert response.headers["Cache-Control"] == "private, no-store"
+    assert read(delivery="CON.F.US.ENQ.H27")["ratio"] == 36
+    assert "walls" not in read(delivery="CON.F.US.MNQ.M27")
+    assert "walls" not in read("other")
+    assert "walls" not in s.chart(contract, NOW+8)
+    assert s.chart(contract, NOW+6*3600)["status"] == "closed"
+    s.quotes = (study.Quote(730, NOW+12),)
+    assert "walls" not in s.chart(contract, NOW+12)  # old projection
+    s.project(contract, study.Quote(26280, NOW+12), NOW+12)
+    s.wall = s.published = (*s.wall[:5], NOW+12, 20, 25)
+    assert "walls" not in s.chart(contract, NOW+12)  # expired chain
 
 
 def samples(sign, start=-30):
