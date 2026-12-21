@@ -104,7 +104,9 @@ class Review:
         if at-self.last_pulse >= 60:
             self.event("pulse", at, contract=self.contract, dropped=writer.dropped.get(self.scope, 0))
             self.last_pulse = at
-        if fault != self.coverage:
+        # A reset and its empty book can alternate on every tick of a single
+        # outage. Record the first cause and the return of usable inputs.
+        if (fault is None) != (self.coverage is None):
             self.coverage = fault
             self.event("coverage", at, reason=fault, contract=self.contract)
 

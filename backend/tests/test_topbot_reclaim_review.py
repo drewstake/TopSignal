@@ -1,6 +1,7 @@
 from datetime import timedelta
 from types import SimpleNamespace
 import json
+from threading import Event
 
 import pytest
 
@@ -45,6 +46,124 @@ def history(db, *scope, now=NOW+timedelta(minutes=5)):
     result = report(db, *(scope or SCOPE), now=now)
     json.dumps(result, allow_nan=False)
     return result["items"]
+
+
+def test_reset_storm_records_one_outage_then_the_next_reclaim(db_session, monitored):
+    detector, step, wakes, _, _ = monitored
+    step(0, 7)
+    book = WorkerDepthState(CONTRACT_ID)
+    for i in range(1507):
+        detector.observe(book, NOW+timedelta(milliseconds=i+1), discontinuity=True)
+    for i, distance in enumerate([7, 0, 2]):
+        step(2+i*.3, distance)
+    row, = history(db_session)
+    assert row["decision"]["reason"] == "confirmed" and wakes == [True]
+    events = log.read(SCOPE, log.day_key(NOW.timestamp()))
+    assert [d["reason"] for _, s, _, d in events if s == "coverage"] == ["Book reset", None]
+    assert log.writer.status(SCOPE)["dropped"] == 0
+
+
+def test_burst_drains_in_bounded_commits_and_reports_inflight_lag(tmp_path, monkeypatch):
+    monkeypatch.setenv("TOPSIGNAL_DATABENTO_CACHE_DIR", str(tmp_path))
+    clock = [10.]
+    monkeypatch.setattr(log, "monotonic", lambda: clock[0])
+    entered, resume = Event(), Event()
+    opens, commits = [], []
+    original = log._open
+
+    def delayed_open(file):
+        opens.append(file)
+        entered.set()
+        assert resume.wait(5)
+        db = original(file)
+        db.set_trace_callback(lambda sql: commits.append(sql) if sql == "COMMIT" else None)
+        return db
+
+    monkeypatch.setattr(log, "_open", delayed_open)
+    recorder = log.Writer()
+    at = NOW.timestamp()
+    day = log.day_key(at)
+    for i in range(3014):
+        recorder.submit(SCOPE, day, str(i), "coverage", at, {"reason": "Book reset"})
+    recorder.start()
+    try:
+        assert entered.wait(5)
+        clock[0] += 10
+        recorder.submit(SCOPE, day, "signal", "approach", at+10, {"first": True})
+        recorder.submit(SCOPE, day, "signal", "approach", at+10, {"first": False})
+        health = recorder.status(SCOPE)
+        assert health["pending_events"] == 3016 and health["oldest_pending_seconds"] == 10
+        assert health["last_saved"] is None
+        assert recorder.status((USER_A, 9002, 40))["pending_events"] == 0
+    finally:
+        resume.set()
+        assert recorder.close()
+    assert len(opens) == 1 and len(commits) == 12
+    events = log.read(SCOPE, day)
+    assert len(events) == 3015 and events[-1] == ("signal", "approach", at+10, {"first": True})
+    assert [int(k) for k, s, _, _ in events if s == "coverage"] == list(range(3014))
+    health = recorder.status(SCOPE)
+    assert health["pending_events"] == health["oldest_pending_seconds"] == health["dropped"] == 0
+    assert health["last_saved"] and recorder.queue.unfinished_tasks == 0
+
+
+def test_setup_history_batch_isolates_bad_payload_and_owner_files(tmp_path, monkeypatch):
+    monkeypatch.setenv("TOPSIGNAL_DATABENTO_CACHE_DIR", str(tmp_path))
+    other = "other", SCOPE[1], SCOPE[2]
+    at = NOW.timestamp()
+    day = log.day_key(at)
+    recorder = log.Writer()
+    for scope, key, data in [(SCOPE, "a", 1), (other, "a", 2), (SCOPE, "bad", float("nan")), (SCOPE, "b", 3)]:
+        recorder.submit(scope, day, key, "pulse", at, dict(value=data))
+    recorder.start()
+    assert recorder.close()
+    assert [d["value"] for *_, d in log.read(SCOPE, day)] == [1, 3]
+    assert [d["value"] for *_, d in log.read(other, day)] == [2]
+    assert recorder.status(SCOPE)["dropped"] == 1 and recorder.status(other)["dropped"] == 0
+
+
+def test_writer_recovers_a_busy_file_and_rechecks_capacity_on_reuse(tmp_path, monkeypatch):
+    monkeypatch.setenv("TOPSIGNAL_DATABENTO_CACHE_DIR", str(tmp_path))
+    original = log._open
+    opened = []
+
+    def busy_once(file):
+        opened.append(file)
+        if len(opened) == 1:
+            raise log.sqlite3.OperationalError("busy")
+        return original(file)
+
+    monkeypatch.setattr(log, "_open", busy_once)
+    recorder = log.Writer()
+    at = NOW.timestamp()
+    day = log.day_key(at)
+    recorder.start()
+    try:
+        for key in ("first", "second"):
+            recorder.submit(SCOPE, day, key, "pulse", at, {})
+            recorder.queue.join()
+        assert len(opened) == 2 and recorder.status(SCOPE)["error"] is None
+        # Another reader sees both commits while the writer remains open.
+        assert [row[0] for row in log.read(SCOPE, day)] == ["first", "second"]
+        monkeypatch.setattr(log, "FLOOR", 10**30)
+        for key in ("third", "fourth"):
+            recorder.submit(SCOPE, day, key, "pulse", at, {})
+    finally:
+        assert recorder.close()
+    assert recorder.status(SCOPE)["dropped"] == 2
+    assert recorder.status(SCOPE)["pending_events"] == 0
+    assert len(log.read(SCOPE, day)) == 2
+
+
+def test_old_coverage_churn_is_counted_until_recovery(db_session, monitored):
+    at = NOW.timestamp()
+    for i, reason in enumerate(["Book reset", "MNQ depth unavailable", "Book reset", None, "Stream silent"]):
+        log.writer.submit(SCOPE, log.day_key(at), str(i), "coverage", at+i, dict(reason=reason))
+    log.writer.queue.join()
+    result = report(db_session, *SCOPE, now=NOW+timedelta(minutes=1))
+    assert result["interruptions"] == 2
+    assert result["last_event_at"] == at+4 and result["latest_interruption"]["reason"] == "Stream silent"
+    assert len(log.read(SCOPE, log.day_key(at))) == 6
 
 
 @pytest.mark.parametrize("distances,reason", [

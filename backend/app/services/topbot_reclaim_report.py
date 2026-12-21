@@ -79,10 +79,12 @@ def report(db, owner, account, config, day=None, *, now=None):
         health["error"] = "history_unavailable"
         events = []
     outages = []
+    interrupted = False
     previous = None
     dropped = 0
     for key, stage, at, data in events:
         if stage == "monitor":
+            interrupted = False
             continue
         if stage == "pulse":
             if previous and at-previous > 90:
@@ -91,8 +93,10 @@ def report(db, owner, account, config, day=None, *, now=None):
             dropped = max(dropped, data.get("dropped", 0))
             continue
         if stage == "coverage":
-            if data.get("reason"):
+            # Older workers recorded every change of cause within one outage.
+            if data.get("reason") and not interrupted:
                 outages.append({"at": at, **data})
+            interrupted = bool(data.get("reason"))
             continue
         row = rows.setdefault(key, dict(id=key, at=at))
         row[stage] = {**data, "at": at}
@@ -126,6 +130,7 @@ def report(db, owner, account, config, day=None, *, now=None):
             until = decision.get("session_cutoff", decision["at"] + 120)
             row["simulation"] = {"status": "pending" if now.timestamp() < until + 10 else "interrupted"}
     return dict(account_id=account, config_id=config, day=day.isoformat(), health=health,
+                last_event_at=events[-1][2] if events else None,
                 last_observation=previous, losses_observed=dropped,
                 interruptions=len(outages), latest_interruption=outages[-1] if outages else None,
                 items=sorted(rows.values(), key=lambda r: r["at"], reverse=True))

@@ -18,10 +18,14 @@ type Item = {
 };
 export type WallHistory = {
   day: string; account_id: number; config_id: number; items: Item[]; interruptions: number;
-  last_observation?: number; losses_observed?: number;
-  health: { running: boolean; error?: string; dropped: number; heartbeat?: number; sample?: number; reason?: string; last_saved?: number };
+  last_observation?: number; last_event_at?: number | null; losses_observed?: number;
+  health: {
+    running: boolean; error?: string; dropped: number; heartbeat?: number; sample?: number; reason?: string;
+    last_saved?: number; pending_events?: number; oldest_pending_seconds?: number;
+  };
 };
 const clock = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", hour: "numeric", minute: "2-digit", second: "2-digit" });
+const sessionDate = new Intl.DateTimeFormat("en-CA", { timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit" });
 const money = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
 const reasons: Record<string, string> = {
   reservation: "126-second wait", level_used: "Level already used", weak_imbalance: "Weak imbalance",
@@ -90,6 +94,7 @@ export function WallSetupHistory({ account, config }: { account: number; config:
   const [failed, setFailed] = useState(false);
   const [limit, setLimit] = useState(30);
   const visible = usePageVisibility();
+  const current = !day || day === sessionDate.format();
   useEffect(() => {
     if (!visible) return;
     const controller = new AbortController();
@@ -103,12 +108,12 @@ export function WallSetupHistory({ account, config }: { account: number; config:
       } catch {
         if (!controller.signal.aborted) setFailed(true);
       } finally {
-        if (!controller.signal.aborted) timer = setTimeout(load, 15_000);
+        if (!controller.signal.aborted) timer = setTimeout(load, current ? 3_000 : 15_000);
       }
     }
     void load();
     return () => { controller.abort(); clearTimeout(timer); };
-  }, [account, config, day, visible]);
+  }, [account, config, current, day, visible]);
   function changeDay(value: string) {
     setDay(value); setReport(null); setLimit(30); setFailed(false);
   }
@@ -119,6 +124,9 @@ export function WallSetupHistory({ account, config }: { account: number; config:
   const subset = items.filter(item => filter === "all" || (filter === "fills" ? item.actual?.entry_price != null
     : filter === "simulated" ? item.status === "skipped" && item.simulation != null : item.status === filter));
   const health = report?.health;
+  const pending = health?.pending_events ?? 0;
+  const lag = Math.floor(health?.oldest_pending_seconds ?? 0);
+  const catchingUp = current && pending > 0 && lag >= 3;
   return <section className="topbot-panel" aria-labelledby="wall-history-title">
     <div className="topbot-section-heading">
       <div><h3 id="wall-history-title" className="text-base font-semibold">Wall reclaim history</h3>
@@ -136,7 +144,11 @@ export function WallSetupHistory({ account, config }: { account: number; config:
     {failed && <p role="alert">History unavailable.{report && " Showing the last response."}</p>}
     {health && (health.error || health.dropped > 0 || !health.running
       ? <p role="alert" className="text-app-warning">Recording may be incomplete. {health.dropped} unsaved events since startup. {health.error}</p>
-      : <p className="topbot-muted">Current recorder · {health.heartbeat ? health.reason : "Waiting for worker"}{health.last_saved ? " · Last saved " + clock.format(health.last_saved * 1000) : ""}</p>)}
+      : <p className="topbot-muted">Current recorder · {health.heartbeat ? health.reason : "Waiting for worker"}
+        {current && report?.last_event_at ? " · Last recorded event " + clock.format(report.last_event_at * 1000) + " ET" : ""}</p>)}
+    {catchingUp && <p role="status" className="text-app-warning">
+      History is catching up. {pending} {pending === 1 ? "event is" : "events are"} waiting to save. The oldest has waited {lag}s.
+    </p>}
     {report ? <>
       <dl className="topbot-levels topbot-stat-summary">
         <div><dt>Approaches</dt><dd>{items.length}</dd></div>
@@ -151,7 +163,8 @@ export function WallSetupHistory({ account, config }: { account: number; config:
         <thead><tr>{["Approach (ET)", "QQQ / side", "MNQ wall", "Stop / target (pt)", "Status", "Reason", "Imbalance", "Spread", "Practice fills", "Practice net",
           "Simulated exit", "Simulated net", "Sim. best / worst (pt)"].map(title => <th key={title}>{title}</th>)}</tr></thead>
         <tbody>{subset.slice(0, limit).map(row => <SetupRow key={row.id} item={row} />)}</tbody>
-      </table></div> : <p className="topbot-muted">{items.length ? "No matches for this filter." : report.last_observation
+      </table></div> : <p className="topbot-muted">{items.length ? "No matches for this filter." : catchingUp
+        ? "Waiting for the latest records." : report.last_observation
         ? "No recorded approaches for this session." : "No in-window observations recorded for this date."}</p>}
       {limit < subset.length && <Button variant="ghost" onClick={() => setLimit(limit + 30)}>Show more</Button>}
       <p className="topbot-footnote">New simulations follow the saved stop and target until the session cutoff. They start after a reclaim and assume a 250 ms minimum delay, one adverse tick per fill and $1.22 estimated fees. Missing paths stay unscored. Simulations may overlap and are excluded from practice net.</p>
