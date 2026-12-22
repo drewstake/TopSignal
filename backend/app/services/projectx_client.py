@@ -11,6 +11,7 @@ import os
 import re
 import time
 from contextlib import contextmanager
+from copy import copy
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
@@ -35,6 +36,9 @@ _PROJECTX_POSITION_SHORT = 2
 _MAX_PROJECTX_ORDER_SIZE = 10_000
 _MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 _MAX_ERROR_BYTES = 64 * 1024
+_WORKER_READ_PATHS = frozenset({
+    "/api/Position/searchOpen", "/api/Trade/search", "/api/Order/searchOpen", "/api/Account/search",
+})
 _PROJECTX_UNIT_SECONDS = {
     1: 1,
     2: 60,
@@ -139,6 +143,14 @@ def validate_projectx_url(value: str, *, websocket: bool = False) -> str:
 
 class ProjectXClient:
     """Thin HTTP wrapper around documented ProjectX Gateway endpoints."""
+
+    _worker_reads = None
+
+    def for_worker_reads(self, connection, owner, account_id):
+        """Opt in only the caller's copy, never the client held by a stream."""
+        scoped = copy(self)
+        scoped._worker_reads = (connection, owner, account_id)
+        return scoped
 
     def __init__(
         self,
@@ -843,7 +855,16 @@ class ProjectXClient:
         if submit_before is not None and datetime.now(timezone.utc) >= submit_before:
             raise OrderWindowClosed("The entry window closed before broker dispatch.")
         try:
-            with _open_projectx_request(req, timeout=remaining, deadline=deadline) as response:
+            if (self._worker_reads and with_auth and req.type == "https" and req.get_method() == "POST"
+                    and path in _WORKER_READ_PATHS and submit_before is None and isinstance(payload, dict)
+                    and (path == "/api/Account/search" or payload.get("accountId") == self._worker_reads[2])
+                    and not request.getproxies().get("https")):
+                connection, owner, account = self._worker_reads
+                scope = (owner, account, self._token_cache_key())
+                opened = connection.open(req, scope, deadline, _MAX_ERROR_BYTES)
+            else:
+                opened = _open_projectx_request(req, timeout=remaining, deadline=deadline)
+            with opened as response:
                 raw_bytes = response.read(_MAX_RESPONSE_BYTES + 1)
                 deadline.remaining()
                 if len(raw_bytes) > _MAX_RESPONSE_BYTES:

@@ -223,7 +223,7 @@ def implementation():
     base = Path(__file__).parent
     names = ("topbot_strategy.py", "topbot_depth.py", "topbot_evidence.py", "topbot_runner.py",
              "topbot_audit.py", "topbot_execution_trace.py", "topbot_time_exit.py", "topbot_session.py", "bot_service.py",
-             "projectx_order_book.py", "projectx_client.py", "topstep_fees.py", "topbot_profit_guard.py", "topbot_entry_checks.py",
+             "projectx_order_book.py", "projectx_client.py", "projectx_transport.py", "topstep_fees.py", "topbot_profit_guard.py", "topbot_entry_checks.py",
              "topbot_instrument_pause.py", "topbot_reclaim.py", "topbot_reclaim_review.py",
              "topbot_wall_loss.py", "bot_risk.py",
              "topbot_reclaim_log.py", "qqq_collector.py", "qqq_levels.py", "../bot_worker.py")

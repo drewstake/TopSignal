@@ -9,7 +9,7 @@ import socket
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from threading import Event, Lock, Thread
-from time import monotonic
+from time import monotonic, perf_counter
 from typing import Any, Callable
 from uuid import uuid4
 
@@ -39,6 +39,7 @@ from .services.bot_service import (
 )
 from .services.bot_provider_health import BotProviderHealth, provider_health_message
 from .services.projectx_client import PROJECTX_ERROR_NETWORK, ProjectXClient
+from .services.projectx_transport import WorkerReadConnection
 from .services.projectx_streaming_runtime import StreamingRuntime, create_streaming_runtime
 from .services.topbot_rollover import DeliveryMonitor, RollTarget
 from .services.trading_day import (
@@ -197,6 +198,7 @@ class BotWorkerRuntime:
         self.owner_id = f"{host}:{os.getpid()}:{uuid4()}"
         self._stop_event = asyncio.Event()
         self._entry_event = asyncio.Event()
+        self._wall_reads = WorkerReadConnection()
         self._entry_loop = None
         self._shutdown_requested = Event()
         self._runner_task: asyncio.Task[None] | None = None
@@ -281,6 +283,7 @@ class BotWorkerRuntime:
                     raise
             except Exception as exc:
                 self._record_failure("worker_shutdown_task_error", exc)
+        self._wall_reads.close()
         await self._stop_lease_heartbeat()
         await asyncio.to_thread(self._stop_account_streams)
         from .services.market_archive_collector import drain as drain_archive_collection
@@ -357,6 +360,7 @@ class BotWorkerRuntime:
             self._touch_runner_heartbeat()
 
             if not owns_lease:
+                self._wall_reads.close()
                 recovered_for_ownership = False
                 await self._stop_lease_heartbeat()
                 await asyncio.to_thread(self._stop_account_streams)
@@ -800,14 +804,19 @@ class BotWorkerRuntime:
             last_dom_episode = state.get("dom_episode_evaluated")
             resume_pending = state.get("practice_auto_resume_pending") is True
             from .services import topbot_reclaim as reclaim
-            from .services.topbot_reclaim_review import route
+            from .services.topbot_reclaim_review import observe, route
             wall = dom_run and reclaim.selected(dom_params)
             ticket = None
+            marks = None
             if wall:
                 filled = reclaim.filled_levels(db, run, now)
                 ticket = reclaim.checkpoint(run, config, self._wake_for_entry, now, filled)
+                if ticket and ticket[1]:
+                    marks = {"checkpoint": perf_counter()}
             db.commit()
             reclaim.release(ticket)
+            if marks:
+                marks["reservation_commit"] = perf_counter()
             account_blocked = (user_id, account_id) in blocked_accounts
 
         if monotonic() < self._provider_retry_not_before_by_user.get(user_id, 0.0):
@@ -849,14 +858,21 @@ class BotWorkerRuntime:
                         persistence_seconds=30 if wall else dom_params.get("persistence_seconds", 30))
             if profit_guard_live and _background_live_execution_enabled():
                 from .services import topbot_profit_guard
+                if wall and isinstance(client, ProjectXClient):
+                    client = client.for_worker_reads(self._wall_reads, user_id, account_id)
                 try:
                     def load_loss_scope(at):
                         from .services.topbot_wall_loss import WallLoss
                         with self.session_factory() as session:
                             return WallLoss.load(session, user_id, account_id, config_id, at)
                     scope = {"load_loss_scope": load_loss_scope} if wall else {}
+                    if marks:
+                        marks["worker_checks"] = perf_counter()
+                        scope["marks"] = marks
                     guard = topbot_profit_guard.poll(user_id, account_id, archive_contract, client,
                                                      topbot_profit_guard.configured_limits(dom_params), **scope)
+                    if marks:
+                        marks["pnl_commit"] = perf_counter()
                 except Exception:
                     try:
                         topbot_profit_guard.mark_unavailable(user_id, account_id)
@@ -912,6 +928,9 @@ class BotWorkerRuntime:
             # under the feed lock, not with the earlier scheduling timestamp.
             depth = (reclaim.snapshot(user_id, account_id, archive_contract) if wall
                      else feed.snapshot(user_id, archive_contract))
+            if marks:
+                marks["delivery_session_and_book"] = perf_counter()
+                observe(ticket[0].review, "recheck", ticket[1], depth, marks)
             if wall and not depth.get("ready"):
                 route(ticket, "expired_before_evaluation")
             roll = state.get("mnq_rollover")

@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 import json
 import math
 import sqlite3
-from time import monotonic
+from time import monotonic, perf_counter
 
 from .topbot_audit import connection
 from .trading_day import as_utc, trading_day_key
@@ -119,7 +119,7 @@ def mark_unavailable(owner, account_id, *, now=None):
                    (int(account_id), json.dumps(state, allow_nan=False)))
 
 
-def poll(owner, account_id, contract_id, client, limit=TARGET, *, now=None, load_loss_scope=None):
+def poll(owner, account_id, contract_id, client, limit=TARGET, *, now=None, load_loss_scope=None, marks=None):
     """Read complete realized P&L, then fresh positions and executable quotes."""
     from . import bot_service as service
     from .topbot_depth import feed
@@ -137,12 +137,20 @@ def poll(owner, account_id, contract_id, client, limit=TARGET, *, now=None, load
             raise ValueError("Daily P&L position account mismatch or unavailable positions")
         return sorted((str(row.get("contract_id")), str(row.get("signed_size")), str(row.get("average_price")),
                        str(row.get("id", row.get("position_id")))) for row in rows)
+    if marks is not None:
+        marks["loss_scope"] = perf_counter()
     before = position_signature(client.search_open_positions(account_id=account_id))
+    if marks is not None:
+        marks["positions_before"] = perf_counter()
     realized_at = now if injected_clock else datetime.now(timezone.utc)
     fills = []
     realized, _, _ = service._fetch_account_daily_pnl(client, account_id=account_id, observed_at=realized_at,
                                                       fills=fills if loss_scope else None)
+    if marks is not None:
+        marks["trade_history"] = perf_counter()
     positions = client.search_open_positions(account_id=account_id)
+    if marks is not None:
+        marks["positions_after"] = perf_counter()
     if before != position_signature(positions):
         # Do not mistake a just-closed position's not-yet-read realized profit
         # for a return to zero, or double count a position changing into a fill.

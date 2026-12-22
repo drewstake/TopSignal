@@ -233,6 +233,25 @@ def test_wait_expiry_finishes_only_the_observed_approach(db_session, monitored):
     assert len(history(db_session)) == 2
 
 
+def test_first_recheck_measured_separately_from_route_and_expiry(db_session, monitored):
+    detector, step, _, run, config = monitored
+    for i, distance in enumerate([7, 0, 2]):
+        step(i*.3, distance)
+    ticket = wall.checkpoint(run, config, lambda: None, NOW+timedelta(seconds=.65), set())
+    wall.release(ticket)
+    step(.9, 1)
+    check = wall.snapshot(USER_A, 9001, CONTRACT_ID, now=NOW+timedelta(seconds=1))
+    detector.review.recheck(ticket[1], check, {"checkpoint": 1., "reservation_commit": 1.11,
+                                             "positions_before": 1.16})
+    route(ticket, "expired_before_evaluation")
+    row, = history(db_session)
+    assert row["recheck"]["confirmation_ms"] == 400
+    assert row["recheck"]["after_checkpoint_ms"] == {"reservation_commit": 110, "positions_before": 50}
+    assert row["recheck"]["ready"] is False
+    assert row["expiry"]["at"] < row["recheck"]["at"]
+    assert row["routing"]["reason"] == "expired_before_evaluation"
+
+
 def test_routing_reason_and_interrupted_outcome(db_session, monitored):
     _, step, _, run, config = monitored
     for i, offset in enumerate([7, 0, 2]):

@@ -61,6 +61,20 @@ class Review:
         day = day_key(source["approach"] if source else at)
         writer.submit(self.scope, day, key, stage, at, details)
 
+    def recheck(self, signal, depth, marks):
+        """First worker snapshot, separate from the later route and order receipts."""
+        checked = datetime.fromisoformat(depth["checked_at"])
+        confirmed = datetime.fromisoformat(signal["episode_at"])
+        stages = {}
+        previous = marks["checkpoint"]
+        for name, value in marks.items():
+            if name != "checkpoint":
+                stages[name] = round((value - previous) * 1000, 3)
+            previous = value
+        self.event("recheck", checked.timestamp(), signal["reclaim"], ready=bool(depth.get("ready")),
+                   confirmation_ms=round((checked - confirmed).total_seconds() * 1000, 3),
+                   after_checkpoint_ms=stages)
+
     def record(self, stage, setup, at, quote=None, reason=None, book=None, *, reserved=False, recovered=False):
         if not setup:
             return

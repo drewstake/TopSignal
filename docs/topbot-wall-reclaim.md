@@ -19,6 +19,23 @@ The profit target still uses whole-account P&L. Account exposure, working orders
 - Count a wall as used only when the runner verifies an entry fill. One fill uses that strike and option type for the New York calendar day in either direction, even after the position closes. An expired signal, risk block, rejection or confirmed unfilled cancellation leaves the wall eligible for a fresh approach after the wait. An unresolved order still blocks new entries until reconciliation.
 - The worker rebuilds the used list from this bot's practice entry records across runs and deliveries. It keeps any active reservation across restarts. This also replaces older confirmation-based marks on the current day without changing historical setup or trade records.
 
+## Entry timing
+
+The worker can keep one HTTPS connection open for the wall account's position, trade history, open order and account checks. Each request reads fresh broker data. The two position reads still surround the full daily fill history. Credentials, account and endpoint must match, and the connection expires for reuse after 12 seconds idle or 60 seconds total. Proxied requests, authentication and all order mutations use the original transport. A failed read is never replayed on a new socket. The existing one-time authorization refresh on an explicit 401 still applies.
+
+For a confirmation that reaches the first worker book check, the history API includes `recheck.confirmation_ms` from the signal clock to that check, plus `ready` and `after_checkpoint_ms` with the individual stage durations. Early expiries can have no recheck. Include those in the count of missed opportunities. Report submission, acknowledgement and fill times separately. The 250 ms performance goal does not change signal validity or the simulation delay.
+
+Run the offline comparison from the backend directory in PowerShell. The test uses a local TLS server with 75 ms of simulated connection setup and 40 ms per response. It measures a prepared confirmation at worker pickup through the first book recheck, with a fresh position, trade and position response each time. It excludes scheduling, later risk checks and submission. The first sample is reported separately.
+
+```powershell
+$env:WALL_BENCH_SAMPLES = '24'
+try {
+    .\.venv\Scripts\python.exe -m pytest tests/test_wall_entry_latency.py::test_wall_worker_latency -q -s
+} finally {
+    Remove-Item Env:WALL_BENCH_SAMPLES
+}
+```
+
 ## Exits and review
 
 Start with one MNQ and a fixed broker bracket of 24 points of risk and 36 points to target (96 and 144 ticks). No trailing or break-even adjustment. New trades have no holding timer. They stay open until the stop or target fills, subject to daily limits, protection checks and the session cutoff. The worker requests a close at the earlier of the TopBot cutoff (normally 14:30 New York) and the equity session cutoff, including early closes. The 126-second wait only affects entry eligibility. Polling, disconnects, reconciliation and slippage can delay exits or increase losses.

@@ -1,12 +1,15 @@
 """Deadline-bound urllib transport; no broker I/O outlives the calling thread."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from functools import partial
-from http.client import HTTPConnection, HTTPSConnection
+from http.client import HTTPConnection, HTTPSConnection, IncompleteRead
+from io import BytesIO
+from select import select
 import socket
 from threading import BoundedSemaphore, Event, Lock, Thread, Timer
 from time import monotonic
-from urllib import request
+from urllib import error, request
 
 
 # OS name resolution cannot be interrupted portably. Only resolution runs in
@@ -65,6 +68,12 @@ class RequestDeadline:
             sockets, self._sockets = self._sockets, []
         for sock in sockets:
             _close_socket(sock)
+
+    def release(self, sock):
+        """Transfer a fully consumed connection out of this request's timer."""
+        with self._lock:
+            self.remaining()
+            self._sockets.remove(sock)
 
     def __enter__(self) -> RequestDeadline:
         return self
@@ -153,6 +162,75 @@ class _DeadlineHTTPSConnection(HTTPSConnection):
         self.sock.settimeout(self._deadline.remaining())
         self.sock.do_handshake()
         self._deadline.remaining()
+
+    def reuse(self, deadline):
+        self._deadline = deadline
+        self._create_connection = deadline.connect
+        deadline.register(self.sock)
+        self.sock.settimeout(deadline.remaining())
+
+
+class WorkerReadConnection:
+    """One idle HTTPS connection per worker. Never cache a response or retry I/O."""
+
+    def __init__(self):
+        self._idle = None
+        self._lock = Lock()
+
+    def _swap(self, value=None):
+        with self._lock:
+            old, self._idle = self._idle, value
+        return old
+
+    def close(self):
+        idle = self._swap()
+        if idle:
+            idle[0].close()
+
+    @contextmanager
+    def open(self, req, scope, deadline, error_limit):
+        # Checkout removes the socket before any I/O. Each request still owns
+        # its entire deadline, including token acquisition and response reads.
+        key = (scope, req.host)
+        idle = self._swap()
+        conn = None
+        try:
+            if idle:
+                conn, prior, created, used = idle
+                now = monotonic()
+                # Readability while idle indicates pending data or a closed
+                # peer. Discard it before sending anything on this request.
+                if (prior != key or now - used >= 12 or now - created >= 60
+                        or not conn.sock or conn.sock.pending() or select([conn.sock], [], [], 0)[0]):
+                    conn.close()
+                    conn = None
+                else:
+                    conn.reuse(deadline)
+            if conn is None:
+                created = monotonic()
+                conn = _DeadlineHTTPSConnection(req.host, deadline=deadline, timeout=deadline.remaining())
+            deadline.remaining()
+            headers = dict(req.header_items())
+            headers.setdefault("User-Agent", "Python-urllib/" + request.__version__)
+            conn.request(req.get_method(), req.selector, req.data, headers)
+            with conn.getresponse() as response:
+                if response.status != 200:
+                    # Same bounded error handling as urllib, no redirects.
+                    raise error.HTTPError(req.full_url, response.status, response.reason,
+                                          response.headers, BytesIO(response.read(error_limit)))
+                yield response
+                if response.length:
+                    raise IncompleteRead(b"", response.length)
+                if (not response.will_close and conn.sock and response.isclosed()
+                        and (response.chunked or response.length == 0)):
+                    deadline.release(conn.sock)
+                    previous = self._swap((conn, key, created, monotonic()))
+                    conn = None
+                    if previous:
+                        previous[0].close()
+        finally:
+            if conn:
+                conn.close()
 
 
 class DeadlineHTTPHandler(request.HTTPHandler):
