@@ -24,7 +24,7 @@ from uuid import uuid4
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import backup_market_cache as cache
 from backup_io import BackupIO
-from check_market_archive_restore import restore_check
+from check_market_archive_restore import verify_restored_content
 from run_market_archive_backup import atomic_json, publish, remote, ssh_options, utc
 
 MIB = 1024**2
@@ -35,9 +35,17 @@ DEPTH = 'depth-recordings-v1'
 
 
 class RecordingGuard(BackupIO):
+    # Reserve at most one MiB in advance. A 1 KiB marker used to incur a
+    # full 15.6 ms Windows timer tick on each read. Never bank idle time.
+    remaining = 0
+
     def check(self, size=0):
         inspect = self.clock() >= self.next_check
-        super().check(size)
+        charge = max(0, size-self.remaining)
+        if 0 < charge < MIB:
+            charge = MIB
+        self.remaining += charge-size
+        super().check(charge)  # Check health even when using a prepaid block.
         if inspect:
             storage = json.loads(self.status_path.read_bytes())['storage']
             if storage['scan_stalled'] or storage['blocked_reason'] or storage['scan_error']:
@@ -77,9 +85,10 @@ def walk(root, *, live=False):
                     raise ValueError('Unsupported backup member')
 
 
-def inventory(source, prior=None, pin=None):
+def inventory(source, prior=None, pin=None, *, compare=False):
     """Freeze sealed names first. Check both halves of each pair at transfer."""
     files = {}
+    latest = {}
     for path, size in walk(source, live=True):
         name = path.relative_to(source).as_posix()
         if name.startswith(DEPTH+'/'):
@@ -88,7 +97,17 @@ def inventory(source, prior=None, pin=None):
             if not re.fullmatch(r'\d{8}\.segment\.json', path.name):
                 raise ValueError('Invalid depth marker')
             member = name.removesuffix('.segment.json')+'.ndjson.gz'
-            files[member] = [safe_member(source, member).stat().st_size, None, 'live']
+            member_size = safe_member(source, member).stat().st_size
+            # The first transfer validates pairs as it sends them. Subsequent
+            # inventories need their identities before selecting the delta.
+            if compare:
+                raw, digest = depth_receipt(path)
+                files[member] = [member_size, digest, 'live']
+                files[name] = [len(raw), hashlib.sha256(raw).hexdigest(), 'live']
+            else:
+                files[member] = [member_size, None, 'live']
+                files[name] = [size, None, 'live']
+            continue
         if name == 'trade-progress-v1/progress.lock':
             continue
         if (name.endswith(('-wal', '-shm', '-journal'))
@@ -100,7 +119,12 @@ def inventory(source, prior=None, pin=None):
             digest = cache.checksum(path)
             files['source-manifests/'+digest+'.json'] = [size, digest, 'manifest']
         else:
-            files[name] = [size, None, 'live']
+            state = cache.source_state(path) if reusable_source(name) else None
+            files[name] = [size, None, 'live', state]
+            if compare and state and path.suffix in cache.SQLITE_SUFFIXES:
+                latest[path.parent] = max(latest.get(path.parent, (0, '')), (path.stat().st_ctime_ns, name))
+    for _, active in latest.values():
+        files[active][3] = None  # Always snapshot the newest worker in each scope.
     # Only fill missing immutable historical inputs from an explicitly pinned
     # verified snapshot. They are never written back to the recording host.
     if prior:
@@ -129,8 +153,17 @@ def inventory(source, prior=None, pin=None):
     return sorted(files.items(), key=priority)
 
 
-def depth_hash(path):
+def reusable_source(name):
+    # Only closed worker captures qualify for database reuse. Exclude
+    # every other live database, including spools and progress.
+    return (Path(name).suffix not in cache.SQLITE_SUFFIXES
+            or name.startswith('topbot-worker-evidence-v1/'))
+
+
+def depth_receipt(path):
     marker = path.with_name(path.name.split('.')[0]+'.segment.json')
+    if marker.stat().st_size > MIB:
+        raise ValueError('Oversized depth receipt')
     raw = marker.read_bytes()
     cache.io_checkpoint(len(raw))
     receipt = json.loads(raw)
@@ -139,7 +172,7 @@ def depth_hash(path):
             or not re.fullmatch(r'[a-f0-9]{64}', receipt['sha256'])
             or (path.parent/receipt['file']).stat().st_size != receipt['bytes']):
         raise ValueError('Invalid depth receipt')
-    return receipt['sha256'] if marker != path else hashlib.sha256(raw).hexdigest()
+    return raw, receipt['sha256']
 
 
 @contextmanager
@@ -169,14 +202,32 @@ def send(source, scratch, plan, start, out, prior=None):
     if not 0 <= start < len(plan):
         raise ValueError('Invalid snapshot offset')
     deadline = time.monotonic() + 1800
+    buffered_marker = None
     for index in range(start, len(plan)):
         if index > start and time.monotonic() >= deadline:
             break
-        name, (_, expected, origin) = plan[index]
+        name, (_, expected, origin, *_) = plan[index]
         path = safe_member(prior if origin == 'history' else source,
                            'backup-manifest.json' if origin == 'manifest' else name)
         if name.startswith(DEPTH+'/'):
-            expected = depth_hash(path)
+            if name.endswith('.segment.json'):
+                if buffered_marker and buffered_marker[0] == name:
+                    raw = buffered_marker[1]
+                else:
+                    raw, _ = depth_receipt(path)
+                actual = hashlib.sha256(raw).hexdigest()
+                if expected and expected != actual:
+                    raise ValueError('Depth marker changed')
+                line(out, [index, name, len(raw)])
+                out.write(raw)
+                line(out, [actual, None])
+                buffered_marker = None
+                continue
+            raw, digest = depth_receipt(path)
+            if expected and digest != expected:
+                raise ValueError('Depth marker changed')
+            expected = digest
+            buffered_marker = (name.removesuffix('.ndjson.gz')+'.segment.json', raw)
         before = None if expected else cache.source_state(path)
         with snapshot(path, scratch) as item:
             size = item.stat().st_size
@@ -190,9 +241,10 @@ def send(source, scratch, plan, start, out, prior=None):
             actual = digest.hexdigest()
             if expected and actual != expected:
                 raise ValueError('Sealed record changed')
-            if item == path and not expected and (cache.source_state(path) != before or cache.checksum(path) != actual):
+            stable = before if before and cache.source_state(path) == before else None
+            if item == path and not expected and (not stable or cache.checksum(path) != actual):
                 raise ValueError('Source changed while copying')
-            line(out, actual)
+            line(out, [actual, stable if reusable_source(name) else None])
     line(out, None)
 
 
@@ -200,6 +252,7 @@ def receive(stream, root, files, plan, budget, ledger=None):
     used = sum(item['bytes'] for item in files.values())
     seen = {n.casefold() for n in files}
     initial = len(files)
+    report = time.monotonic()+60
     temporary = root.parent/(root.name+'.'+uuid4().hex+'.partial')
     while True:
         header = json.loads(stream.readline(16384))
@@ -228,21 +281,26 @@ def receive(stream, root, files, plan, budget, ledger=None):
                 output.write(block)
                 digest.update(block)
                 remaining -= len(block)
-        if (json.loads(stream.readline(100)) != digest.hexdigest()
+        actual, stable = json.loads(stream.readline(512))
+        if (actual != digest.hexdigest()
                 or plan[index][1][1] and digest.hexdigest() != plan[index][1][1]):
             raise ValueError('Transport checksum mismatch')
         temporary.rename(target)
         files[name] = dict(bytes=size, sha256=digest.hexdigest(), sqlite=target.suffix in cache.SQLITE_SUFFIXES,
-                           origin=plan[index][1][2])
+                           origin=plan[index][1][2], source_state=stable)
         if ledger is not None:
             line(ledger, [name, files[name]])
             if len(files) % 1000 == 0 or size >= 16*MIB:
                 ledger.flush()
         seen.add(name.casefold())
         used += size
+        if ledger is not None and time.monotonic() >= report:
+            ledger.flush()
+            print(utc(), 'Received', len(files), 'files and', used, 'bytes', flush=True)
+            report = time.monotonic()+60
 
 
-def host(config, identity, offset):
+def host(config, identity, offset, *, compare=False, select=False):
     if not re.fullmatch('[0-9a-f]{32}', identity):
         raise ValueError('Invalid snapshot identity')
     source = cache.filesystem_path(config['remote_source'])
@@ -264,7 +322,7 @@ def host(config, identity, offset):
         if (shutil.disk_usage(stage).free < FLOOR + PLAN_RESERVE
                 or sum(size for _, size in walk(cache.filesystem_path(stage))) + PLAN_RESERVE > LIMIT):
             raise OSError('Staging capacity')
-        plan = inventory(source, prior, config.get('prior_manifest_sha256'))
+        plan = inventory(source, prior, config.get('prior_manifest_sha256'), compare=compare)
         data = json.dumps(plan).encode()
         if len(data) > PLAN_RESERVE:
             raise OSError('Inventory capacity')
@@ -276,7 +334,14 @@ def host(config, identity, offset):
         data = path.read_bytes()
         cache.io_checkpoint(len(data))
         line(sys.stdout.buffer, hashlib.sha256(data).hexdigest())
-        send(source, scratch, json.loads(data), offset, sys.stdout.buffer, prior)
+        plan = json.loads(data)
+        if select:
+            sys.stdout.buffer.flush()  # Receiver checks the inventory hash before sending its selection.
+            selection = sys.stdin.buffer.read(len(plan)+1)
+            if len(selection) != len(plan) or not set(selection) <= {0, 1}:
+                raise ValueError('Invalid selection')
+            plan = [entry for entry, take in zip(plan, selection) if take]
+        send(source, scratch, plan, offset, sys.stdout.buffer, prior)
 
 
 def require_idle(config):
@@ -303,7 +368,90 @@ def coverage(files):
     return sealed
 
 
-def finish(config, identity, files):
+def prior_snapshot(root, pointer, config):
+    """Only a published, verified local pair with the pinned manifest qualifies."""
+    if not pointer:
+        return None
+    key = pointer['identity']
+    if not re.fullmatch('[0-9a-f]{32}', key):
+        raise ValueError('Invalid previous identity')
+    receipt = json.loads((root/'backup-receipts'/(key+'.json')).read_bytes())
+    backup = root/'backups'/key
+    restored = Path(receipt['restore']['restored_to']).resolve(strict=True)
+    manifest = backup/'backup-manifest.json'
+    if (receipt['status'] != 'verified' or not receipt['restore']['verified']
+            or Path(receipt['destination']) != backup or backup.resolve() != backup
+            or restored.parent != root/'restore-checks' or not restored.name.startswith(key+'-')
+            or cache.checksum(manifest) != pointer['sha256'] or pointer['sha256'] != receipt['manifest_sha256']
+            or cache.checksum(restored/'backup-manifest.json') != pointer['sha256']):
+        raise ValueError('Previous backup or isolated restore is not verified')
+    previous = json.loads(manifest.read_bytes())
+    if (previous['source'] != config['remote_source']
+            or previous.get('prior_manifest_sha256') != config.get('prior_manifest_sha256')):
+        raise ValueError('Different recovery source')
+    return dict(backup=cache.filesystem_path(backup), restore=cache.filesystem_path(restored),
+                files=previous['files'], identity=key)
+
+
+def unchanged(plan, previous):
+    if not previous:
+        return {}
+    matches = {}
+    for name, (size, expected, origin, *extra) in plan:
+        old = previous['files'].get(name)
+        if not old or old['origin'] != origin:
+            continue
+        if expected:
+            # Sealed data, its marker, or explicitly pinned history.
+            same = old['sha256'] == expected and old['bytes'] == size
+        else:
+            state = extra[0] if extra else None
+            same = state and reusable_source(name) and old.get('source_state') == state
+        if same:
+            matches[name] = dict(old, reused=True)
+    # Both halves must match. A changed receipt requires a fresh payload too.
+    for name in list(matches):
+        if name.startswith(DEPTH+'/'):
+            base = name.rsplit('.', 2)[0]
+            if base+'.segment.json' not in matches or base+'.ndjson.gz' not in matches:
+                matches.pop(name)
+    return matches
+
+
+def link_member(source, target, name):
+    original = safe_member(source, name)
+    member = safe_member(target, name)
+    member.parent.mkdir(parents=True, exist_ok=True)
+    if not member.exists():
+        os.link(original, member)
+    elif not member.samefile(original):
+        raise ValueError('Prior link conflicts with received data')
+
+
+def restore_check(source, output, previous=None):
+    """Restore sealed files only. Never hard-link a backup to its restore."""
+    checksum = cache.checksum(source/'backup-manifest.json')
+    manifest = cache.verify(source)
+    output.mkdir(parents=True, exist_ok=False)
+    source, target = cache.filesystem_path(source), cache.filesystem_path(output)
+    for name, record in manifest['files'].items():
+        if record.get('reused'):
+            link_member(previous['restore'], target, name)
+            if (target/name).samefile(source/name):
+                raise ValueError('Backup and restore share a file')
+        else:
+            member = safe_member(target, name)
+            member.parent.mkdir(parents=True, exist_ok=True)
+            # All SQLite files were sealed by the online API. Require the
+            # restored bytes to match the backup manifest exactly.
+            shutil.copyfile(source/name, member)
+    shutil.copyfile(source/'backup-manifest.json', target/'backup-manifest.json')
+    if cache.checksum(target/'backup-manifest.json') != checksum:
+        raise ValueError('Restore manifest changed')
+    return verify_restored_content(output)
+
+
+def finish(config, identity, files, previous=None):
     root = Path(config['destination']).resolve(strict=True)
     dest = root/'backups'/identity
     sealed = coverage(files)
@@ -311,7 +459,7 @@ def finish(config, identity, files):
         raise ValueError('Missing database verification')
     for name, record in files.items():
         if name.startswith(DEPTH+'/') and name.endswith('.ndjson.gz'):
-            if depth_hash(cache.filesystem_path(dest/name)) != record['sha256']:
+            if depth_receipt(cache.filesystem_path(dest/name))[1] != record['sha256']:
                 raise ValueError('Restored depth pair mismatch')
     manifest = dest/'backup-manifest.json'
     if manifest.exists():
@@ -322,14 +470,19 @@ def finish(config, identity, files):
                     prior_manifest_sha256=config.get('prior_manifest_sha256'),
                     depth_snapshot=dict(sealed_segments=sealed, active_partials_excluded=True)))
     print(utc(), 'Verifying and restoring', flush=True)
-    restored = restore_check(dest, root/'restore-checks'/(identity+'-'+uuid4().hex[:8]))
+    restored = restore_check(dest, root/'restore-checks'/(identity+'-'+uuid4().hex[:8]), previous)
     if not restored['verified']:
         raise ValueError('Restore failed')
     result = dict(schema=1, status='verified', destination=str(dest), last_verified_at=utc(),
                   last_restore_at=utc(), restore=restored, verified_files=len(files),
+                  manifest_sha256=cache.checksum(manifest),
+                  incremental_from=previous['identity'] if previous else None,
+                  reused_files=sum(bool(v.get('reused')) for v in files.values()),
+                  transferred_bytes=sum(v['bytes'] for v in files.values() if not v.get('reused')),
                   verified_bytes=sum(v['bytes'] for v in files.values()), schedule=config['schedule'])
     atomic_json(root/'backup-receipts'/(identity+'.json'), result)
     publish(config, result)
+    atomic_json(root/'latest-verified.json', dict(identity=identity, sha256=result['manifest_sha256']))
     return result
 
 
@@ -347,6 +500,21 @@ def completed(ledger, plan, dest):
     return files
 
 
+def receiver_bytes(root):
+    seen = set()
+    used = 0
+    for path, size in walk(cache.filesystem_path(root)):
+        # Windows directory entries alone do not carry the physical file ID.
+        info = path.stat()
+        key = (info.st_dev, info.st_ino)
+        if info.st_ino and info.st_nlink > 1:
+            if key in seen:
+                continue
+            seen.add(key)
+        used += size
+    return used
+
+
 def pull(config, identity, resume=False):
     root = Path(config['destination']).resolve(strict=True)
     if not root.is_dir():
@@ -357,21 +525,31 @@ def pull(config, identity, resume=False):
     require_idle(config)
     command = ['ssh', '-T', *ssh_options(config), '-o', 'ForwardAgent=no', '-o', 'ClearAllForwardings=yes',
                config['ssh_host'], '"C:/Program Files/TopSignalPython312/python.exe" -I -B '+helper+' --send '+identity]
+    stage = root/'transfers'/identity
+    latest = stage/'base.json' if resume else root/'latest-verified.json'
+    pointer = json.loads(latest.read_bytes()) if latest.exists() else None
+    previous = prior_snapshot(root, pointer, config)
+    selection = None
+
     def invoke(offset=None):
-        args = command if offset is None else command[:-1]+[command[-1]+' --offset '+str(offset)]
-        return subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        suffix = (' --compare' if previous else '') if offset is None else ' --offset '+str(offset)
+        if selection:
+            suffix += ' --select'
+        args = command[:-1]+[command[-1]+suffix]
+        return subprocess.Popen(args, stdin=subprocess.PIPE if selection else subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
-    used = sum(size for _, size in walk(cache.filesystem_path(root)))
+    used = receiver_bytes(root)
     capacity = min(LIMIT-used, shutil.disk_usage(root).free-FLOOR)
     if capacity < 2*PLAN_RESERVE:
         raise OSError('Insufficient receiver capacity')
     print(utc(), 'Checking inventory', identity, flush=True)
-    stage = root/'transfers'/identity
     dest = root/'backups'/identity
     frozen = stage/'inventory.json'
     ledger = stage/'completed.ndjson'
     if resume:
         raw = frozen.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != (stage/'inventory.sha256').read_text():
+            raise ValueError('Invalid frozen inventory')
     else:
         with invoke() as proc:
             try:
@@ -383,20 +561,28 @@ def pull(config, identity, resume=False):
                 raise RuntimeError('Host inventory failed')
         stage.mkdir(parents=True, exist_ok=False)
         frozen.write_bytes(raw)
+        (stage/'inventory.sha256').write_text(hashlib.sha256(raw).hexdigest())
+        atomic_json(stage/'base.json', pointer)
         dest.mkdir(parents=True, exist_ok=False)
     plan = json.loads(raw)
     if len(dict(plan)) != len(plan):
         raise ValueError('Duplicate inventory members')
     plan_hash = hashlib.sha256(raw).hexdigest()
-    count = len(plan)
     coverage(dict(plan))
+    reused = unchanged(plan, previous)
+    if reused:
+        selection = bytes(name not in reused for name, _ in plan)
+        plan = [entry for entry, take in zip(plan, selection) if take]
+    count = len(plan)
+    print(utc(), 'Reusing', len(reused), 'files. Transferring', count,
+          'estimated bytes', sum(item[1][0] for item in plan), flush=True)
     target = cache.filesystem_path(dest)
     if not target.is_dir() or target.parent != cache.filesystem_path(root/'backups'):
         raise ValueError('Invalid destination')
     files = completed(ledger, plan, target)
-    previous = sum(record['bytes'] for record in files.values())
-    budget = (capacity+previous)//2 - 2*PLAN_RESERVE - count*4096
-    if previous + sum(entry[1][0] for entry in plan[len(files):]) > budget:
+    received = sum(record['bytes'] for record in files.values())
+    budget = (capacity+received)//2 - 2*PLAN_RESERVE - (count+len(reused))*4096
+    if received + sum(entry[1][0] for entry in plan[len(files):]) > budget:
         raise OSError('Backup and restore capacity insufficient')
     with ledger.open('ab') as progress:
         while len(files) < count:
@@ -408,6 +594,9 @@ def pull(config, identity, resume=False):
                 try:
                     if json.loads(proc.stdout.readline(100)) != plan_hash:
                         raise ValueError('Inventory changed')
+                    if selection:
+                        proc.stdin.write(selection)
+                        proc.stdin.close()
                     receive(proc.stdout, target, files, plan, budget, progress)
                     if proc.wait(timeout=15):
                         raise RuntimeError('Sender failed')
@@ -418,7 +607,10 @@ def pull(config, identity, resume=False):
                     raise
                 finally:
                     timer.cancel()
-    return finish(config, identity, files)
+    for name in reused:
+        link_member(previous['backup'], target, name)
+    files.update(reused)
+    return finish(config, identity, files, previous)
 
 
 if __name__ == '__main__':
@@ -426,10 +618,12 @@ if __name__ == '__main__':
     parser.add_argument('--send')
     parser.add_argument('--offset', type=int)
     parser.add_argument('--resume')
+    parser.add_argument('--compare', action='store_true')
+    parser.add_argument('--select', action='store_true')
     args = parser.parse_args()
     settings = json.loads(Path(__file__).with_name('stream-config.json').read_text(encoding='utf-8-sig'))
     if args.send:
-        host(settings, args.send, args.offset)
+        host(settings, args.send, args.offset, compare=args.compare, select=args.select)
     else:
         import msvcrt
         cache._set_windows_priority(0x4000)

@@ -2,6 +2,8 @@
 from contextlib import closing
 from hashlib import sha256
 from io import BytesIO
+import math
+from pathlib import Path
 import json
 import sqlite3
 import zlib
@@ -242,3 +244,81 @@ def test_bounded_ssh_chunks_resume_then_reject_failed_restore(tmp_path, monkeypa
     monkeypatch.setattr(tool, 'restore_check', restore)
     result = tool.pull(config, identity, resume=True)
     assert publications == [result] and calls == list(range(0, len(plan), 5))
+
+def test_prepaid_reads_bound_every_byte_without_rounding_each_marker(tmp_path):
+    now = [1.]
+    def sleep(seconds):
+        now[0] += math.ceil(seconds*64)/64
+    health = put(tmp_path/'health', json.dumps(dict(at=tool.utc(), state='recording',
+                 storage=dict(scan_stalled=False, scan_error=None, blocked_reason=None))).encode())
+    guard = tool.RecordingGuard(8, health, clock=lambda: now[0], sleep=sleep)
+    total = 0
+    for size in [1024]*3072+[tool.MIB, 124, 3*tool.MIB, 0]:
+        guard.check(size)
+        total += size
+        assert total <= (now[0]-1)*guard.rate
+        assert 0 <= guard.remaining < tool.MIB
+    assert now[0]-1 <= 1.01
+    now[0] += 30
+    guard.check(tool.MIB)
+    assert now[0] >= 32
+    now[0] += 3
+    put(health, b'{}')
+    with pytest.raises(RuntimeError, match='deferred'):
+        guard.check(1)
+
+
+def test_incremental_link_pairs_and_revalidate_both_copies(tmp_path, monkeypatch):
+    source, root = tmp_path/'source', tmp_path/'receiver'
+    fixture(source, source)
+    worker = database(source/'topbot-worker-evidence-v1/zzz.sqlite3')
+    original = source/'topbot-worker-evidence-v1/worker.sqlite3'
+    original, worker = sorted([original, worker], key=lambda p: (p.stat().st_ctime_ns, p.name))
+    publications = []
+    monkeypatch.setattr(tool, 'publish', lambda config, result: publications.append(result))
+    config = dict(destination=root, remote_source=str(source), schedule='test')
+    def run(key, prior):
+        target = root/'backups'/key
+        target.mkdir(parents=True)
+        plan = tool.inventory(source, compare=bool(prior))
+        shared = tool.unchanged(plan, prior)
+        delta = [entry for entry in plan if entry[0] not in shared]
+        files = {}
+        tool.receive(stream(source, tmp_path, delta), target, files, delta, 10**7)
+        for name in shared:
+            tool.link_member(prior['backup'], target, name)
+        files.update(shared)
+        return tool.finish(config, key, files, prior)
+    first = run('a'*32, None)
+    pointer = json.loads((root/'latest-verified.json').read_bytes())
+    prior = tool.prior_snapshot(root, pointer, config)
+    with pytest.raises(ValueError, match='not verified'):
+        tool.prior_snapshot(root, dict(pointer, sha256='1'*64), config)
+    assert not first['reused_files']
+    put(source/'execution-backups-v1/today/dump.fernet')
+    name = tool.DEPTH+'/day/00000000.ndjson.gz'
+    marker = source/tool.DEPTH/'totals/day/00000000.segment.json'
+    marker.write_bytes(marker.read_bytes()+b' ')
+    shared = tool.unchanged(tool.inventory(source, compare=True), prior)
+    assert name in shared and not any('/totals/' in n for n in shared)
+    assert original.relative_to(source).as_posix() in shared
+    assert worker.relative_to(source).as_posix() not in shared
+    assert 'trade-progress-v1/progress.sqlite3' not in shared
+    assert 'market-archive/v1/owner/critical-spool.sqlite3' not in shared
+    second = run('b'*32, prior)
+    assert second['reused_files'] == len(shared) and second['incremental_from'] == 'a'*32
+    assert second['transferred_bytes'] < second['verified_bytes']
+    backup = Path(second['destination'])/name
+    restored = Path(second['restore']['restored_to'])/name
+    assert backup.samefile(prior['backup']/name)
+    assert restored.samefile(prior['restore']/name) and not backup.samefile(restored)
+    usage = tool.receiver_bytes(root)
+    assert usage < sum(size for _, size in tool.walk(root))
+    put(restored, b'tampering')
+    with pytest.raises(ValueError, match='checksum mismatch'):
+        run('c'*32, prior)
+    assert len(publications) == 2 and backup.read_bytes() == b'recording'
+    put(backup, b'tampering')
+    with pytest.raises(ValueError, match='checksum mismatch'):
+        run('d'*32, prior)
+    assert len(publications) == 2

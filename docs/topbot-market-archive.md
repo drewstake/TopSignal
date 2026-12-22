@@ -307,7 +307,7 @@ subprocess timeouts also bound outages. If publishing to the host fails, the loc
 status records it and the host's last success ages visibly. Failed staging copies
 are retained. No backup or original evidence is automatically deleted.
 
-### One-time full catch-up (December 22, 2026)
+### Streamed catch-up and incremental pulls (December 22, 2026)
 
 Use `backend/tools/stream_market_backup.py` for the full catch-up when retained
 staging plus another snapshot and tar exceed the existing 250 GB budget.
@@ -326,12 +326,28 @@ The receiver records provenance and checks each hash. No live data is restored.
 
 On the recovery PC configure `destination`, `lock_file`, `remote_source`,
 `ssh_key`, `ssh_host`, `stream_helper`, `remote_receipt`, the same manifest pin
-and the actual one-time `schedule`. Start the receiver with
-`python -I -B stream_market_backup.py` at the 17:10 New York maintenance window.
+and the actual `schedule`. Start the receiver with
+`python -I -B stream_market_backup.py` at the authorized time. The operator
+requested an early start after trading on December 22.
 The sender runs below normal priority, checks recorder health and paces reads
 at 8 MiB/s. It sends spools first, takes bounded online SQLite snapshots and
 copies only sealed raw and totals pairs. SSH invocations have a two-hour
-deadline and normally end between members after 30 minutes.
+deadline and normally end between members after 30 minutes. The sender prepays
+up to 1 MiB of reads so tiny files share one pacing interval. It checks
+recorder health even when using those prepaid bytes.
+
+After a successful restore and publication, the receiver pins the verified
+manifest in `latest-verified.json`. Subsequent runs use it automatically.
+They compare both parts of every sealed segment, pinned historical hashes,
+ordinary file state and older worker database and WAL state. Each scope's
+newest capture and all other databases get fresh online snapshots. The
+receiver hard-links matching files from the previous verified backup and
+separately from the previous restore. It copies changed, already sealed
+files into a fresh restore. Both trees undergo complete hash and SQLite
+checks against the same manifest, followed by the original decision checks.
+An unavailable or altered baseline stops the run. Physical file IDs prevent
+counting shared files twice against the 250 GB limit. Never edit a retained
+snapshot in place. A hard link shares its bytes with earlier snapshots.
 
 For an interrupted transfer, confirm the sender has exited and review the
 failure and health status. Run the same receiver with `--resume <snapshot-id>`
