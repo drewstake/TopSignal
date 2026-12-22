@@ -15,6 +15,7 @@ from .nasdaq_gex_import import timestamp
 from .probabilistic_shadow import cache_root, scope_hash
 from .qqq_levels import CONTRACT, READABLE_MODELS, TRADING_TZ, trading
 from .qqq_health import status_json
+from .topbot_storage import journal
 
 MAX_BYTES = 4 * 1024**3
 
@@ -156,8 +157,7 @@ def observe(root, owner, now):
     """Link immutable snapshots, keeping a distinct missing value at every unsupported event."""
     path = location(root, owner)
     path.parent.mkdir(parents=True, exist_ok=True)
-    audit = Path(os.getenv("TOPSIGNAL_TOPBOT_AUDIT_DIR") or root/"topbot-audit")
-    sources = {"audit": audit/owner/"actions.sqlite3", "blocked": root/"blocked-trades-v1/sessions.sqlite3"}
+    sources = {"audit": journal(root, owner)[0], "blocked": root/"blocked-trades-v1/sessions.sqlite3"}
     for file in (root/"imbalance-study-v1"/owner).glob("*/study.sqlite3"):
         if file.parent.name.isdecimal():
             sources["dom-"+file.parent.name] = file

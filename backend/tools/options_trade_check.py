@@ -22,6 +22,7 @@ from app.services.nasdaq_gex_store import DailyWalls, store_path
 from app.services.qqq_history import audit_event, audit_start, context, location, readonly
 from app.services.qqq_levels import CONTRACT, session
 from app.services.recorded_signals import POINT_VALUE, TICK
+from app.services.topbot_storage import journal
 from tools.options_recorder_check import book_at
 from tools.options_study import END, TEST
 
@@ -297,7 +298,7 @@ def run(root, owner, account, day, now, *, native=False):
     path = store_path(owner, root) if native else location(root, owner)
     result = dict(protocol="topbot-options-fills-v1", day=day.isoformat(), observation_only=True,
                   options="daily NQ" if native else "Public QQQ", evidence="exploratory")
-    audit = root/"topbot-audit"/owner/"actions.sqlite3"
+    audit = journal(root, owner)[0]
     ledger = root/"trade-history-sync-v1"/"state.sqlite3"
     if not all(p.is_file() for p in (audit, ledger, path)):
         return dict(result, status="Missing audit, broker revisions or options history.")

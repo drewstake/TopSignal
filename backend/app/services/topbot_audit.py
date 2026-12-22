@@ -5,30 +5,47 @@ No deletion/rotation or raw provider payloads; reads are owner/account scoped.
 """
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from functools import lru_cache
 from hashlib import sha256
 import json
 import os
-from pathlib import Path
 import sqlite3
 from uuid import uuid4
 from time import perf_counter, monotonic_ns
 
 from .projectx_client import OrderWindowClosed
+from .topbot_storage import journal, check_identity
+
+
+@lru_cache(maxsize=8)
+def _cache_root(_configured):
+    # Resolve the HDD path once per configuration, outside repeated guard checks.
+    from .databento_cache import default_cache_root
+    return default_cache_root()
+
+
+def _journal(owner):
+    root = _cache_root(os.getenv("TOPSIGNAL_DATABENTO_CACHE_DIR"))
+    return journal(root, sha256(str(owner).encode()).hexdigest())
 
 
 def location(owner):
-    from .databento_cache import default_cache_root
-    root = Path(os.environ['TOPSIGNAL_TOPBOT_AUDIT_DIR']) if os.getenv('TOPSIGNAL_TOPBOT_AUDIT_DIR') else default_cache_root() / 'topbot-audit'
-    return root / sha256(str(owner).encode()).hexdigest() / 'actions.sqlite3'
+    return _journal(owner)[0]
 
 
 @contextmanager
 def connection(owner):
-    path = location(owner)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(path, timeout=5)
+    path, token = _journal(owner)
+    if token is None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        db = sqlite3.connect(path, timeout=5)
+    else:
+        db = sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=5)
     try:
-        db.execute('PRAGMA journal_mode=WAL')
+        if token is not None:
+            check_identity(db, token)
+        if db.execute('PRAGMA journal_mode=WAL').fetchone()[0] != "wal":
+            raise sqlite3.DatabaseError("TopBot action WAL unavailable")
         db.execute('PRAGMA synchronous=FULL')
         db.executescript('''
           CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT, account INTEGER NOT NULL,
