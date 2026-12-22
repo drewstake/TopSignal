@@ -216,3 +216,39 @@ it("shows an unavailable calendar per account and discards a response after swit
   await act(async () => finish([day("2026-12-07", 999)]));
   expect(screen.queryByText("+$999")).toBeNull();
 });
+
+it("counts today's trade and updates the next session range as soon as the selected XFA locks out", async () => {
+  vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-12-22T15:00Z") });
+  const days = ["07", "08", "09", "10", "11", "14", "15", "16", "17"].map(d => day(`2026-12-${d}`, 150));
+  days.push(day("2026-12-18", 149.60), day("2026-12-21", 1299.18), day("2026-12-22", -559.85));
+  vi.spyOn(accountsApi, "getPnlCalendar").mockResolvedValue(days);
+  const locked = { ...first, account_state: "LOCKED_OUT" as const, can_trade: false };
+  const panel = (account: AccountInfo) =>
+    <AccountProgressPanel {...props} account={account} accounts={[account, second]} singleTrade={null} />;
+  const view = render(panel(first));
+  expect(await screen.findByText("+1 pending")).toBeTruthy();
+  expect(screen.getByText("$449.18 to $1,865.85")).toBeTruthy();
+
+  view.rerender(panel(locked));
+  expect(screen.queryByText("+1 pending")).toBeNull();
+  expect(screen.getByRole("cell", { name: "12" })).toBeTruthy();
+  expect(screen.getByText("$1,009.03 to $1,492.61")).toBeTruthy();
+  expect(screen.getByText("Best day exceeds 40%")).toBeTruthy();
+
+  view.rerender(panel({ ...locked, provider_data_stale: true }));
+  expect(screen.getByText("+1 pending")).toBeTruthy();
+  view.rerender(panel(first));
+  expect(screen.getByText("+1 pending")).toBeTruthy();
+});
+
+it("does not add an untraded day or advance the payout cutoff on XFA lockout", async () => {
+  vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-12-09T15:00Z") });
+  const prior = [day("2026-12-07", 100), day("2026-12-08", 100)];
+  vi.spyOn(accountsApi, "getPnlCalendar").mockResolvedValueOnce(prior).mockResolvedValueOnce([...prior, day("2026-12-09", 100)]);
+  const account = { ...first, account_state: "LOCKED_OUT" as const, can_trade: false };
+  const view = render(<AccountProgressPanel {...props} account={account} singleTrade={null} />);
+  expect(await screen.findByRole("cell", { name: "2" })).toBeTruthy();
+  view.rerender(<AccountProgressPanel {...props} account={account} singleTrade={null} reloadVersion={1} />);
+  expect(await screen.findByRole("cell", { name: "3" })).toBeTruthy();
+  expect(screen.getByText("Topstep locks today at 5 p.m. ET")).toBeTruthy();
+});

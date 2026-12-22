@@ -78,7 +78,8 @@ function ConsistencyDetails({ account, storageKey, session, reloadVersion }: Det
     };
   }, [account.id, account.last_trade_at, tradingDay, reloadVersion]);
 
-  const stats = Array.isArray(calendar) ? getXfaConsistency(calendar, payoutDay, tradingDay, sessionClosed) : null;
+  const lockedOut = account.account_state === "LOCKED_OUT" && !account.provider_data_stale;
+  const stats = Array.isArray(calendar) ? getXfaConsistency(calendar, payoutDay, tradingDay, sessionClosed || lockedOut) : null;
   const payout = stats && getXfaPayoutStatus(stats, account, payoutDayLocked);
   const eligible = payout?.label === "Likely eligible";
   const split = eligible ? getXfaPayoutSplit(payout.halfBalanceCents, cap) : null;
@@ -151,7 +152,7 @@ export function XfaConsistencyPanel({ account, reloadVersion }: { account: Accou
   return <Card aria-label="XFA consistency">
     <CardHeader>
       <CardTitle>XFA consistency</CardTitle>
-      <CardDescription>Trade at least {XFA_REQUIRED_DAYS} days. Your best day can be up to {XFA_CONSISTENCY_PERCENT}% of net profit. Days lock and the range updates at 4:10 p.m. ET. Payout estimates exclude fees. Topstep confirms eligibility.</CardDescription>
+      <CardDescription>Trade at least {XFA_REQUIRED_DAYS} days. Your best day can be up to {XFA_CONSISTENCY_PERCENT}% of net profit. The count and range update at lockout or 4:10 p.m. ET. Payout estimates exclude fees. Topstep confirms eligibility.</CardDescription>
     </CardHeader>
     <ConsistencyDetails key={storageKey} account={account} storageKey={storageKey} session={session} reloadVersion={reloadVersion} />
   </Card>;
