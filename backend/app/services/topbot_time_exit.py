@@ -9,15 +9,75 @@ from copy import deepcopy
 import math
 from time import perf_counter
 
+from sqlalchemy import and_, column, select, text
+
 from ..models import BotOrderAttempt, BotRiskEvent
 from .bot_execution_safety import live_execution_environment_enabled
 
 
-def pending_exits(db):
-    return db.query(BotOrderAttempt).filter(
+def _pending():
+    return and_(
         BotOrderAttempt.execution_mode == "live",
         BotOrderAttempt.raw_request["timeExit"]["status"].as_string() == "pending",
     )
+
+
+def pending_exits(db):
+    return db.query(BotOrderAttempt).filter(_pending())
+
+
+class WorkerExitScan:
+    """Avoid repeatedly parsing unchanged historical JSON in the worker loop.
+
+    Each pass still reads *all* live row versions. Only an empty result can
+    be reused, and only when the database proves the exact same rows are
+    visible. Other callers (including final entry admission) always use the
+    ordinary pending_exits query.
+    """
+
+    _versions = text("""
+        SELECT pg_postmaster_start_time() AS started, current_database() AS db_name, current_user AS role_name,
+               pg_snapshot_xmin(pg_current_snapshot())::text AS oldest,
+               pg_snapshot_xmax(pg_current_snapshot())::text AS upper_bound,
+               max(xmin::text::bigint) AS newest,
+               array_agg(ROW(tableoid, id, xmin, ctid)::text ORDER BY id) AS versions
+        FROM (SELECT tableoid, id, xmin, ctid FROM bot_order_attempts
+              WHERE execution_mode = 'live' LIMIT 4097) AS live
+    """).columns(*(column(k) for k in (
+        "started", "db_name", "role_name", "oldest", "upper_bound", "newest", "versions"
+    ))).subquery()
+
+    def __init__(self):
+        self._empty = None
+
+    def load(self, db):
+        prior, self._empty = self._empty, None
+        if db.get_bind().dialect.name != "postgresql":
+            return pending_exits(db).order_by(BotOrderAttempt.id).all()
+        if prior and perf_counter() < prior[1]:
+            if self._stamp(db.execute(select(self._versions)).one()) == prior[0]:
+                self._empty = prior
+                return []
+        # Bind the empty-set proof and the versions to ONE statement
+        # snapshot, even at READ COMMITTED. Never save a positive result.
+        stmt = (select(self._versions, BotOrderAttempt).select_from(self._versions)
+                .outerjoin(BotOrderAttempt, _pending()).order_by(BotOrderAttempt.id))
+        result = db.execute(stmt).all()
+        if result[0][-1] is not None:
+            return [row[-1] for row in result]
+        stamp = self._stamp(result[0][:-1])
+        if stamp is not None:
+            self._empty = stamp, perf_counter() + 60
+        return []
+
+    @staticmethod
+    def _stamp(result):
+        server, name, role, oldest, upper, newest, rows = result
+        # Only compare committed versions below the oldest active xid.
+        # Refuse comparisons across xid wrap, rewrites or large histories.
+        if (rows and len(rows) <= 4096 and newest < int(oldest)
+                and int(oldest) <= int(upper) < 2**32):
+            return server, name, role, rows
 
 
 def exit_plan(now=None, *, decision_at=None):

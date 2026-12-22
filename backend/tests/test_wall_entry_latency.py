@@ -1,13 +1,15 @@
 """Loopback only. Measure a confirmed wall through the first worker recheck."""
+import asyncio
 from contextlib import contextmanager
-from datetime import timedelta
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
 import os
 import statistics
 from threading import Thread
-from time import perf_counter, sleep
+from time import monotonic, perf_counter, sleep
+from types import SimpleNamespace
 from urllib import request
 
 import pytest
@@ -17,7 +19,7 @@ from test_projectx_deadline import tls_contexts, client_at, reply
 import test_topbot_reclaim as fixture
 import app.bot_worker as worker
 from app.models import BotConfig, BotRun
-from app.services import projectx_client, projectx_transport, topbot_reclaim as wall
+from app.services import projectx_client, projectx_transport, topbot_reclaim as wall, topbot_time_exit
 from app.services.topbot_depth import feed
 
 
@@ -87,6 +89,16 @@ def test_wall_worker_latency(session_factory, monkeypatch, tls_contexts, reuse):
     monkeypatch.setattr(worker, "evaluate_bot_config", lambda *a, **kw: pytest.fail("past recheck"))
     monkeypatch.setattr(wall.writer, "running", lambda: False)
     runtime = _runtime(session_factory)
+    monkeypatch.setattr(runtime, "_sync_archive_collection", lambda: None)
+    monkeypatch.setattr(runtime, "_sync_account_streams", lambda ids: None)
+    monkeypatch.setattr(runtime, "_log_recording_health", lambda: None)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return confirmed + timedelta(seconds=perf_counter() - started)
+
+    monkeypatch.setattr(worker, "datetime", Clock)
     if not reuse:
         # Identical worker and TLS fixture, using the original one-shot path.
         monkeypatch.setattr(projectx_client.ProjectXClient, "for_worker_reads",
@@ -94,8 +106,14 @@ def test_wall_worker_latency(session_factory, monkeypatch, tls_contexts, reuse):
     measured = []
     snapshot = wall.snapshot
 
-    class Rechecked(Exception):
+    # Stop the harness at the first book check, outside the worker's
+    # recoverable Exception handling. Never enter the order path.
+    class Rechecked(BaseException):
         pass
+
+    async def cycle():
+        assert await runtime._renew_lease_async()
+        await runtime._run_cycle_async(False)
 
     def recheck(*args):
         elapsed = perf_counter() - started
@@ -118,10 +136,10 @@ def test_wall_worker_latency(session_factory, monkeypatch, tls_contexts, reuse):
                 confirmed = now + timedelta(seconds=.9)
                 _, detector, wakes = fixture.approach(monkeypatch, fixture.fake_run(), now)
                 assert wakes == [1] and detector.signal
+                runtime._last_provider_probe = monotonic()
                 started = perf_counter()
                 with pytest.raises(Rechecked):
-                    runtime._process_run(run_id=1, now=confirmed, startup_recovery=False,
-                                         blocked_accounts=set(), probe_provider=False, probed_users=set())
+                    asyncio.run(cycle())
                 assert [(p, a) for p, _, a in calls[-3:]] == [
                     ("/api/Position/searchOpen", 9001), ("/api/Trade/search", 9001),
                     ("/api/Position/searchOpen", 9001)]
@@ -135,6 +153,45 @@ def test_wall_worker_latency(session_factory, monkeypatch, tls_contexts, reuse):
         print(dict(reuse=reuse, samples=len(values), setup_ms=setup_ms, read_ms=read_ms, cold=measured[0],
                    median=statistics.median(values), p95=values[math.ceil(.95 * len(values))-1],
                    under_250=sum(x < 250 for x in values), connections=connections))
+
+
+@pytest.mark.parametrize("change", [
+    {"rows": ["updated"]}, {"rows": ["v1", "new"]}, {"rows": []},
+    {"server": 2}, {"name": "other"}, {"role": "other"},
+    {"oldest": "9"}, {"upper": str(2**32)}, {"rows": ["v1"] * 4097},
+])
+def test_worker_requires_same_visible_postgres_versions_for_empty_exits(monkeypatch, change):
+    from sqlalchemy.dialects import postgresql
+    scan = topbot_time_exit.WorkerExitScan()
+    state = dict(server=1, name="local", role="app", oldest="10", upper="11", newest=9, rows=["v1"])
+    pending = []
+    checks = []
+    clock = [1.]
+    monkeypatch.setattr(topbot_time_exit, "perf_counter", lambda: clock[0])
+
+    def execute(stmt):
+        sql = str(stmt.compile(dialect=postgresql.dialect()))
+        assert "xmin" in sql and "ctid" in sql and "tableoid" in sql
+        full = "raw_request" in sql
+        checks.append(full)
+        versions = tuple(state.values())
+        if full:
+            assert "LEFT OUTER JOIN" in sql and "ORDER BY bot_order_attempts.id" in sql
+            return SimpleNamespace(all=lambda: [(*versions, item) for item in pending or [None]])
+        return SimpleNamespace(one=lambda: versions)
+
+    db = SimpleNamespace(get_bind=lambda: SimpleNamespace(dialect=postgresql.dialect()), execute=execute)
+    assert scan.load(db) == []
+    assert scan.load(db) == []
+    clock[0] += 61
+    assert scan.load(db) == []
+    assert checks == [True, False, True]
+    state.update(change)
+    pending.extend([object(), object()])
+    assert scan.load(db) == pending
+    assert checks[-2:] == [False, True]
+    assert scan.load(db) == pending
+    assert checks[-1] is True
 
 
 @pytest.fixture

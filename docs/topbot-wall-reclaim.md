@@ -25,7 +25,13 @@ The worker can keep one HTTPS connection open for the wall account's position, t
 
 For a confirmation that reaches the first worker book check, the history API includes `recheck.confirmation_ms` from the signal clock to that check, plus `ready` and `after_checkpoint_ms` with the individual stage durations. Early expiries can have no recheck. Include those in the count of missed opportunities. Report submission, acknowledgement and fill times separately. The 250 ms performance goal does not change signal validity or the simulation delay.
 
-Run the offline comparison from the backend directory in PowerShell. The test uses a local TLS server with 75 ms of simulated connection setup and 40 ms per response. It measures a prepared confirmation at worker pickup through the first book recheck, with a fresh position, trade and position response each time. It excludes scheduling, later risk checks and submission. The first sample is reported separately.
+On a confirmation the worker runs the full broker and P&L checks. Under the journal write lock it can verify an identical flat result against a successful observation at most ten seconds old. Only the observation timestamp may differ. This leaves the displayed last-write time unchanged. Regular polls, final preflight, changed values, positions, errors and stop transitions keep their synchronous writes. The audit journal stays in its existing location.
+
+The PostgreSQL worker compares every visible live order attempt's table, ID and row version each cycle. It can avoid decoding historical order JSON only if those versions exactly match a scan that proved there were no pending exits. The proof expires after 60 seconds. A change, a pending exit, startup recovery, an uncertain transaction range or more than 4,096 live rows requires the full scan. Final entry admission still queries pending exits directly.
+
+The original `pnl_commit` interval now splits into `pnl_book`, `pnl_calculation`, `journal_lock_and_read`, optional `flat_state_verified` and `pnl_commit`. Sum those stages for comparisons with older samples.
+
+Run the offline comparison from the backend directory in PowerShell. The test uses a local TLS server with 75 ms of simulated connection setup and 40 ms per response. It measures a prepared confirmation through lease renewal, local SQLite scheduling and the first book recheck, with a fresh position, trade and position response each time. The first sample is reported separately. The fixture excludes a busy worker's queue delay, live PostgreSQL, background streams and actual broker latency.
 
 ```powershell
 $env:WALL_BENCH_SAMPLES = '24'

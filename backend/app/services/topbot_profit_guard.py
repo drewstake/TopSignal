@@ -9,11 +9,15 @@ import math
 import sqlite3
 from time import monotonic, perf_counter
 
-from .topbot_audit import connection
+from .topbot_audit import connection, location
 from .trading_day import as_utc, trading_day_key
 
 TARGET = 500.0
 LOSS_LIMIT = 500.0
+# In-flight observations can finish out of order in the worker process.
+# Access under the same journal's BEGIN IMMEDIATE. This can only reject
+# older observations, never authorize an entry or provide a P&L value.
+_verified_at = {}
 MESSAGES = {
     "daily_profit_target_reached": "Daily P&L reached +${target:g}. Close the TopBot position and pause entries until the next trading session.",
     "daily_loss_limit_reached": "Daily P&L reached -${loss_limit:g}. Close the TopBot position and pause entries until the next trading session.",
@@ -57,7 +61,7 @@ def read(owner, account_id, *, limit=TARGET, now=None):
 
 
 def observe(owner, account_id, pnl, *, limit=TARGET, now=None, has_open_position=None,
-            loss_pnl=None, loss_config_id=None):
+            loss_pnl=None, loss_config_id=None, verify_flat=False, marks=None):
     if isinstance(pnl, bool) or not isinstance(pnl, (float, int)) or not math.isfinite(pnl):
         raise ValueError("Daily profit protection requires finite complete account P&L")
     if loss_config_id is not None:
@@ -73,8 +77,13 @@ def observe(owner, account_id, pnl, *, limit=TARGET, now=None, has_open_position
         db.execute("BEGIN IMMEDIATE")
         row = db.execute("SELECT state FROM daily_profit_guard WHERE account=?", (int(account_id),)).fetchone()
         state = json.loads(row[0]) if row else _empty(now)
+        if marks is not None:
+            marks["journal_lock_and_read"] = perf_counter()
+        recorded = state.get("observed_at")
+        recorded_at = as_utc(datetime.fromisoformat(recorded)) if recorded else None
+        key = location(owner), int(account_id)
         day = trading_day_key(now)
-        if state["trading_day"] > day or (state.get("observed_at") and as_utc(datetime.fromisoformat(state["observed_at"])) > now):
+        if state["trading_day"] > day or (recorded_at and recorded_at > now) or _verified_at.get(key, now) > now:
             raise ValueError("Out-of-order daily profit observation")
         if state["trading_day"] != day:
             state = _empty(now)
@@ -90,6 +99,18 @@ def observe(owner, account_id, pnl, *, limit=TARGET, now=None, has_open_position
                 state["trigger"] = "daily_profit_target_reached"
             if state["trigger"]:
                 state["triggered_at"] = now.isoformat()
+        # A signal wake can arrive between regular monitoring polls. Verify
+        # the complete, freshly calculated state against the locked journal.
+        # Only a timestamp-only repeat of a recent flat check may leave the
+        # existing receipt untouched. Never advance its reported freshness.
+        if (verify_flat and has_open_position is False and loss_config_id is not None
+                and not state["trigger"] and recorded_at
+                and (now - recorded_at).total_seconds() <= 10
+                and json.dumps(dict(state, observed_at=recorded), allow_nan=False, separators=(",", ":")) == row[0]):
+            _verified_at[key] = now
+            if marks is not None:
+                marks["flat_state_verified"] = perf_counter()
+            return dict(state, observed_at=recorded)
         db.execute("INSERT INTO daily_profit_guard(account,state) VALUES(?,?) ON CONFLICT(account) DO UPDATE SET state=excluded.state",
                    (int(account_id), json.dumps(state, allow_nan=False, separators=(",", ":"))))
         if state["trigger"] != previous_trigger:
@@ -97,6 +118,8 @@ def observe(owner, account_id, pnl, *, limit=TARGET, now=None, has_open_position
             db.execute("INSERT INTO events(account,at,kind,payload) VALUES(?,?,?,?)",
                        (int(account_id), now.isoformat(), "daily_profit_stop",
                         json.dumps(state, allow_nan=False, separators=(",", ":"))))
+        if recorded_at and key in _verified_at and recorded_at >= _verified_at[key]:
+            _verified_at.pop(key, None)
     return state
 
 
@@ -119,7 +142,8 @@ def mark_unavailable(owner, account_id, *, now=None):
                    (int(account_id), json.dumps(state, allow_nan=False)))
 
 
-def poll(owner, account_id, contract_id, client, limit=TARGET, *, now=None, load_loss_scope=None, marks=None):
+def poll(owner, account_id, contract_id, client, limit=TARGET, *, now=None, load_loss_scope=None, marks=None,
+         verify_flat=False):
     """Read complete realized P&L, then fresh positions and executable quotes."""
     from . import bot_service as service
     from .topbot_depth import feed
@@ -156,6 +180,8 @@ def poll(owner, account_id, contract_id, client, limit=TARGET, *, now=None, load
         # for a return to zero, or double count a position changing into a fill.
         raise ValueError("Account positions changed during the daily P&L observation")
     quote = feed.snapshot(owner, contract_id, now=now if injected_clock else None)
+    if marks is not None:
+        marks["pnl_book"] = perf_counter()
     checked_at = now if injected_clock else datetime.now(timezone.utc)
     if monotonic() - started > 15 or trading_day_key(checked_at) != trading_day_key(now):
         raise ValueError("Daily P&L observation expired during provider reads")
@@ -186,9 +212,12 @@ def poll(owner, account_id, contract_id, client, limit=TARGET, *, now=None, load
             raise ValueError("Complete account unrealized P&L is unavailable")
         total += unrealized
         marked.append((position, unrealized))
+    loss_pnl = loss_scope.pnl(fills, marked, checked_at) if loss_scope else None
+    if marks is not None:
+        marks["pnl_calculation"] = perf_counter()
     return observe(owner, account_id, total, limit=limit, now=checked_at, has_open_position=has_open_position,
-                   loss_pnl=loss_scope.pnl(fills, marked, checked_at) if loss_scope else None,
-                   loss_config_id=loss_scope.config_id if loss_scope else None)
+                   loss_pnl=loss_pnl, loss_config_id=loss_scope.config_id if loss_scope else None,
+                   verify_flat=verify_flat, marks=marks)
 
 
 def _trigger_details(state):

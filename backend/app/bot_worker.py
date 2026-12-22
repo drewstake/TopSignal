@@ -42,6 +42,7 @@ from .services.projectx_client import PROJECTX_ERROR_NETWORK, ProjectXClient
 from .services.projectx_transport import WorkerReadConnection
 from .services.projectx_streaming_runtime import StreamingRuntime, create_streaming_runtime
 from .services.topbot_rollover import DeliveryMonitor, RollTarget
+from .services.topbot_time_exit import WorkerExitScan
 from .services.trading_day import (
     futures_session_is_open,
     trading_day_bounds_utc,
@@ -199,6 +200,7 @@ class BotWorkerRuntime:
         self._stop_event = asyncio.Event()
         self._entry_event = asyncio.Event()
         self._wall_reads = WorkerReadConnection()
+        self._exit_scan = WorkerExitScan()
         self._entry_loop = None
         self._shutdown_requested = Event()
         self._runner_task: asyncio.Task[None] | None = None
@@ -469,6 +471,8 @@ class BotWorkerRuntime:
             pass
 
     def _run_cycle(self, startup_recovery: bool) -> dict[str, Any]:
+        if startup_recovery:
+            self._exit_scan = WorkerExitScan()
         now = datetime.now(timezone.utc)
         errors = 0
         last_error_code: str | None = None
@@ -546,11 +550,11 @@ class BotWorkerRuntime:
         # Timed exits survive disarmed/stopped runs and run independently of
         # candle boundaries, market-data requests and model availability.
         if _background_live_execution_enabled():
-            from .services.topbot_time_exit import pending_exits, process_time_exit
+            from .services.topbot_time_exit import process_time_exit
             with self.session_factory() as db:
                 exits = [(row.id, row.user_id, row.account_id, row.status,
                           row.raw_request["timeExit"]["deadline"])
-                         for row in pending_exits(db).order_by(BotOrderAttempt.id).all()]
+                         for row in self._exit_scan.load(db)]
             for entry_id, user_id, account_id, status, deadline in exits:
                 if self._shutdown_requested.is_set():
                     break
@@ -869,6 +873,7 @@ class BotWorkerRuntime:
                     if marks:
                         marks["worker_checks"] = perf_counter()
                         scope["marks"] = marks
+                        scope["verify_flat"] = True
                     guard = topbot_profit_guard.poll(user_id, account_id, archive_contract, client,
                                                      topbot_profit_guard.configured_limits(dom_params), **scope)
                     if marks:

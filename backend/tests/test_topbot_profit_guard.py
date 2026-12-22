@@ -12,6 +12,44 @@ from test_topbot_dom import dom_entry
 NOW = datetime(2026, 11, 3, 15, tzinfo=timezone.utc)
 
 
+def _flat_check(seconds=0, **overrides):
+    args = dict(pnl=0., loss_pnl=0., loss_config_id=40, has_open_position=False,
+                now=NOW + timedelta(seconds=seconds), verify_flat=True)
+    return guard.observe(USER_A, 9001, **{**args, **overrides})
+
+
+def test_extra_flat_check_compares_under_lock_and_preserves_monitor_clock():
+    saved = _flat_check()
+    with topbot_audit.connection(USER_A) as db:
+        db.execute("""CREATE TRIGGER no_write BEFORE UPDATE ON daily_profit_guard
+                      BEGIN SELECT RAISE(ABORT, 'unexpected write'); END""")
+    marks = {}
+    assert _flat_check(2, marks=marks) == saved
+    assert marks["journal_lock_and_read"] <= marks["flat_state_verified"]
+    assert guard.read(USER_A, 9001, now=NOW) == saved
+    # The ordinary monitoring poll, stale state and changed risk must still
+    # attempt a synchronous write and propagate any storage error.
+    for changes in [dict(verify_flat=False), dict(seconds=11), dict(pnl=10.), dict(loss_pnl=-1.),
+                    dict(loss_config_id=41), dict(has_open_position=True), dict(limit=(500, 350)),
+                    dict(pnl=500.), dict(loss_pnl=-500.)]:
+        with pytest.raises(guard.sqlite3.IntegrityError, match="unexpected write"):
+            _flat_check(**{"seconds": 3, **changes})
+    for offset in (-1, 1):
+        with pytest.raises(ValueError, match="Out-of-order"):
+            _flat_check(offset)
+    assert topbot_audit.page(USER_A, 9001)["items"] == []
+
+
+def test_flat_check_observes_other_writer_and_keeps_stop_and_audit_atomic():
+    _flat_check()
+    guard.mark_unavailable(USER_A, 9001, now=NOW)
+    recovered = _flat_check(1)
+    assert not recovered["error"] and recovered["observed_at"] == (NOW + timedelta(seconds=1)).isoformat()
+    assert _flat_check(2, loss_pnl=-500.)["trigger"] == "daily_loss_limit_reached"
+    assert _flat_check(3)["trigger"] == "daily_loss_limit_reached"
+    assert [e["kind"] for e in topbot_audit.page(USER_A, 9001)["items"]] == ["daily_profit_stop"]
+
+
 @pytest.mark.parametrize("pnl,expected", [(450,None), (-450,"daily_loss_limit_reached"), (800,"daily_profit_target_reached")])
 def test_independent_session_limits(pnl, expected):
     limits = guard.configured_limits({"daily_pnl_limit": 800, "daily_loss_limit": 450})
