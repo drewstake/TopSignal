@@ -16,6 +16,68 @@ CONTRACT = 'CON.F.US.MNQ.Z26'
 BASE = datetime(2026, 11, 3, 23, tzinfo=timezone.utc)
 
 
+def test_concurrent_local_reads_share_only_identical_scope(tmp_path, monkeypatch):
+    from concurrent.futures import Future, ThreadPoolExecutor
+    from threading import Event
+    entered, joined, release = Event(), Event(), Event()
+    monkeypatch.setattr(service, 'history_source_path', lambda: tmp_path/'absent.json')
+    monkeypatch.setattr(service, 'cache_root', lambda: tmp_path)
+    monkeypatch.setattr(service, 'datetime', SimpleNamespace(now=lambda *args: BASE))
+    class ObservedFuture(Future):
+        def result(self, timeout=None):
+            joined.set()
+            return super().result(timeout)
+    monkeypatch.setattr(service, 'Future', ObservedFuture)
+    calls = []
+    def blocked(root, query):
+        calls.append(query)
+        entered.set()
+        assert release.wait(5)
+        return dict(coverage={'status': 'partial'})
+    monkeypatch.setattr(service, 'read_session_flow', blocked)
+    with ThreadPoolExecutor(2) as pool:
+        try:
+            first = pool.submit(service.account_session_flow, user_id='one', contract_id=CONTRACT)
+            assert entered.wait(3)
+            second = pool.submit(service.account_session_flow, user_id='one', contract_id=CONTRACT)
+            assert joined.wait(3)
+            for user, contract, live in [('other', CONTRACT, False), ('one', CONTRACT, True),
+                                         ('one', 'CON.F.US.MNQ.H27', False)]:
+                with pytest.raises(RuntimeError, match='being updated'):
+                    service.account_session_flow(user_id=user, contract_id=contract, data_live=live)
+        finally:
+            release.set()
+        one, two = first.result(), second.result()
+        assert one == two and len(calls) == 1
+        one['coverage'].clear()
+        assert two['coverage'] == {'status': 'partial'}
+
+
+def test_paused_inventory_never_claims_current_or_masks_read_errors(tmp_path, monkeypatch):
+    monkeypatch.setattr(service, 'history_source_path', lambda: tmp_path/'absent.json')
+    monkeypatch.setattr(service, 'cache_root', lambda: tmp_path)
+    clock = [1.]
+    monkeypatch.setattr(service, 'monotonic', lambda: clock[0])
+    def reading(root, query):
+        if clock[0] == 1:
+            raise RuntimeError("preparing") from service.InventoryPaused()
+        if clock[0] == 3:
+            raise OSError("disk failure")
+        return dict(coverage={'status': 'observed'})
+    monkeypatch.setattr(service, 'read_session_flow', reading)
+    def get():
+        return service.account_session_flow(user_id='owner', contract_id=CONTRACT)
+    pending = get()
+    assert pending['coverage']['status'] == 'building' and pending['coverage']['stale']
+    assert pending['session_start'] == pending['through']
+    assert pending['session']['delta'] is None and pending['windows']['15']['price_change'] is None
+    clock[0] = 3
+    with pytest.raises(RuntimeError, match='unavailable'):
+        get()
+    clock[0] = 4
+    assert get()['coverage']['status'] == 'observed'
+
+
 def write(root, rows, *, owner=OWNER, contract=CONTRACT, live=False, close=True):
     recorder = SegmentRecorder(root, owner, data_live=live)
     for minute, kind, payload in rows:

@@ -16,6 +16,26 @@ from .projectx_hubs import ProjectXHubRunner
 logger = logging.getLogger(__name__)
 
 
+def _read_with_retry(stop, operation, *args):
+    """Retry a complete recorder read on a fresh connection, never a partial write."""
+    for attempt in range(4):
+        try:
+            return operation(*args)
+        except Exception as exc:
+            if not store.is_busy(exc) or attempt == 3 or stop.is_set():
+                raise
+            if stop.wait(.05 * 2**attempt):
+                raise
+
+
+def _last_contract(owner, account):
+    if store.location().exists():
+        with store.connect() as db:
+            row = db.execute('SELECT contract FROM trade_progress_positions WHERE owner=? AND account=? '
+                             'ORDER BY opened DESC LIMIT 1', (owner, account)).fetchone()
+            return row[0] if row else None
+
+
 class GroupCommitter:
     """One durable commit for concurrently waiting, still account-scoped batches.
 
@@ -128,16 +148,11 @@ class AccountRecorder:
         self.market = market
         self.planned_contracts = frozenset()
         # Warm the last traded contract while flat so quotes can precede the next order.
-        previous = None
-        if store.location().exists():
-            with store.connect() as db:
-                previous = db.execute('SELECT contract FROM trade_progress_positions WHERE owner=? AND account=? '
-                                  'ORDER BY opened DESC LIMIT 1',(owner,account)).fetchone()
-        self.last_contract = previous[0] if previous else None
+        self.stop_event = threading.Event()
+        self.last_contract = _read_with_retry(self.stop_event, _last_contract, owner, account)
         self.committer = committer
         self.queue = Queue(maxsize=20000)
         self.overflow = threading.Event()
-        self.stop_event = threading.Event()
         self.refresh = threading.Event()
         self.metrics_lock = threading.Lock()
         self.metrics = dict(process_started_at=store.now(), queue_overflow_events=0,
@@ -242,10 +257,10 @@ class AccountRecorder:
             try:
                 at = store.now()
                 if engine is None or at-last_disk>=10:
-                    store.verify_destination()
+                    _read_with_retry(self.stop_event, store.verify_destination)
                     last_disk = at
                 if engine is None:
-                    engine = ProgressEngine(self.owner, self.account, self.points)
+                    engine = _read_with_retry(self.stop_event, ProgressEngine, self.owner, self.account, self.points)
                     if self.market:
                         engine.shared_quote = self.market.quote_at
                     if storage_error:
@@ -343,7 +358,7 @@ class AccountRecorder:
                 self.stop_event.wait(2)
         if engine is not None:
             try:
-                store.verify_destination()
+                _read_with_retry(self.stop_event, store.verify_destination)
                 engine.gap("recorder_stopped", store.now())
                 self.flush(engine, error="recorder_stopped")
             except Exception as exc:
@@ -442,13 +457,18 @@ class TradeProgressRecorder:
         from .historical_trade_excursions import recorder_lock
         while not self.stop_event.is_set():
             try:
-                if store.scopes():
-                    store.verify_destination()
+                if _read_with_retry(self.stop_event, store.scopes):
+                    _read_with_retry(self.stop_event, store.verify_destination)
                     with recorder_lock(store.location().with_suffix(".lock")) as acquired:
                         if acquired:
-                            self.run_owned()
+                            # Keep the WAL open across batches. No active read
+                            # transaction, so checkpoints can still advance.
+                            with store.connect() as anchor:
+                                anchor.execute("SELECT count(*) FROM trade_progress_scopes").fetchone()
+                                self.run_owned()
             except Exception as exc:
-                logger.error("trade_progress_manager_failed error_type=%s", type(exc).__name__)
+                logger.error("trade_progress_manager_failed error_type=%s sqlite_code=%s",
+                             type(exc).__name__, getattr(exc, 'sqlite_errorcode', None))
             self.stop_event.wait(5)
 
     def run_owned(self):
@@ -459,7 +479,7 @@ class TradeProgressRecorder:
         try:
             while not self.stop_event.is_set():
                 wanted = set()
-                for owner, account in store.scopes():
+                for owner, account in _read_with_retry(self.stop_event, store.scopes):
                     with self.session_factory() as db:
                         valid = db.query(Account.id).filter(Account.user_id==owner, Account.external_id==str(account),
                             Account.provider=="projectx", Account.trade_data_source=="projectx").first()
@@ -479,7 +499,7 @@ class TradeProgressRecorder:
                             self.workers[owner,account].runtime.start()
                         from .trade_capture import pending_plans
                         self.workers[owner,account].planned_contracts = frozenset(
-                            plan['contract'] for plan in pending_plans(owner,account))
+                            plan['contract'] for plan in _read_with_retry(self.stop_event, pending_plans, owner, account))
                 for key in list(self.workers):
                     if key not in wanted and self.workers[key].stop():
                         self.markets[key[0]].remove(self.workers[key])

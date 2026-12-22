@@ -42,7 +42,7 @@ def test_default_queue_absorbs_market_open_burst(tmp_path, monkeypatch):
     # background writer may still be syncing on a contended Windows CI disk.
     cap.thread.join(timeout=10)
     assert not cap.thread.is_alive()
-    assert cap.status()["queue_limit_events"] == 4096
+    assert cap.status()["queue_limit_events"] == 16384
     assert cap.status()["queue_limit_bytes"] == 8*1024**2
     assert sum(1 for _ in recorded_batches(cap.path)) == 40001
 
@@ -51,6 +51,41 @@ def book(at, sequence, bid_size=15):
     return {"event": "snapshot", "data": {"contract_id": CONTRACT, "sequence": sequence,
         "timestamp": at.isoformat(), "bids": [{"price": 20000-i*.25, "size": bid_size} for i in range(100)],
         "asks": [{"price": 20000.25+i*.25, "size": 10} for i in range(100)]}}
+
+
+def test_opening_burst_after_startup_shrinks_to_steady_queue(tmp_path, monkeypatch):
+    from threading import Event
+    from time import monotonic, sleep
+    entered, release = Event(), Event()
+    original = Capture._capacity
+    def paused(self, growth=0):
+        if growth and self.queue.maxsize == self.QUEUE_EVENTS and not entered.is_set():
+            entered.set()
+            assert release.wait(12)
+        return original(self, growth)
+    monkeypatch.setattr(Capture, "_capacity", paused)
+    cap = Capture("owner", CONTRACT, root=tmp_path, free_floor=0)
+    at = datetime.now(timezone.utc)
+    def append(sequence):
+        cap.append({"event": "update", "data": {"contract_id": CONTRACT, "sequence": sequence,
+                    "timestamp": at.isoformat(), "side": "bid", "price": 20000, "size": 1}}, at, [])
+    try:
+        append(0)
+        deadline = monotonic()+8
+        while cap.queue.maxsize != cap.QUEUE_EVENTS and monotonic() < deadline:
+            sleep(.01)
+        append(1)
+        assert entered.wait(5)
+        for i in range(2, 12286):
+            append(i)
+        assert cap.queue.qsize() == 12284
+        assert cap.dropped == 0 and cap.queued_bytes <= cap.queue_limit_bytes == 8*1024**2
+    finally:
+        release.set()
+        cap.close()
+    cap.thread.join(timeout=15)
+    assert not cap.thread.is_alive() and cap.dropped == 0
+    assert sum(1 for _ in recorded_batches(cap.path)) == 12287
 
 
 def test_backlogged_burst_drains_without_excessive_durable_commits(tmp_path, monkeypatch):

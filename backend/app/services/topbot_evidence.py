@@ -262,8 +262,10 @@ def normalized(event):
 
 class Capture:
     """One writer per feed. Producers only encode/enqueue; SQLite never holds the book lock."""
-    MAX_BATCH_EVENTS = 2048
-    QUEUE_EVENTS = 4096
+    # The opening burst filled 4,096 slots and lost another 2,046 records.
+    # Buffer two such bursts while retaining the existing hard byte bounds.
+    MAX_BATCH_EVENTS = 4096
+    QUEUE_EVENTS = 16384
     QUEUE_BYTES = 8 * 1024**2
     STARTUP_QUEUE_EVENTS = 65536
     STARTUP_QUEUE_BYTES = 32 * 1024**2

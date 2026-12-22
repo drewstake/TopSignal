@@ -59,7 +59,10 @@ class ProgressEngine:
 
         self.connected = {"market": False, "user": False}
         self.reconciled = False
-        with store.connect(write=True) as db:
+        # Only a brand new store needs schema creation. Recovery reads one
+        # consistent snapshot without competing with the group commit writer.
+        with store.connect(write=not store.location().exists()) as db:
+            db.execute("BEGIN")
             for row in db.execute("SELECT state FROM trade_progress_positions WHERE owner=? AND account=? AND ended IS NULL", (owner, account)):
                 state = json.loads(row[0])
                 self.active[state["contract"]] = state

@@ -39,6 +39,57 @@ def ready(owner="owner", account=1):
     return engine
 
 
+def test_recovery_reads_committed_positions_while_writer_busy(local):
+    engine = ready()
+    engine.position(pos(), T)
+    engine.flush()
+    with store.connect(write=True) as writer:
+        writer.execute("UPDATE trade_progress_positions SET ended=? WHERE account=1", (T+1,))
+        restored = ProgressEngine("owner", 1, {"MNQ": 2}, clock=lambda: T+2)
+        assert C in restored.active
+        assert restored.samples[0]["issue"] == "backend_restart"
+    assert not ProgressEngine("owner", 1, {"MNQ": 2}).active
+
+
+@pytest.mark.parametrize("code,attempts", [(sqlite3.SQLITE_BUSY, 4), (sqlite3.SQLITE_LOCKED, 4),
+                                            (sqlite3.SQLITE_IOERR, 1)])
+def test_recorder_read_retry_is_bounded_and_storage_errors_propagate(code, attempts):
+    from threading import Event
+    from app.services.trade_progress_recorder import _read_with_retry
+    calls = []
+    def unavailable():
+        calls.append(1)
+        exc = sqlite3.OperationalError("controlled failure")
+        exc.sqlite_errorcode = code
+        raise exc
+    with pytest.raises(sqlite3.OperationalError):
+        _read_with_retry(Event(), unavailable)
+    assert len(calls) == attempts
+
+
+def test_manager_busy_scope_refresh_preserves_live_recorder(local, monkeypatch):
+    from types import SimpleNamespace
+    from app.services import trade_progress_recorder as runtime
+    manager = runtime.TradeProgressRecorder(None, None)
+    stops = []
+    manager.workers["owner", 1] = SimpleNamespace(stop=lambda: stops.append(1) or True)
+    attempts = []
+    def scopes():
+        assert not stops
+        attempts.append(1)
+        if len(attempts) == 1:
+            exc = sqlite3.OperationalError("temporary lock")
+            exc.sqlite_errorcode = sqlite3.SQLITE_BUSY
+            raise exc
+        manager.stop_event.set()
+        return []
+    monkeypatch.setattr(store, "scopes", scopes)
+    market = SimpleNamespace(remove=lambda _: None, workers=[], runtime=SimpleNamespace(stop=lambda: True))
+    manager.markets["owner"] = market
+    manager.run_owned()
+    assert len(attempts) == 2 and stops == [1] and not manager.workers
+
+
 def test_status_distinguishes_flat_stale_and_scoped_positions(local, monkeypatch):
     monkeypatch.setattr(store, 'now', lambda: T)
     monkeypatch.setattr(store, 'verify_destination', lambda: dict(free_bytes=store.FLOOR, files={}))

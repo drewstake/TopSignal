@@ -307,6 +307,41 @@ subprocess timeouts also bound outages. If publishing to the host fails, the loc
 status records it and the host's last success ages visibly. Failed staging copies
 are retained. No backup or original evidence is automatically deleted.
 
+### One-time full catch-up (December 22, 2026)
+
+Use `backend/tools/stream_market_backup.py` for the full catch-up when retained
+staging plus another snapshot and tar exceed the existing 250 GB budget.
+Leave recurring pulls disabled pending a completed restore, load review and
+separate authorization. Do not remove failed staging to make room.
+
+Install identical, hash-checked copies of the helper, `backup_market_cache.py`,
+`backup_io.py`, `run_market_archive_backup.py` and `check_market_archive_restore.py`
+in new private directories on both PCs. Each reads an adjacent private
+`stream-config.json`. On peteamdpc configure `remote_source`, `remote_staging`,
+protected SSD `scratch` and the independent `recorder_status`. For the missing
+historical inputs, set `prior` to the verified November 4 staging directory
+and pin its `prior_manifest_sha256`. Only original source archives, historical
+versions and their pointer qualify. Conflicting live inputs stop the transfer.
+The receiver records provenance and checks each hash. No live data is restored.
+
+On the recovery PC configure `destination`, `lock_file`, `remote_source`,
+`ssh_key`, `ssh_host`, `stream_helper`, `remote_receipt`, the same manifest pin
+and the actual one-time `schedule`. Start the receiver with
+`python -I -B stream_market_backup.py` at the 17:10 New York maintenance window.
+The sender runs below normal priority, checks recorder health and paces reads
+at 8 MiB/s. It sends spools first, takes bounded online SQLite snapshots and
+copies only sealed raw and totals pairs. SSH invocations have a two-hour
+deadline and normally end between members after 30 minutes.
+
+For an interrupted transfer, confirm the sender has exited and review the
+failure and health status. Run the same receiver with `--resume <snapshot-id>`
+to continue from the completed member ledger in `transfers/<snapshot-id>`.
+Keep partial files and failed restores. A new isolated restore checks every
+file, database integrity and archived decision dependencies before the helper
+publishes a verified receipt. A failure leaves the earlier host receipt visible.
+The independent execution backup and weekday action-log copy retain their
+separate schedules and recovery scopes.
+
 ### Incremental snapshots (November 10, 2026)
 
 Full daily copies stopped fitting the job's limits once the cache passed about
