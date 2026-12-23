@@ -21,6 +21,7 @@ const unmove = vi.fn();
 const removeLine = vi.fn();
 const scroll = vi.fn();
 const autoScale = vi.fn();
+const drawVwap = vi.fn();
 const line = {};
 const handles = [
   { applyOptions: vi.fn(), subscribeClick: click, unsubscribeClick: unclick,
@@ -34,6 +35,7 @@ const handles = [
 vi.mock("../bot/BotSignalChart", () => ({
   BotSignalChart({ workspace }: { workspace: ChartWorkspace }) {
     const { connect } = workspace;
+    drawVwap(workspace.vwap);
     useEffect(() => connect(...handles), [connect]);
     return workspace.toolbar;
   },
@@ -81,6 +83,38 @@ it("shows stale data until recovery and ignores the live shortcut in an input or
   unmount();
   fireEvent.keyDown(document.body, { key: "l" });
   expect(scroll).toHaveBeenCalledTimes(1);
+});
+
+it("hides even a selected 5m VWAP label independently of the line and Key levels", () => {
+  const desk = createDesk({contract_id:"CON.F.US.MNQ.H27",symbol:"MNQ",timeframe_unit:"minute",
+    timeframe_unit_number:1,lookback_bars:300}, "preview");
+  const badge = {id:"market:vwap:5m VWAP",label:"5m VWAP",price:125,badgeOnly:true,
+    color:"gold",secondary:true,dashed:true,muted:false,clockOffset:0,quoted:0,detail:[]};
+  desk.lines.set([badge]);
+  desk.selection.set(badge);
+  const change = vi.fn(), select = vi.fn();
+  const view = (layout:typeof overview) => <Chart desk={desk} layout={layout} change={change} select={select}/>;
+  const {getByLabelText,rerender} = render(view(overview));
+  const update = vi.mocked(handles[2].update);
+  expect(update.mock.lastCall?.[0]).toEqual([{...badge,selected:true}]);
+  fireEvent.click(getByLabelText("5m VWAP label"));
+  const hidden = {...overview,...change.mock.lastCall![0]};
+  rerender(view(hidden));
+  expect(update.mock.lastCall?.[0]).toEqual([]);
+  expect(drawVwap).toHaveBeenLastCalledWith(true);
+  expect(desk.lines.get()).toEqual([badge]);
+  const key = "preview.vwap";
+  localStorage.setItem(key,JSON.stringify({current:hidden,mnq:{flags:{vwap:false}},mes:{flags:{vwap:false,vwapLabel:true}}}));
+  const restored = loadLayouts(key);
+  localStorage.removeItem(key);
+  expect(restored.current.flags).toMatchObject({vwap:true,vwapLabel:false});
+  expect(restored.mnq.flags).toMatchObject({vwap:false,vwapLabel:false});
+  expect(restored.mes.flags).toMatchObject({vwap:false,vwapLabel:true});
+  act(() => desk.selection.set(null));
+  expect(update.mock.lastCall?.[0]).toEqual([]);
+  rerender(view(restored.mes));
+  expect(drawVwap).toHaveBeenLastCalledWith(false);
+  expect(update.mock.lastCall?.[0]).toEqual([badge]);
 });
 
 it("uses the current contract's full book, clears on a gap, and remembers the Depth toggle", () => {
@@ -227,7 +261,7 @@ it.each([99,401])("keeps resting depth and the short gamma guide when live price
   expect(ctx.fillRect.mock.calls).toEqual([[795,170,105,1],[879,130,21,1]]);
 });
 
-it("projects walls and live price from the latest candle to the scale and keeps VWAP beside the candle", () => {
+it("starts walls at mid-chart and the price guide at the latest candle, even after panning", () => {
   let current = 300 as UTCTimestamp;
   const overlay = new QqqOverlay(() => current);
   const timeToCoordinate = vi.fn((): number | null => 600);
@@ -252,8 +286,8 @@ it("projects walls and live price from the latest candle to the scale and keeps 
   const draw = () => overlay.paneViews().forEach(view => view.renderer()?.draw(target));
   draw();
   expect(timeToCoordinate).toHaveBeenCalledWith(current);
-  expect(ctx.fillRect).toHaveBeenCalledExactlyOnceWith(600,180,200,50);
-  expect(ctx.strokeRect).toHaveBeenCalledExactlyOnceWith(600,180,200,50);
+  expect(ctx.fillRect).toHaveBeenCalledExactlyOnceWith(400,180,400,50);
+  expect(ctx.strokeRect).toHaveBeenCalledExactlyOnceWith(400,180,400,50);
   expect(ctx.moveTo.mock.calls[0]).toEqual([600,125]);
   expect(ctx.lineTo.mock.calls[0]).toEqual([800,125]);
   expect(ctx.setLineDash.mock.calls).toEqual([[[]],[[4,4]]]);
@@ -276,7 +310,7 @@ it("projects walls and live price from the latest candle to the scale and keeps 
   ctx.fillRect.mockClear();
   ctx.lineTo.mockClear();
   draw();
-  expect(ctx.fillRect.mock.calls.slice(0,2)).toEqual([[600,180,200,50],[600,50,200,30]]);
+  expect(ctx.fillRect.mock.calls.slice(0,2)).toEqual([[400,180,400,50],[400,50,400,30]]);
   expect(ctx.lineTo.mock.calls[0]).toEqual([800,125]);
   expect(ctx.fillRect.mock.calls[2]).toEqual([730,200,70,1]);
   select.mockClear();
@@ -290,13 +324,17 @@ it("projects walls and live price from the latest candle to the scale and keeps 
   ctx.fillText.mockClear();
   draw();
   expect(timeToCoordinate).toHaveBeenLastCalledWith(current);
-  expect(ctx.fillRect).toHaveBeenLastCalledWith(740,180,60,50);
+  expect(ctx.fillRect).toHaveBeenLastCalledWith(400,180,400,50);
   expect(ctx.moveTo).toHaveBeenLastCalledWith(740,125);
   expect(ctx.fillText).not.toHaveBeenCalled();
   timeToCoordinate.mockReturnValue(320);
   draw();
-  expect(ctx.fillRect).toHaveBeenLastCalledWith(320,180,480,50);
+  expect(ctx.fillRect).toHaveBeenLastCalledWith(400,180,400,50);
   expect(ctx.moveTo).toHaveBeenCalledWith(320,125);
+  pick(370,200);
+  expect(select).not.toHaveBeenCalled();
+  pick(420,200);
+  expect(select).toHaveBeenCalledExactlyOnceWith(wall);
   expect(ctx.roundRect).toHaveBeenCalledWith(332,141,136,18,4);
   // On a short pane, gamma can sit just below VWAP and live price just above.
   // Keep VWAP on its price instead of pushing it across the live line.

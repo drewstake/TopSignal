@@ -64,7 +64,7 @@ function Settings({layout: l, change, desk}: {layout: Layout; change: Change; de
       Liquidity levels mark the largest live bid and ask.</p>
     {!mes && <p>NDX lines use a synchronized futures basis. “Est.” marks an index estimate from same-day options. ◆ marks a QQQ or NQ level within five points. These are modeled levels.</p>}
     <p>{mes ? "Dashed SPY lines show the primary 0DTE walls at estimated MES prices." :
-      "SPY confirmation shows the latest reclaim or rejection on SPY itself for up to 10 seconds. Wall zones extend halfway to neighboring strikes."} Hover for details. The VWAP curve uses chart bars. The right-side VWAP uses five-minute bars. Both reset at 18:00 ET.{!paired && " Volume profile uses observed trades since connection."}</p>
+      "SPY confirmation shows the latest reclaim or rejection on SPY itself for up to 10 seconds. Wall zones extend halfway to neighboring strikes."} Hover for details. The VWAP line uses chart bars. The optional 5m VWAP label uses five-minute bars. Both reset at 18:00 ET.{!paired && " Volume profile uses observed trades since connection."}</p>
   </Popup>;
 }
 
@@ -203,7 +203,7 @@ export const Chart = memo(function Chart({desk, layout, change, select}: {
         (selection.id?.includes(":strike:") ? selection : undefined));
       const list = lines.filter(l => showLine(l,layout) && l !== selected).map(l => layout.flags.weighted ? l : { ...l, width: undefined });
       list.sort((a,b) => Number(a.secondary)-Number(b.secondary));
-      if (selected) list.unshift({ ...selected, selected: true });
+      if (selected && (!selected.badgeOnly || showLine(selected, layout))) list.unshift({ ...selected, selected: true });
       if (hover != null) list.unshift({ id:"hover", price:hover, color:"#83c9ff", selected:true, label:"↕",
         secondary:false, dashed:true, muted:false, clockOffset:0, detail:[], quoted:Date.now()/1000 });
       overlay.update(list);

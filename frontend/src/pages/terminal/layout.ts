@@ -10,8 +10,8 @@ export const layers = {
   calls: "Call walls", puts: "Put walls", secondary: "Secondary walls", flip: "Gamma flip",
   clusters: "Gamma concentrations", move: "Expected move", liquidity: "Liquidity levels", resting: "Resting orders",
   previous: "Previous high / low", overnight: "Overnight high / low", opening: "Opening range · 15m",
-  session: "Session high / low", vwap: "VWAP", profile: "Volume profile", averages: "Moving averages",
-  volume: "Volume bars", weighted: "Weight walls by strength", grid: "Grid", hollow: "Hollow up candles",
+  session: "Session high / low", profile: "Volume profile", vwap: "VWAP line", vwapLabel: "5m VWAP label",
+  averages: "Moving averages", volume: "Volume bars", weighted: "Weight walls by strength", grid: "Grid", hollow: "Hollow up candles",
   ema: "Exponential averages",
 };
 export type Layer = keyof typeof layers;
@@ -28,7 +28,7 @@ export const overview = {
   minSize: 1, minutes: 5, center: true, cachedDepth: true, cachedOpacity: 55,
   context: { stocks:true, event:true, gamma:true, confirmation:true, volatility:true, premium:true },
   flags: { qqq: true, spy: true, ndx:false, overlaps:true, sweeps:false, calls: true, puts: true, secondary: false, flip: true, clusters: false, move: false, liquidity: false, resting: true,
-    previous: false, overnight: false, opening: false, session: false, vwap: true, profile: false, averages: false,
+    previous: false, overnight: false, opening: false, session: false, vwap: true, vwapLabel: true, profile: false, averages: false,
     volume: true, weighted: true, grid: true, hollow: false, ema: true },
 };
 export type Layout = typeof overview;
@@ -57,6 +57,8 @@ function sanitize(value: unknown): Layout {
   if ([1, 5, 15, 30].includes(raw.minutes)) result.minutes = raw.minutes;
   for (const key of ["flow", "center", "cachedDepth"] as const) if (typeof raw[key] === "boolean") result[key] = raw[key];
   for (const key of Object.keys(layers) as Layer[]) if (typeof raw.flags?.[key] === "boolean") result.flags[key] = raw.flags[key];
+  // Older layouts used one switch for both the line and the label.
+  if (typeof raw.flags?.vwapLabel !== "boolean") result.flags.vwapLabel = result.flags.vwap;
   for (const key of Object.keys(contextSections) as ContextSection[])
     if (typeof raw.context?.[key] === "boolean") result.context[key] = raw.context[key];
   for (const [key, min, max] of [["height", 32, 84], ["width", 35, 85], ["split", 20, 80], ["minSize", 1, 10000],

@@ -287,6 +287,8 @@ async function preview() {
     const settings = page.getByRole("dialog",{name:"Layers & appearance"});
     const opacity = settings.getByRole("slider",{name:"Cached liquidity opacity"});
     const cached = settings.getByRole("checkbox",{name:"Cached liquidity"});
+    const vwapLine = settings.getByRole("checkbox",{name:"VWAP line",exact:true});
+    const vwapLabel = settings.getByRole("checkbox",{name:"5m VWAP label",exact:true});
     await opacity.press("ArrowLeft");
     assert.equal(await opacity.inputValue(),"54");
     await capture("depth-settings");
@@ -298,8 +300,11 @@ async function preview() {
     await capture("depth-live-only");
     await layers.click();
     await cached.click();
+    await vwapLabel.uncheck();
+    assert.ok(await vwapLine.isChecked());
     await settings.getByRole("button",{name:"Close"}).click();
     await legend.waitFor();
+    await capture("vwap-line-only");
     await indicator.click();
     await qqqCall.waitFor();
     await page.reload();
@@ -307,6 +312,9 @@ async function preview() {
     await legend.waitFor();
     await layers.click();
     assert.equal(await opacity.inputValue(),"54");
+    assert.ok(await vwapLine.isChecked());
+    assert.equal(await vwapLabel.isChecked(),false);
+    await vwapLabel.check();
     await settings.getByRole("button",{name:"Close"}).click();
     assert.equal(await indicator.getAttribute("aria-pressed"), "false");
     await indicator.click();

@@ -190,6 +190,7 @@ export function showLine(l: QqqLine, layout: Layout) {
   if (k === "move") return f.move;
   if (k === "cluster") return f.clusters;
   if (k === "book") return f.liquidity;
+  if (k === "vwap") return f.vwapLabel;
   return !!f[k as keyof typeof f];
 }
 

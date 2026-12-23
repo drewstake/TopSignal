@@ -179,8 +179,8 @@ export function layout(lines: QqqLine[], coordinate: (price: number) => number |
 // Price coordinates are obtained on each pane draw. No data series or autoscale
 // contribution, and the canvas never takes pointer capture from chart tools.
 export class QqqOverlay implements ISeriesPrimitive {
-  // Terminal projects from the latest candle to the price scale. The
-  // standalone Bot chart keeps its full-width reference levels.
+  // Terminal walls span the right half of the pane. The live guide and
+  // interactive area follow the latest candle as the user pans.
   private readonly currentBar?: () => Time | undefined;
   constructor(currentBar?: () => Time | undefined) { this.currentBar = currentBar; }
   onSelect?: (line: QqqLine) => void;
@@ -194,6 +194,7 @@ export class QqqOverlay implements ISeriesPrimitive {
   private placements: Placement[] = [];
   private hover?: QqqLine;
   private left = 0;
+  private wallLeft = 0;
   private right = 0;
   private depth?: { book: RestingBook; tick: number; colors: DepthColors };
   private cursor?: { x: number; y: number };
@@ -212,8 +213,8 @@ export class QqqOverlay implements ISeriesPrimitive {
       const bounds = this.labels.get(p.line);
       return bounds && p.labelY !== null && point.x >= bounds.left && point.x <= bounds.right &&
         Math.abs(point.y-p.labelY) <= 10;
-    }) ?? items.find(p => !p.line.badgeOnly && Math.abs(point.y-p.y) <= 5) ??
-      items.find(p => p.zone && point.y >= p.zone.top && point.y <= p.zone.bottom));
+    }) ?? items.find(p => !p.line.badgeOnly && !p.zone && Math.abs(point.y-p.y) <= 5) ??
+      items.find(p => p.zone && point.x >= this.wallLeft && point.y >= p.zone.top && point.y <= p.zone.bottom));
     return item?.line;
   };
   private click = (param: MouseEventParams<Time>) => {
@@ -294,7 +295,8 @@ export class QqqOverlay implements ISeriesPrimitive {
         }
       }
       const span = this.right-this.left;
-      const wallWidth = width-this.left;
+      this.wallLeft = this.currentBar ? width/2 : 0;
+      const wallWidth = width-this.wallLeft;
       const band = this.lines.filter(l => l.band).map(l => y(l.price));
       if (band.length === 2 && band[0] != null && band[1] != null) {
         ctx.fillStyle = "rgba(115,171,245,.085)";
@@ -325,10 +327,10 @@ export class QqqOverlay implements ISeriesPrimitive {
           const alpha = ctx.globalAlpha;
           ctx.fillStyle = line.color;
           ctx.globalAlpha = alpha * (line.selected ? .32 : .12 + .05 * (line.width ?? 1));
-          ctx.fillRect(this.left, zone.top, wallWidth, zone.bottom-zone.top);
+          ctx.fillRect(this.wallLeft, zone.top, wallWidth, zone.bottom-zone.top);
           ctx.globalAlpha = alpha;
           ctx.lineWidth = line.selected ? 2 : 1;
-          ctx.strokeRect(this.left, zone.top, wallWidth, zone.bottom-zone.top);
+          ctx.strokeRect(this.wallLeft, zone.top, wallWidth, zone.bottom-zone.top);
           continue;
         }
         ctx.moveTo(this.left, y);
@@ -361,8 +363,9 @@ export class QqqOverlay implements ISeriesPrimitive {
       for (const {line, y, labelY} of this.placements) {
         if (labelY === null) continue;
         const value = price(line.price);
+        const start = line.zone ? Math.max(this.left, this.wallLeft) : this.left;
         const text = [line.label + "   " + value, line.label, value]
-          .find(t => ctx.measureText(t).width + 20 <= right-this.left);
+          .find(t => ctx.measureText(t).width + 20 <= right-start);
         if (!text) continue;
         const w = ctx.measureText(text).width+16;
         const left = line.badgeOnly ? this.left+12 : right-w;
