@@ -336,6 +336,33 @@ deadline and normally end between members after 30 minutes. The sender prepays
 up to 1 MiB of reads so tiny files share one pacing interval. It checks
 recorder health even when using those prepaid bytes.
 
+For automatic recovery of an authorized run, set `auto_resume_recorders` to
+JSON `true` on the receiver. Pin `progress_scopes_sha256` on the sender after
+reviewing all enabled trade recorders. Hash the UTF-8 bytes of Python's
+default `json.dumps(rows)` for `SELECT owner,account FROM trade_progress_scopes
+WHERE enabled=1 ORDER BY owner,account`. Keep the identifiers private.
+An enrollment change requires review. Preserve the same protected scratch
+directory, lock, inventory, baseline and checkpoint settings across upgrades.
+
+Only the sender's recorder deferral (exit 75 with an interrupted stream or
+an empty inventory response) enters recovery. The receiver keeps its lock,
+stops bulk work and polls the protected sender with `--probe-recorders`
+every 15 seconds. It requires three consecutive healthy samples from the
+same recorder sessions, then the sender checks again at admission. Depth
+status, frames and storage must be healthy. All pinned trade recorders need
+fresh heartbeats, successful writes, recent position snapshots, coverage
+and no active positions or backlog. Restarts or new errors reset the streak.
+Each retry repeats the normal capacity, overlap, inventory and integrity
+checks. Only an unfinished inventory can be generated again. A database
+snapshot interrupted before sealing must be built again.
+
+The limit is eight recoveries and four cumulative hours of waiting per run.
+After either limit, inspect the failure before a new manual resume. Stop
+the specific receiver process to cancel a recovery wait. During transfer,
+stopping its SSH child ends the attempt. Verify both ends have exited.
+No separate watchdog or scheduled task restarts a stopped receiver. SSH,
+protocol, checksum, capacity and restore failures require operator review.
+
 After a successful restore and publication, the receiver pins the verified
 manifest in `latest-verified.json`. Subsequent runs use it automatically.
 They compare both parts of every sealed segment, pinned historical hashes,

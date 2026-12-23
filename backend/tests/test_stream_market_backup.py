@@ -214,9 +214,174 @@ def test_unhealthy_recorder_stops_before_inventory(tmp_path, monkeypatch):
     monkeypatch.setattr(tool.cache, '_set_windows_priority', lambda priority: None)
     monkeypatch.setattr(tool.cache, '_IO_GUARD', None)
     monkeypatch.setattr(tool, 'walk', lambda *args: pytest.fail('walked while unhealthy'))
-    with pytest.raises(RuntimeError, match='deferred'):
+    with pytest.raises(tool.RecorderDeferred, match='deferred'):
         tool.host(dict(remote_source=tmp_path/'live', remote_staging=tmp_path/'stage',
                        scratch=tmp_path/'scratch', recorder_status=tmp_path/'missing'), 'a'*32, None)
+
+
+def test_recovery_requires_fresh_depth_and_every_pinned_trade_scope(tmp_path, monkeypatch):
+    health = dict(at=tool.utc(), last_frame_at=tool.utc(), state='recording', reason=None,
+                  started_at='start', connection_started_at='connection', errors=1, reconnects=1,
+                  storage=dict(scan_stalled=False, scan_error=None, blocked_reason=None))
+    status = put(tmp_path/'depth', json.dumps(health).encode())
+    config = dict(recorder_status=status, remote_source=tmp_path/'live',
+                  progress_scopes_sha256=sha256(b'[["owner", 1], ["owner", 2]]').hexdigest())
+    path = config['remote_source']/'trade-progress-v1/progress.sqlite3'
+    path.parent.mkdir(parents=True)
+    at = tool.time.time()
+    data = dict(coverage_ready=True, active_positions=0, positions_without_fresh_mark=0,
+                oldest_queued_seconds=0, observed_at=at, last_successful_write=at,
+                last_snapshot_success=at, process_started_at=at-100, reconnects=3,
+                snapshot_failures=0, queue_overflow_events=0, commit_failures=0, discarded_after_write_failure=0)
+    with closing(sqlite3.connect(path, isolation_level=None)) as db:
+        db.executescript("""CREATE TABLE trade_progress_meta(key PRIMARY KEY,value);
+            CREATE TABLE trade_progress_scopes(owner,account,enabled,heartbeat,error);""")
+        for account in (1, 2):
+            db.execute("INSERT INTO trade_progress_scopes VALUES('owner', ?, 1, ?, NULL)", (account, at))
+            db.execute("INSERT INTO trade_progress_meta VALUES('diagnostics:'||json_array('owner',?),?)",
+                       (account, json.dumps(data)))
+        healthy = tool.recorder_epoch(config)
+        for change in [dict(coverage_ready=False), dict(active_positions=1), dict(last_successful_write=at-11),
+                       dict(last_snapshot_success=at-50), dict(positions_without_fresh_mark=1)]:
+            db.execute("UPDATE trade_progress_meta SET value=? WHERE rowid=2", (json.dumps(data|change),))
+            with pytest.raises(tool.RecorderDeferred):
+                tool.recorder_epoch(config)
+        db.execute("UPDATE trade_progress_meta SET value=?", (json.dumps(data|dict(reconnects=4)),))
+        assert healthy != tool.recorder_epoch(config)
+        for statement in ["UPDATE trade_progress_scopes SET heartbeat=0", "UPDATE trade_progress_scopes SET error='down'",
+                          "UPDATE trade_progress_scopes SET enabled=0 WHERE account=2"]:
+            db.execute(statement)
+            with pytest.raises(tool.RecorderDeferred):
+                tool.recorder_epoch(config)
+            db.execute("UPDATE trade_progress_scopes SET enabled=1, heartbeat=?, error=NULL", (at,))
+        db.execute('DELETE FROM trade_progress_meta WHERE rowid=2')
+        with pytest.raises(tool.RecorderDeferred):
+            tool.recorder_epoch(config)
+        db.execute("INSERT INTO trade_progress_meta VALUES('diagnostics:'||json_array('owner',2),?)", (json.dumps(data),))
+    for change in [dict(last_frame_at='2020-01-01T00:00:00+00:00'), dict(state='stopped'),
+                   dict(storage=health['storage']|dict(scan_error='busy'))]:
+        put(status, json.dumps(health|change).encode())
+        with pytest.raises(tool.RecorderDeferred):
+            tool.recorder_epoch(config)
+    put(status, json.dumps(health).encode())
+    for folder in ('scratch', 'remote_staging'):
+        config[folder] = tmp_path/folder
+        config[folder].mkdir()
+    monkeypatch.setattr(tool.cache, '_set_windows_priority', lambda priority: None)
+    monkeypatch.setattr(tool.cache, '_IO_GUARD', None)
+    with pytest.raises(tool.RecorderDeferred, match='changed since'):
+        tool.host(config, 'a'*32, 0, recovered=healthy)
+
+
+def test_probe_streak_resets_on_deferral_or_restart_and_is_bounded(monkeypatch):
+    config = dict(stream_helper='C:/helper.py', ssh_key='key', ssh_host='test')
+    clock = [0]
+    monkeypatch.setattr(tool.time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(tool.time, 'sleep', lambda delta: clock.__setitem__(0, clock[0]+delta))
+    replies = iter(['a', 'a', None, 'a', 'a', 'b', 'b', 'b', 'ssh', 'malformed'])
+    def probe(args, **kwargs):
+        assert 'StrictHostKeyChecking=yes' in args and args[-1].endswith('--probe-recorders')
+        token = next(replies, None)
+        code = 255 if token == 'ssh' else tool.DEFERRED if not token else 0
+        return tool.subprocess.CompletedProcess(args, code, stdout=b'' if code else (token*64+'\r\n').encode())
+    monkeypatch.setattr(tool.subprocess, 'run', probe)
+    assert tool.wait_recorders(config, 200) == 'b'*64
+    assert clock[0] == 105
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match='probe failed'):
+            tool.wait_recorders(config, 200)
+    with pytest.raises(TimeoutError):
+        tool.wait_recorders(config, 125)
+    assert clock[0] == 125
+
+
+def test_deferrals_do_not_recreate_frozen_inventory_or_reset_retry_budget(monkeypatch):
+    calls, deadlines = [], []
+    def defer(config, identity, resume, recovered):
+        calls.append((identity, resume, recovered))
+        raise tool.SenderDeferred(frozen=len(calls) >= 2)
+    def recover(config, deadline):
+        deadlines.append(deadline)
+        clock[0] += 30
+        return 'f'*64
+    clock = [0]
+    monkeypatch.setattr(tool.time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(tool, 'pull_once', defer)
+    monkeypatch.setattr(tool, 'wait_recorders', recover)
+    with pytest.raises(tool.SenderDeferred):
+        tool.pull(dict(auto_resume_recorders=True), '1'*32)
+    assert deadlines == [tool.WAIT_BUDGET]*tool.MAX_RECOVERIES
+    assert calls == [('1'*32, False, None), ('1'*32, False, 'f'*64)] + [
+        ('1'*32, True, 'f'*64)]*(tool.MAX_RECOVERIES-1)
+
+
+@pytest.mark.parametrize('failure', ['deferred', 'ssh', 'manual', 'disabled', 'corrupt', 'malformed'])
+def test_only_explicit_deferral_reopens_frozen_transfer_at_saved_byte(tmp_path, monkeypatch, failure):
+    identity, token = '1'*32, 'f'*64
+    root = tmp_path/'receiver'
+    root.mkdir()
+    plan = [['a', [9, None, 'live']]]
+    raw = json.dumps(plan).encode()
+    pin = sha256(raw).hexdigest()
+    calls, probes = [], []
+
+    class Channel:
+        def __init__(self, args, **kwargs):
+            self.stdin, self.stdout = BytesIO(), BytesIO()
+            calls.append(args[-1])
+            self.returncode = 0
+            if len(calls) == 1:
+                return
+            tool.line(self.stdout, ['stream-v2', pin])
+            if len(calls) == 2:
+                self.returncode = {'manual': -1, 'ssh': 255}.get(failure, tool.DEFERRED)
+                if failure == 'malformed':
+                    self.stdout.write(b'bad\n')
+                else:
+                    tool.line(self.stdout, [0, 'a', 9, 0])
+                    self.stdout.write(b'recording' if failure == 'corrupt' else b'rec')
+                    if failure == 'corrupt':
+                        tool.line(self.stdout, ['0'*64, None])
+            else:
+                assert len(calls) == 3 and args[-1].endswith('--offset 0 --recovered '+token)
+                tool.line(self.stdout, [0, 'a', 9, 3])
+                self.stdout.write(b'ording')
+                tool.line(self.stdout, [sha256(b'recording').hexdigest(), None])
+                tool.line(self.stdout, None)
+            self.stdout.seek(0)
+
+        def communicate(self, timeout):
+            return raw, None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            if len(calls) == 3:
+                saved = json.loads(self.stdin.getvalue())
+                assert saved['offset'] == 3 and saved['prefix'] == sha256(b'rec').hexdigest()
+
+        def wait(self, timeout):
+            return self.returncode
+
+        def kill(self):
+            self.returncode = -1
+
+    monkeypatch.setattr(tool, 'remote', lambda *a, **kw: '0')
+    monkeypatch.setattr(tool, 'coverage', lambda files: None)
+    monkeypatch.setattr(tool, 'finish', lambda *a: 'finished')
+    monkeypatch.setattr(tool.subprocess, 'Popen', Channel)
+    monkeypatch.setattr(tool, 'wait_recorders', lambda cfg, end: probes.append(end) or token)
+    config = dict(destination=root, stream_helper='C:/helper.py', ssh_key='key', ssh_host='test',
+                  auto_resume_recorders=failure != 'disabled')
+    if failure == 'deferred':
+        assert tool.pull(config, identity) == 'finished'
+        assert len(probes) == 1 and (root/'backups'/identity/'a').read_bytes() == b'recording'
+    else:
+        error = {'disabled': tool.SenderDeferred, 'corrupt': ValueError, 'malformed': ValueError}
+        with pytest.raises(error.get(failure, tool.StreamEnded)):
+            tool.pull(config, identity)
+        assert len(calls) == 2 and not probes
 
 
 def test_bounded_ssh_chunks_resume_then_reject_failed_restore(tmp_path, monkeypatch):

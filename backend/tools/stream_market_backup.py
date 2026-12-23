@@ -6,6 +6,7 @@ The receiver retains a complete backup and a separate full restore.
 """
 import argparse
 from contextlib import closing, contextmanager
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -32,6 +33,25 @@ LIMIT = 250_000_000_000
 FLOOR = 5_000_000_000
 PLAN_RESERVE = 512 * MIB
 DEPTH = 'depth-recordings-v1'
+DEFERRED = 75  # Dedicated sender exit status. SSH transport failures use 255.
+MAX_RECOVERIES = 8
+WAIT_BUDGET = 4*3600
+
+
+class RecorderDeferred(RuntimeError):
+    """Local recorder admission failed on the recording PC."""
+
+
+class StreamEnded(EOFError):
+    """Sender closed stdout while the receiver was waiting for data."""
+
+
+class SenderDeferred(RuntimeError):
+    """Explicit remote deferral, before or after freezing the inventory."""
+
+    def __init__(self, *, frozen):
+        super().__init__('Sender deferred by recorder health')
+        self.frozen = frozen
 
 
 class RecordingGuard(BackupIO):
@@ -45,11 +65,52 @@ class RecordingGuard(BackupIO):
         if 0 < charge < MIB:
             charge = MIB
         self.remaining += charge-size
-        super().check(charge)  # Check health even when using a prepaid block.
+        try:
+            super().check(charge)  # Check health even when using a prepaid block.
+        except RuntimeError as exc:
+            # The shared BackupIO helper predates typed deferrals. Fail closed
+            # on any other exception, including future changes to its contract.
+            if str(exc) != 'Backup deferred: recorder health is unavailable, stale or under pressure':
+                raise
+            raise RecorderDeferred(str(exc)) from exc
         if inspect:
-            storage = json.loads(self.status_path.read_bytes())['storage']
+            health = json.loads(self.status_path.read_bytes())
+            storage = health['storage']
             if storage['scan_stalled'] or storage['blocked_reason'] or storage['scan_error']:
-                raise RuntimeError('Backup deferred by recorder storage health')
+                raise RecorderDeferred('Backup deferred by recorder storage health')
+            return health
+
+
+def recorder_epoch(config):
+    """Read only small live diagnostics. Never expose scope identifiers over SSH."""
+    health = RecordingGuard(8, config['recorder_status']).check()
+    now = datetime.now(timezone.utc)
+    if (health['state'] != 'recording' or health['reason'] or health['storage']['scan_stalled'] is not False
+            or any(not 0 <= (now-datetime.fromisoformat(health[key])).total_seconds() <= 30
+                   for key in ('at', 'last_frame_at'))):
+        raise RecorderDeferred('Depth recorder not ready')
+    epoch = [health['started_at'], health['connection_started_at'], health['errors'], health['reconnects']]
+    path = Path(config['remote_source'])/'trade-progress-v1/progress.sqlite3'
+    with closing(sqlite3.connect(cache.readonly_sqlite_uri(path), uri=True, timeout=1)) as db:
+        db.execute('PRAGMA query_only=ON')
+        rows = db.execute("""SELECT owner,account,heartbeat,error,value FROM trade_progress_scopes
+            LEFT JOIN trade_progress_meta ON key='diagnostics:'||json_array(owner,account)
+            WHERE enabled=1 ORDER BY owner,account""").fetchall()
+    scopes = hashlib.sha256(json.dumps([row[:2] for row in rows]).encode()).hexdigest()
+    if not rows or scopes != config['progress_scopes_sha256']:
+        raise RecorderDeferred('Trade recorder enrollment changed')
+    at = time.time()
+    for _, _, heartbeat, error, raw in rows:
+        data = json.loads(raw) if raw else {}
+        if (error or data.get('coverage_ready') is not True or data.get('active_positions') != 0
+                or data.get('positions_without_fresh_mark') != 0 or data.get('oldest_queued_seconds') != 0
+                or not 0 <= at-(heartbeat or 0) < 10
+                or any(not 0 <= at-(data.get(key) or 0) < age for key, age in
+                       [('observed_at', 10), ('last_successful_write', 10), ('last_snapshot_success', 45)])):
+            raise RecorderDeferred('Trade recorder not ready')
+        epoch.append([data[k] for k in ('process_started_at', 'reconnects', 'snapshot_failures',
+                                        'queue_overflow_events', 'commit_failures', 'discarded_after_write_failure')])
+    return hashlib.sha256(json.dumps(epoch).encode()).hexdigest()
 
 
 def safe_member(root, name):
@@ -195,6 +256,15 @@ def snapshot(path, scratch):
 
 def line(stream, data):
     stream.write(json.dumps(data, separators=(',', ':')).encode() + b'\n')
+
+
+def read_frame(stream, limit):
+    raw = stream.readline(limit)
+    if not raw:
+        raise StreamEnded('Missing sender frame')
+    if not raw.endswith(b'\n'):
+        raise ValueError('Invalid sender frame')
+    return json.loads(raw)
 
 
 def transfer_key(identity, plan_hash, index, name):
@@ -381,7 +451,7 @@ def receive(stream, root, files, plan, budget, ledger=None, *, identity=None, pl
     initial = len(files)
     report = time.monotonic()+60
     while True:
-        header = json.loads(stream.readline(16384))
+        header = read_frame(stream, 16384)
         if header is None:
             if stream.read(1) or len(files) == initial:
                 raise ValueError('Invalid or empty stream')
@@ -417,14 +487,14 @@ def receive(stream, root, files, plan, budget, ledger=None, *, identity=None, pl
             while remaining:
                 block = stream.read(min(remaining, MIB))
                 if not block:
-                    raise EOFError('Incomplete transfer')
+                    raise StreamEnded('Incomplete transfer')
                 output.write(block)
                 digest.update(block)
                 remaining -= len(block)
             if target.suffix in cache.SQLITE_SUFFIXES or size >= 16*MIB:
                 output.flush()
                 os.fsync(output.fileno())
-        actual, stable = json.loads(stream.readline(512))
+        actual, stable = read_frame(stream, 512)
         if (actual != digest.hexdigest() or regular(temporary, exclusive=True)[2] != size
                 or (seed and seed['key'] == key and (actual != seed['sha256'] or size != seed['size']))
                 or plan[index][1][1] and digest.hexdigest() != plan[index][1][1]):
@@ -447,7 +517,7 @@ def receive(stream, root, files, plan, budget, ledger=None, *, identity=None, pl
             report = time.monotonic()+60
 
 
-def host(config, identity, offset, *, compare=False, select=False):
+def host(config, identity, offset, *, compare=False, select=False, recovered=None):
     if not re.fullmatch('[0-9a-f]{32}', identity):
         raise ValueError('Invalid snapshot identity')
     source = cache.filesystem_path(config['remote_source'])
@@ -461,6 +531,8 @@ def host(config, identity, offset, *, compare=False, select=False):
         raise ValueError('Recorder health guard required')
     cache._IO_GUARD = RecordingGuard(8, config['recorder_status'])
     cache.io_checkpoint()
+    if recovered is not None and recorder_epoch(config) != recovered:
+        raise RecorderDeferred('Recorder changed since last healthy probe')
     prior = cache.filesystem_path(config['prior']) if config.get('prior') else None
     if prior and prior.parent != cache.filesystem_path(stage):
         raise ValueError('Historical snapshot outside staging')
@@ -473,9 +545,9 @@ def host(config, identity, offset, *, compare=False, select=False):
         data = json.dumps(plan).encode()
         if len(data) > PLAN_RESERVE:
             raise OSError('Inventory capacity')
+        cache.io_checkpoint(len(data))
         with path.open('xb') as stream:
             stream.write(data)
-        cache.io_checkpoint(len(data))
         sys.stdout.buffer.write(data)
     else:
         data = path.read_bytes()
@@ -693,16 +765,59 @@ def progress(config, identity):
                 reused_files=len(reused))
 
 
+def ssh_helper(config, arguments):
+    helper = config['stream_helper']
+    if not re.fullmatch(r'C:/[a-zA-Z0-9_./-]+', helper):
+        raise ValueError('Invalid helper path')
+    return ['ssh', '-T', *ssh_options(config), '-o', 'ForwardAgent=no', '-o', 'ClearAllForwardings=yes',
+            config['ssh_host'], '"C:/Program Files/TopSignalPython312/python.exe" -I -B '+helper+' '+arguments]
+
+
+def wait_recorders(config, deadline):
+    previous, consecutive = None, 0
+    while time.monotonic() < deadline:
+        result = subprocess.run(ssh_helper(config, '--probe-recorders'), stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, timeout=20,
+                                creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+        if result.returncode == DEFERRED and not result.stdout:
+            previous, consecutive = None, 0
+        elif not result.returncode and re.fullmatch(rb'[0-9a-f]{64}\r?\n', result.stdout):
+            epoch = result.stdout.strip().decode('ascii')
+            consecutive = consecutive+1 if epoch == previous else 1
+            previous = epoch
+            if consecutive == 3 and time.monotonic() < deadline:
+                return epoch
+        else:
+            raise RuntimeError('Recorder probe failed')
+        time.sleep(min(15, max(0, deadline-time.monotonic())))
+    raise TimeoutError('Recorder recovery wait exhausted')
+
+
 def pull(config, identity, resume=False):
+    # The receiver keeps its original exclusive lock. No task or detached
+    # watcher survives a manual stop. Only an explicit sender deferral retries.
+    remaining, recovered = WAIT_BUDGET, None
+    for attempt in range(MAX_RECOVERIES+1):
+        try:
+            return pull_once(config, identity, resume, recovered)
+        except SenderDeferred as exc:
+            if config.get('auto_resume_recorders') is not True or attempt >= MAX_RECOVERIES:
+                raise
+            resume = exc.frozen
+        print(utc(), 'Recorder health deferred transfer. Waiting for recovery', attempt+1, flush=True)
+        started = time.monotonic()
+        recovered = wait_recorders(config, started+remaining)
+        remaining -= time.monotonic()-started
+        print(utc(), 'Three healthy probes. Rechecking backup admission', identity, flush=True)
+
+
+def pull_once(config, identity, resume, recovered):
     root = Path(config['destination']).resolve(strict=True)
     if not root.is_dir():
         raise OSError('Authorized backup destination unavailable')
-    helper = config['stream_helper']
-    if not re.fullmatch(r'C:/[a-zA-Z0-9_./-]+', helper) or not re.fullmatch('[0-9a-f]{32}', identity):
-        raise ValueError('Invalid helper path or identity')
+    if not re.fullmatch('[0-9a-f]{32}', identity):
+        raise ValueError('Invalid snapshot identity')
     require_idle(config)
-    command = ['ssh', '-T', *ssh_options(config), '-o', 'ForwardAgent=no', '-o', 'ClearAllForwardings=yes',
-               config['ssh_host'], '"C:/Program Files/TopSignalPython312/python.exe" -I -B '+helper+' --send '+identity]
     stage = root/'transfers'/identity
     latest = stage/'base.json' if resume else root/'latest-verified.json'
     pointer = json.loads(latest.read_bytes()) if latest.exists() else None
@@ -713,7 +828,9 @@ def pull(config, identity, resume=False):
         suffix = (' --compare' if previous else '') if offset is None else ' --offset '+str(offset)
         if selection:
             suffix += ' --select'
-        args = command[:-1]+[command[-1]+suffix]
+        if recovered:
+            suffix += ' --recovered '+recovered
+        args = ssh_helper(config, '--send '+identity+suffix)
         return subprocess.Popen(args, stdin=subprocess.PIPE if offset is not None else subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
     used = receiver_bytes(root)
@@ -735,8 +852,11 @@ def pull(config, identity, resume=False):
             except subprocess.TimeoutExpired:
                 proc.kill()
                 raise
+            if proc.returncode == DEFERRED and not raw:
+                raise SenderDeferred(frozen=False)
             if proc.returncode or not 0 < len(raw) <= PLAN_RESERVE:
                 raise RuntimeError('Host inventory failed')
+        recovered = None
         stage.mkdir(parents=True, exist_ok=False)
         frozen.write_bytes(raw)
         (stage/'inventory.sha256').write_text(hashlib.sha256(raw).hexdigest())
@@ -774,7 +894,7 @@ def pull(config, identity, resume=False):
                 timer = threading.Timer(7200, proc.kill)
                 timer.start()
                 try:
-                    if json.loads(proc.stdout.readline(128)) != ['stream-v2', plan_hash]:
+                    if read_frame(proc.stdout, 128) != ['stream-v2', plan_hash]:
                         raise ValueError('Inventory or sender protocol changed')
                     line(proc.stdin, partial)
                     if selection:
@@ -784,8 +904,20 @@ def pull(config, identity, resume=False):
                             plan_hash=plan_hash, resume=partial, seed=seed, acknowledgements=proc.stdin)
                     if proc.wait(timeout=15):
                         raise RuntimeError('Sender failed')
+                    recovered = None
                     progress.flush()
                     os.fsync(progress.fileno())
+                except StreamEnded as exc:
+                    try:
+                        status = proc.wait(timeout=15)
+                    except BaseException:
+                        proc.kill()
+                        raise
+                    if status == DEFERRED:
+                        progress.flush()
+                        os.fsync(progress.fileno())
+                        raise SenderDeferred(frozen=True) from exc
+                    raise
                 except BaseException:
                     proc.kill()
                     raise
@@ -801,21 +933,30 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--send')
+    mode.add_argument('--probe-recorders', action='store_true')
     mode.add_argument('--progress')
     mode.add_argument('--resume')
     parser.add_argument('--offset', type=int)
+    parser.add_argument('--recovered')
     parser.add_argument('--compare', action='store_true')
     parser.add_argument('--select', action='store_true')
     args = parser.parse_args()
-    if args.send is None and (args.offset is not None or args.compare or args.select):
+    if args.send is None and (args.offset is not None or args.compare or args.select or args.recovered is not None):
         parser.error('Sender arguments require --send')
     if args.resume is not None and not re.fullmatch('[0-9a-f]{32}', args.resume):
         parser.error('Invalid resume identity')
     settings = json.loads(Path(__file__).with_name('stream-config.json').read_text(encoding='utf-8-sig'))
     if args.progress is not None:
         print(json.dumps(progress(settings, args.progress)))
-    elif args.send is not None:
-        host(settings, args.send, args.offset, compare=args.compare, select=args.select)
+    elif args.send is not None or args.probe_recorders:
+        try:
+            if args.probe_recorders:
+                cache._set_windows_priority(0x4000)
+                print(recorder_epoch(settings))
+            else:
+                host(settings, args.send, args.offset, compare=args.compare, select=args.select, recovered=args.recovered)
+        except RecorderDeferred:
+            sys.exit(DEFERRED)
     else:
         import msvcrt
         cache._set_windows_priority(0x4000)
