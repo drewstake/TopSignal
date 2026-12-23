@@ -43,6 +43,7 @@ def store(tmp_path, monkeypatch):
     monkeypatch.setattr(scopes, '_deliveries', {})
     monkeypatch.setattr(scopes, '_health', {})
     monkeypatch.setattr(archive, '_health', {})
+    monkeypatch.setattr(collector, 'sleep', lambda seconds: None)
     result = archive.Archive(OWNER)
     with result.transaction() as db:
         archive.set_state(db, 'config-contract:'+CONFIG, DEC)
@@ -136,3 +137,45 @@ def test_failed_lookup_keeps_committed_subscription_and_other_scopes_stay_pinned
     provider = Provider()  # No contract search
     collector.collect(OWNER, 101, 'scope:fixed', DEC, provider, now=NOW+timedelta(minutes=10))
     assert {row['contract_id'] for row in provider.calls} == {DEC}
+
+
+def test_history_yields_writer_and_can_resume_without_duplicate_revisions(store, monkeypatch):
+    from threading import Event
+    stop = Event()
+    start = archive.trading_day_bounds_utc(NOW.date())[0]
+    with store.transaction() as db:
+        archive.set_state(db, 'cursor:'+MAR, archive.stamp(start))
+    market = Market()
+    batches = []
+    insert = collector.put_bars
+
+    def track(db, rows, received):
+        batches.append(len(rows))
+        return insert(db, rows, received)
+
+    def interrupt(seconds):
+        # A separate zero-wait writer must be able to commit before the next batch.
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            event = dict(kind='connection', received_at=archive.stamp(NOW), contract=MAR, payload={})
+            assert pool.submit(archive.Archive(OWNER, write_timeout=0).events, [event]).result() == 1
+        stop.set()
+
+    monkeypatch.setattr(collector, 'put_bars', track)
+    monkeypatch.setattr(collector, 'sleep', interrupt)
+    collector.collect(OWNER, 101, CONFIG, DEC, market, now=NOW, allowed=lambda: not stop.is_set())
+    with store.reader() as db:
+        assert archive.get_state(db, 'cursor:'+MAR) == archive.stamp(start)
+        assert db.execute('SELECT count(*) FROM coverage WHERE stream=? AND day=?',
+                          (archive.stream_key(MAR), NOW.date().isoformat())).fetchone()[0] == 0
+        assert db.execute('SELECT count(*) FROM heads WHERE stream=? AND at<?',
+                          (archive.stream_key(MAR), '2026-12-23T23:00')).fetchone()[0] == collector.HISTORY_BATCH
+    monkeypatch.setattr(collector, 'sleep', lambda seconds: None)
+    collector.collect(OWNER, 101, CONFIG, DEC, market, now=NOW)
+    assert max(batches) == collector.HISTORY_BATCH
+    with store.reader() as db:
+        assert archive.get_state(db, 'cursor:'+MAR) == archive.stamp(start+timedelta(days=1))
+        assert db.execute('SELECT count(*) FROM revisions WHERE stream=? AND at<?',
+                          (archive.stream_key(MAR), '2026-12-23T23:00')).fetchone()[0] == 1380
+        assert db.execute('SELECT count(*) FROM heads WHERE stream=?',
+                          (archive.stream_key(MAR, 1440, 'derived_1m'),)).fetchone()[0] == 1

@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import json
 import threading
-from time import monotonic
+from time import monotonic, sleep
 
 import sqlite3
 
@@ -20,6 +20,9 @@ from .trading_day import trading_day_bounds_utc, trading_day_date
 # This background thread is not an execution caller: like the quote consumer it
 # may wait for the writer, so a brief overlap is not recorded as a lost collection.
 WRITE_TIMEOUT = 2.
+# A cold full-session insert can monopolize the WAL writer beyond the quote
+# spool retry window. Keep the usual 20-minute overlap in a single commit.
+HISTORY_BATCH = 24
 _pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='market-archive-fetch')
 _lock = threading.Lock()
 _pending = None
@@ -150,8 +153,15 @@ def collect(owner, account, config, contract, client, *, now=None, root=None, al
             raise ValueError('Unexpected truncated history; cursor retained')
         normalized = [native_bar(b, contract) for b in bars if start <= b['timestamp'] < end
                       and b['timestamp'] + MINUTE <= cutoff and not b.get('is_partial')]
-        with archive.transaction() as db:
-            put_bars(db, normalized, stamp(received))
+        for offset in range(0, len(normalized), HISTORY_BATCH):
+            if offset:
+                # Yield to waiting event writers between durable batches. An
+                # interruption replays the old cursor and deduplicates the prefix.
+                sleep(.02)
+                if not allowed():
+                    return total
+            with archive.transaction() as db:
+                put_bars(db, normalized[offset:offset+HISTORY_BATCH], stamp(received))
         if not allowed():
             # The received bars are durable. Keep the old cursor so recovery
             # retries coverage/derivation after restart without losing inputs.

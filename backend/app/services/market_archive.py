@@ -357,7 +357,7 @@ def put_bar(db, row, received):
     return ident
 
 
-def put_bars(db, rows, received):
+def put_bars(db, rows, received, *, packed=None):
     """put_bar for many rows in a constant number of SQLite calls.
 
     Each SQLite call releases the interpreter lock; when other worker threads
@@ -382,7 +382,8 @@ def put_bars(db, rows, received):
             changed.append((ident, stream, at, row))
     if changed:
         db.executemany('INSERT OR IGNORE INTO bars VALUES (?,?,?,?,?)',
-                       [(ident, stream, at, received, pack(row)) for ident, stream, at, row in changed])
+                       [(ident, stream, at, received, packed[ident] if packed is not None else pack(row))
+                        for ident, stream, at, row in changed])
         db.executemany('INSERT INTO revisions(stream,at,id,received) VALUES (?,?,?,?)',
                        [(stream, at, ident, received) for ident, stream, at, _ in changed])
         db.executemany('INSERT INTO heads VALUES (?,?,?) ON CONFLICT(stream,at) DO UPDATE SET id=excluded.id',
@@ -472,7 +473,17 @@ def plan_day(db, contract, day, now):
         for at, ident in db.execute('SELECT at,id FROM heads WHERE stream=? AND at>=? AND at<=?', (key, stamp(start), stamp(end))):
             current[frame, at] = ident
     derived_rows = [row for row in derived_rows if current.get((row['timeframe_minutes'], row['timestamp'])) != digest(row)]
-    return dict(stream=stream, day=day.isoformat(), coverage=coverage, derived=derived_rows, marker=marker)
+    # Compression and cold lookups in the content-hash index can be slow on
+    # the recording disk. Do them on the read snapshot, keeping the final
+    # coverage, derived heads and cursor in one atomic writer transaction.
+    packed = {digest(row): pack(row) for row in derived_rows}
+    if len(packed) > 24:
+        # At most 415 derived bars for a 24-hour session, below SQLite's
+        # legacy parameter limit. Never use the result to skip a write.
+        db.execute('SELECT count(*) FROM bars WHERE id IN ('+','.join('?' for _ in packed)+')',
+                   tuple(packed)).fetchone()
+    return dict(stream=stream, day=day.isoformat(), coverage=coverage, derived=derived_rows,
+                packed=packed, marker=marker)
 
 
 def apply_day(db, plan, received):
@@ -483,7 +494,7 @@ def apply_day(db, plan, received):
     coverage = dict(plan['coverage'], attempts=old.get('attempts', 0), retry_at=old.get('retry_at'))
     db.execute('INSERT INTO coverage VALUES (?,?,?) ON CONFLICT(stream,day) DO UPDATE SET payload=excluded.payload',
                (plan['stream'], plan['day'], canonical(coverage)))
-    put_bars(db, plan['derived'], received)
+    put_bars(db, plan['derived'], received, packed=plan['packed'])
     return coverage
 
 

@@ -18,6 +18,11 @@ the existing seven-day lookback, one daily catch-up window per minute plus
 the recent overlap. The process depends on the existing worker lease and
 validated account ownership. It never changes bot settings or places orders.
 
+During catch-up the collector commits up to 24 native bars at a time, releasing
+the writer for events between batches. A stopped fetch resumes at the original
+cursor and deduplicates already committed minutes. The final transaction commits
+derived bars, coverage and the new cursor together.
+
 Check `active_contract`, `collection` and `coverage` for the current delivery.
 The status report keeps prior delivery checks in `other_collection` and
 `other_coverage`. An empty expired contract stays in the historical record.
