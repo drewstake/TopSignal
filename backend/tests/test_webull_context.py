@@ -1,4 +1,5 @@
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import json
 import sqlite3
@@ -77,7 +78,8 @@ def test_archive_and_authenticated_read_are_independent_of_user_activity(tmp_pat
     archive = study.Archive(folder)
     inbox = context_feed.Inbox(OWNER)
     scanner = study.Scanner(Event(), tmp_path, tmp_path/"unused", inbox)
-    observer = study.Observer(tmp_path, tmp_path/"status", scanner, archive)
+    pool = ThreadPoolExecutor(max_workers=1)
+    observer = study.Observer(tmp_path, tmp_path/"status", scanner, archive, pool)
     inbox.push(("stocks", None, NOW, [dict(symbol="NVDA", extend_hour_last_trade_time=NOW*1000,
                                           extend_hour_last_price="112.5")]))
     try:
@@ -93,6 +95,9 @@ def test_archive_and_authenticated_read_are_independent_of_user_activity(tmp_pat
         assert "health" not in asyncio.run(terminal_context(Response(), contract=CASH, user="another"))
         assert study.view(OWNER, CONTRACT.replace("H27", "M27"), NOW+1)["status"] == "unavailable"
         assert study.view(OWNER, CONTRACT, NOW+9)["status"] == "stale"
+        monkeypatch.setattr(study, "latest", (OWNER, dict(frame, sampled=NOW-6), {}))
+        assert study.view(OWNER, CONTRACT, NOW+1)["at"] == NOW-6
+        assert study.view(OWNER, CONTRACT, NOW+2)["status"] == "stale"
         assert OWNER not in json.dumps(result, allow_nan=False)
         with pytest.raises(HTTPException):
             asyncio.run(terminal_context(Response(), contract="CON.F.US.MES.H27", user="viewer"))
@@ -101,7 +106,41 @@ def test_archive_and_authenticated_read_are_independent_of_user_activity(tmp_pat
         assert restored["options"] == frame["options"]
         assert archive.saved == 1
     finally:
+        pool.shutdown()
         archive.close()
+
+
+def test_slow_native_read_never_blocks_recorder_or_crosses_deliveries(tmp_path, monkeypatch):
+    started, release = Event(), Event()
+    calls = []
+    monkeypatch.setattr(study, "time", SimpleNamespace(time=lambda: calls[-1][1]+.2, monotonic=lambda: 1.))
+
+    def slow(contract, cutoff):
+        calls.append((contract, cutoff))
+        started.set()
+        release.wait(3)
+        return dict(mark_age=85, walls=[dict(price=21000)])
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        native = study.NativeComparison(tmp_path/"unused", pool)
+        native.reader.optional = slow
+        assert native.prices(CONTRACT, NOW) == []
+        assert started.wait(1)
+        try:
+            for offset in range(1, 21):
+                assert native.prices(CONTRACT, NOW+offset) == []
+            assert not native.pending.done() and len(calls) == 1
+        finally:
+            release.set()
+        native.pending.result(timeout=1)
+        rollover = CONTRACT.replace("H27", "M27")
+        assert native.prices(rollover, NOW+21) == []
+        native.pending.result(timeout=1)
+        assert native.prices(rollover, NOW+22) == [21000]
+        assert native.prices(rollover, NOW+26) == []
+        assert native.prices(CONTRACT, NOW+27) == []
+        native.pending.result(timeout=1)
+        assert native.prices(rollover, NOW+28) == []
 
 
 def test_restarts_preserve_first_observation_and_storage_floor(tmp_path, monkeypatch):

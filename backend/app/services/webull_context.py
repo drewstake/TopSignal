@@ -34,12 +34,13 @@ def view(owner, contract, now):
     if not active or owner != active[0]:
         return empty
     _, frame, health = active
-    if not 0 <= now-frame["at"] < 8:
+    sampled = frame["sampled"]
+    if not sampled <= frame["at"] <= now < sampled+8:
         return dict(empty, status="stale")
     current = frame["contract"]
     if not current or CONTRACT.fullmatch(current)[1] != CONTRACT.fullmatch(contract)[1]:
         return dict(empty, health=health)
-    return dict(status="active", server_time=now, contract=contract, at=frame["at"],
+    return dict(status="active", server_time=now, contract=contract, at=sampled,
                 health=health, options=frame["options"], participation=frame["participation"])
 
 
@@ -163,17 +164,59 @@ class Equities:
         return output
 
 
+class NativeComparison:
+    """At most one read in flight. A slow private SQLite reader must never pace recording."""
+    def __init__(self, path, pool):
+        self.reader = DailyWalls(path)
+        self.pool = pool
+        self.pending = None
+        self.delivery = None
+        self.next = 0
+        self.levels = []
+        self.valid_until = 0
+        self.latency_ms = None
+
+    def read(self, contract, cutoff):
+        started = time.monotonic()
+        walls = self.reader.optional(contract, cutoff)
+        return contract, cutoff, walls, round((time.monotonic()-started)*1000), time.time()
+
+    def prices(self, contract, now):
+        if self.delivery != contract:
+            self.delivery = contract
+            self.levels = []
+            self.next = 0
+        if self.pending and self.pending.done():
+            try:
+                delivery, cutoff, walls, elapsed, completed = self.pending.result()
+                if completed > now:
+                    return []
+                self.pending = None
+                self.latency_ms = elapsed
+                self.levels = []
+                if delivery == contract and walls and cutoff <= completed <= now < cutoff+15:
+                    self.valid_until = cutoff+min(15, MARK_TTL-walls["mark_age"])
+                    self.levels = [w["price"] for w in walls["walls"]]
+            except Exception:
+                self.pending = None
+                self.levels = []
+                self.latency_ms = None
+        if not self.pending and now >= self.next:
+            self.pending = self.pool.submit(self.read, contract, now)
+            self.next = now+15
+        return self.levels if now < self.valid_until else []
+
+
 class Observer:
-    def __init__(self, root, status, scanner, archive):
+    def __init__(self, root, status, scanner, archive, pool):
         self.root, self.status, self.scanner, self.archive = root, status, scanner, archive
         self.inbox = scanner.inbox
         self.owner = self.inbox.owner
         self.equities = Equities()
         self.options = ContextOptions()
         self.participation = Participation()
-        self.native = DailyWalls(store_path(self.owner, root))
-        self.nq = None
-        self.last_native = self.last = self.gaps = self.rejected = 0
+        self.native = NativeComparison(store_path(self.owner, root), pool)
+        self.last = self.gaps = self.rejected = 0
         self.contract = None
         self.connection = None
         self.missing = set()
@@ -207,11 +250,7 @@ class Observer:
         except (KeyError, TypeError, RuntimeError, ValueError):
             # A concurrent publication may change the optional model mid-read.
             qqq = []
-        if now-self.last_native >= 15:
-            self.nq = self.native.optional(self.contract, now)
-            self.last_native = now
-        fresh = self.nq and self.nq["mark_age"]+now-self.last_native <= MARK_TTL
-        return qqq, [w["price"] for w in self.nq["walls"]] if fresh else []
+        return qqq, self.native.prices(self.contract, now)
 
     def sample(self):
         connection = context_feed.connection
@@ -225,9 +264,6 @@ class Observer:
         book = future = None
         try:
             contract, future, bid, ask = recorder(self.status, self.root, self.owner, include_book=True)
-            if self.contract != contract:
-                self.nq = None
-                self.last_native = 0
             self.contract = contract
             book = dict(contract=contract, price=future.price, bid=bid, ask=ask,
                         at=future.at, received=future.received, published=future.published)
@@ -253,7 +289,7 @@ class Observer:
                      qqq_levels=qqq, nq_levels=native, gaps=self.gaps, dropped=self.inbox.dropped,
                      cuts=self.scanner.rotation.cuts, omitted=self.scanner.rotation.missing,
                      rejected=self.rejected, provider_drop=qqq_health.health.stream.get("dropped"),
-                     absent=sorted(missing), failed=self.archive.failed)
+                     absent=sorted(missing), failed=self.archive.failed, native_ms=self.native.latency_ms)
         if frame["at"] < now:
             raise ValueError("Clock regression")
         self.archive.save(frame, prints)
@@ -278,11 +314,11 @@ class Observer:
                     omitted=rotation.missing, workers=self.scanner.states.copy(), failures=dict(self.scanner.errors))
 
 
-def observe(stop, root, status, scanner):
+def observe(stop, root, status, scanner, pool):
     global latest
     folder = root/STORE/scanner.inbox.owner
     archive = Archive(folder)
-    observer = Observer(root, status, scanner, archive)
+    observer = Observer(root, status, scanner, archive, pool)
     receipt = 0
     try:
         while not stop.is_set():
@@ -333,9 +369,9 @@ async def supervise():
     scanner = Scanner(stop, root, path, context_feed.Inbox(owner))
     context_feed.active = scanner.inbox
     loop = asyncio.get_running_loop()
-    with ThreadPoolExecutor(max_workers=4, thread_name_prefix="webull-context") as pool:
+    with ThreadPoolExecutor(max_workers=5, thread_name_prefix="webull-context") as pool:
         tasks = [loop.run_in_executor(pool, scanner.run, role) for role in ("listings", "options", "equities")]
-        worker = asyncio.gather(loop.run_in_executor(pool, observe, stop, root, status, scanner), *tasks)
+        worker = asyncio.gather(loop.run_in_executor(pool, observe, stop, root, status, scanner, pool), *tasks)
         try:
             await asyncio.shield(worker)
         finally:
