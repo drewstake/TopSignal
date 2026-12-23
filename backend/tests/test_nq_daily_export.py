@@ -116,6 +116,16 @@ def test_disconnect_retries_after_cooldown(setup, monkeypatch):
     assert export.main(None, None) == 0 and counts(path) == 2
 
 
+def test_interrupted_worker_cannot_overlap_and_resumes_after_delay(setup, monkeypatch):
+    path, _ = setup
+    assert export.claim(path, NOW)
+    monkeypatch.setattr(export, "time", lambda: NOW + 299)
+    assert export.main(None, None) == 2 and counts(path) == 1
+    monkeypatch.setattr(export, "time", lambda: NOW + 300)
+    assert export.main(None, None) == 0 and counts(path) == 2
+    assert not export.claim(path, NOW + 601)
+
+
 def test_operator_import_wins_during_fetch(setup, monkeypatch):
     path, _ = setup
     manual = csv().replace(b",4,", b",7,")

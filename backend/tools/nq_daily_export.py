@@ -12,7 +12,7 @@ import requests
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app.services import nasdaq_gex_store as store
-from app.services.nasdaq_gex_daily import INTERVAL
+from app.services.nasdaq_gex_daily import INTERVAL, RETRY
 from app.services.nasdaq_gex_import import CHART, MAX_BYTES, MAX_ROWS, VENDOR, parse_chain
 from app.services.nasdaq_gex_model import MAX_AGE
 from app.services.qqq_collector import recorder
@@ -36,6 +36,10 @@ def binding(root, status):
     return store.store_path(owner, root), "NQ" + match[1]
 
 
+class InterruptedCheckPending(Exception):
+    """Another worker may still own this attempt. Check again after the retry delay."""
+
+
 def claim(path, now):
     """Persist pacing across service restarts without holding a lock during HTTP."""
     if not path.is_file():
@@ -46,9 +50,15 @@ def claim(path, now):
             return None
         db.execute("CREATE TABLE IF NOT EXISTS daily_refresh (slot INTEGER PRIMARY KEY CHECK(slot=1), "
                    "attempt REAL NOT NULL, state TEXT NOT NULL)")
-        last = db.execute("SELECT attempt FROM daily_refresh WHERE slot=1").fetchone()
-        if last and now - last[0] < INTERVAL:
-            return None
+        last = db.execute("SELECT attempt, state FROM daily_refresh WHERE slot=1").fetchone()
+        if last:
+            # An interrupted worker cannot finish after the 90-second hard deadline.
+            # Keep successful and rejected requests on the normal hourly cooldown.
+            if last[1] == "checking":
+                if now - last[0] < RETRY:
+                    raise InterruptedCheckPending
+            elif now - last[0] < INTERVAL:
+                return None
         db.execute("INSERT OR REPLACE INTO daily_refresh VALUES (1, ?, 'checking')", (now,))
         return previous[:2]
 
@@ -147,7 +157,10 @@ def main(root, status):
     except (ValueError, KeyError, OSError, TypeError):
         return 2
     started = time()
-    previous = claim(path, started)
+    try:
+        previous = claim(path, started)
+    except InterruptedCheckPending:
+        return 2
     if not previous:
         return 0
     state = "failed"

@@ -12,6 +12,8 @@ from .probabilistic_shadow import cache_root
 
 logger = logging.getLogger(__name__)
 INTERVAL = 3600
+RETRY = 300
+STARTUP_DELAY = 120
 
 
 def _environment():
@@ -53,7 +55,8 @@ async def refresh_daily():
         return
     stop = Event()
     try:
-        await asyncio.sleep(45)
+        # Leave startup and the recorder observation intervals clear of browser work.
+        await asyncio.sleep(STARTUP_DELAY)
         while True:
             try:
                 state = await asyncio.to_thread(_worker, Path(raw), stop)
@@ -62,6 +65,6 @@ async def refresh_daily():
             except Exception as exc:
                 logger.warning("nq_daily_export_unavailable", extra={"error_type": type(exc).__name__})
                 state = "failed"
-            await asyncio.sleep(300 if state == "deferred" else INTERVAL)
+            await asyncio.sleep(RETRY if state == "deferred" else INTERVAL)
     finally:
         stop.set()
