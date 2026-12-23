@@ -431,7 +431,7 @@ class StudyStarting(ValueError):
     """A scoped study with raw data still needs a fresh processing heartbeat."""
 
 
-def study_freshness(configs):
+def study_freshness(configs, *, processed_after=None):
     url = "http://127.0.0.1:8000/api/recording/health"
     with urlopen(Request(url, headers=local_headers()), timeout=15) as response:
         studies = json.load(response).get("independent_studies", [])
@@ -442,6 +442,15 @@ def study_freshness(configs):
         raise ValueError("Independent study freshness unavailable or stalled")
     if any(not s.get("helper_fresh") or s["state"] == "waiting_for_progress" for s in studies):
         raise StudyStarting("Independent study has not published fresh progress")
+    if processed_after is not None:
+        for study in studies:
+            if study["state"] == "scheduled_closure":
+                continue
+            processed = datetime.fromisoformat(study.get("last_processed_at") or "")
+            if processed.utcoffset() is None or processed > datetime.now(timezone.utc):
+                raise ValueError("Invalid independent study progress timestamp")
+            if processed <= processed_after:
+                raise StudyStarting("Waiting for newly processed study data after startup")
     return studies
 
 
@@ -569,6 +578,9 @@ def check_independent_recording(before: dict, after: dict) -> None:
 def recording_startup(config, configs, accounts, baseline):
     """Require active captures and a fresh study before starting the two timed intervals."""
     started = time.monotonic()
+    # Reconnection can publish a listening heartbeat with the last pre-stop
+    # observation. Require committed market progress during this startup.
+    processed_after = datetime.now(timezone.utc)
     prior = baseline
     seen = {}
     history = []
@@ -588,7 +600,7 @@ def recording_startup(config, configs, accounts, baseline):
             check_recording({key: seen.get(key, row)}, {key: row})
             seen[key] = row
         try:
-            study_freshness(configs)
+            study_freshness(configs, processed_after=processed_after)
             fresh = True
         except StudyStarting:
             fresh = False

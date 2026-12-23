@@ -428,6 +428,27 @@ class ReleaseTests(unittest.TestCase):
                     host.study_freshness({"1": {"account_id": "100"}})
                 self.assertNotIsInstance(error.exception, host.StudyStarting)
 
+    def test_startup_requires_committed_progress_after_reconnect(self):
+        sample = dict(account=100, config=1, contract_id="MNQ", last_raw_at="now",
+                      state="processing", helper_fresh=True)
+        configs = {"1": {"account_id": "100"}}
+        start = host.datetime.fromisoformat("2025-01-07T16:00:00+00:00")
+        with patch.object(host, "local_headers", return_value={}), patch.object(host, "urlopen"), \
+                patch.object(host.json, "load", return_value={"independent_studies": [sample]}):
+            for previous in ("2025-01-07T15:59:59+00:00", start.isoformat()):
+                sample["last_processed_at"] = previous
+                with self.assertRaises(host.StudyStarting):
+                    host.study_freshness(configs, processed_after=start)
+            for invalid in ("", "2025-01-07T16:00:01", "2999-01-07T16:00:01+00:00"):
+                sample["last_processed_at"] = invalid
+                with self.assertRaises(ValueError) as error:
+                    host.study_freshness(configs, processed_after=start)
+                self.assertNotIsInstance(error.exception, host.StudyStarting)
+            sample["last_processed_at"] = "2025-01-07T16:00:01+00:00"
+            self.assertEqual(host.study_freshness(configs, processed_after=start), [sample])
+            sample.update(state="scheduled_closure", last_processed_at=None)
+            self.assertEqual(host.study_freshness(configs, processed_after=start), [sample])
+
     def test_stopped_bots_still_require_independent_recording(self):
         self.bundle.mkdir(exist_ok=True)
         (self.bundle / "host.json").write_text(json.dumps({"runtime_root": str(self.root)}))

@@ -221,7 +221,10 @@ diagnosis and separately reviewed transitions.
   drops, capture restarts or durability regression fail verification. The API's
   local-device authentication is required for the recording check.
   Active bots get up to 90 seconds for initial capture registration and a fresh
-  independent study heartbeat before the three required observations. During
+  independent study heartbeat before the three required observations. In an
+  open session each processing study must also report a newly committed market
+  timestamp after startup monitoring begins. A reconnect can initially report
+  the last timestamp from before the stop. During
   startup the release checks independent continuity and tracks every registered
   application capture. The receipt includes the startup observations separately.
   Any loss, restart, regression, wrong scope or timeout fails the switch.
