@@ -364,6 +364,8 @@ async def app_lifespan(_: FastAPI):
     )
     from .services.nasdaq_gex_store import record_marks
     gex_marks_task = asyncio.create_task(record_marks(), name="gex-recorded-mnq-marks")
+    from .services.nasdaq_gex_daily import refresh_daily
+    gex_daily_task = asyncio.create_task(refresh_daily(), name="gex-daily-export")
     from .services.qqq_collector import collector as qqq_collector
     qqq_task = asyncio.create_task(qqq_collector.run(), name="qqq-options-levels")
     from .services.qqq_history import observer
@@ -413,13 +415,14 @@ async def app_lifespan(_: FastAPI):
             short_prints_task.cancel()
             terminal_depth_task.cancel()
             gex_marks_task.cancel()
+            gex_daily_task.cancel()
             qqq_task.cancel()
             options_task.cancel()
             tape_task.cancel()
             option_tape_task.cancel()
             context_task.cancel()
             for task in (cleanup_task, loop_monitor_task, blocked_replay_task, short_prints_task, terminal_depth_task,
-                         gex_marks_task, qqq_task, options_task, tape_task, option_tape_task, context_task):
+                         gex_marks_task, gex_daily_task, qqq_task, options_task, tape_task, option_tape_task, context_task):
                 try:
                     await task
                 except asyncio.CancelledError:

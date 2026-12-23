@@ -76,12 +76,24 @@ def preview(path, chain):
             "sample":chain["rows"][:3], "existing":existing, "revisions":revisions}
 
 
-def save(path, chain, raw, *, clock=time):
+def latest_daily(db):
+    return db.execute("SELECT id, trade_date, source FROM snapshots WHERE kind='daily' "
+                      "ORDER BY trade_date DESC, CASE stage WHEN 'final' THEN 2 WHEN 'preliminary' THEN 1 "
+                      "ELSE 0 END DESC, coalesce(published, received) DESC, received DESC, id DESC LIMIT 1").fetchone()
+
+
+def save(path, chain, raw, *, clock=time, previous_daily=None):
     blob = zlib.compress(json.dumps(chain, separators=(",", ":"), allow_nan=False).encode(), 3)
     with writer(path) as db:
         old = db.execute("SELECT received FROM snapshots WHERE id=?", (chain["id"],)).fetchone()
         if old:
             return dict(id=chain["id"], duplicate=True, received=old[0])
+        if previous_daily is not None:
+            # A manual import may have won while the daily export was downloading.
+            latest = latest_daily(db)
+            if (not latest or latest[0] != previous_daily or chain["kind"] != "daily"
+                    or chain["trade_date"] <= latest[1]):
+                raise ValueError("Daily revision changed or is not newer")
         count = db.execute("SELECT count(*) FROM snapshots WHERE trade_date=? AND kind=?",
                            (chain["trade_date"], chain["kind"])).fetchone()[0]
         if count >= (1440 if chain["kind"] == "quotes" else 24):
