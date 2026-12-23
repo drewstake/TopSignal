@@ -6,6 +6,7 @@ import math
 from pathlib import Path
 import json
 import sqlite3
+import threading
 import zlib
 
 import pytest
@@ -458,6 +459,142 @@ def test_prepaid_reads_bound_every_byte_without_rounding_each_marker(tmp_path):
     put(health, b'{}')
     with pytest.raises(RuntimeError, match='deferred'):
         guard.check(1)
+
+
+def test_only_measured_work_reduces_pacing_and_never_banks_slow_reads(tmp_path, monkeypatch):
+    clock = [0.]
+    def advance(seconds):
+        clock[0] += seconds
+    health = put(tmp_path/'health', json.dumps(dict(at=tool.utc(), state='recording',
+                 storage=dict(scan_stalled=False, scan_error=None, blocked_reason=None))).encode())
+    guard = tool.RecordingGuard(8, health, clock=lambda: clock[0], sleep=advance)
+    monkeypatch.setattr(tool.cache, '_IO_GUARD', guard)
+    with tool.measured_reads():
+        advance(.05)
+        tool.cache.io_checkpoint(tool.MIB)
+        assert clock[0] == pytest.approx(.125, abs=1e-6)
+        advance(.5)
+        tool.cache.io_checkpoint(tool.MIB)
+        assert clock[0] == pytest.approx(.625, abs=1e-6)
+        tool.cache.io_checkpoint(tool.MIB)
+        assert clock[0] == pytest.approx(.75, abs=1e-6)
+    advance(60)
+    tool.read_block(BytesIO(b'a'*tool.MIB), tool.MIB)
+    assert clock[0] == pytest.approx(60.875, abs=1e-6)
+    # All elapsed time from an idle socket is excluded, even for prepaid reads.
+    total, started = 0, clock[0]
+    for size in [100, 300000, 700, 450000, 200000]*12:
+        with tool.measured_reads():
+            advance(.003)
+            tool.cache.io_checkpoint(size)
+        total += size
+        assert total <= (clock[0]-started)*guard.rate + 1
+    with tool.measured_reads(), pytest.raises(tool.RecorderDeferred):
+        put(health, b'{}')
+        advance(3)
+        tool.cache.io_checkpoint(tool.MIB)
+    assert guard.read_started is None
+
+
+def test_depth_batch_boundaries_disconnect_and_per_file_resume(tmp_path):
+    class Writes(BytesIO):
+        def __init__(self):
+            super().__init__()
+            self.sizes = []
+
+        def write(self, data):
+            self.sizes.append(len(data))
+            return super().write(data)
+
+    source, target = tmp_path/'source', tmp_path/'target'
+    target.mkdir()
+    for index in range(12):
+        sealed(source, f'day{index:02d}')
+    plan = tool.inventory(source)
+    buf = Writes()
+    tool.send(source, tmp_path, plan, 0, buf)
+    raw = buf.getvalue()
+    assert len(buf.sizes) == 3 and raw.endswith(b'null\n')
+    assert max(buf.sizes) <= tool.MIB
+    cut = raw.index(b'\nrecording', buf.sizes[0])+4
+    files = {}
+    with pytest.raises(tool.StreamEnded):
+        tool.receive(BytesIO(raw[:cut]), target, files, plan, 100000)
+    assert len(files) == 16
+    key = tool.transfer_key(None, None, 16, plan[16][0])
+    partial = tool.checkpoint(target, key)
+    assert partial['offset'] == 3
+    tail = BytesIO()
+    tool.send(source, tmp_path, plan, 16, tail, resume=partial)
+    tool.receive(BytesIO(tail.getvalue()), target, files, plan, 100000, resume=partial)
+    assert list(files) == [name for name, _ in plan]
+    for name, record in files.items():
+        assert tool.cache.checksum(source/name) == tool.cache.checksum(target/name) == record['sha256']
+
+
+def test_depth_batch_health_limit_short_write_and_database_boundary(monkeypatch):
+    raw, name = BytesIO(), tool.DEPTH+'/day/00000000.ndjson.gz'
+    batch = tool.DepthBatch(raw)
+    batch.begin(name).write(b'a'*tool.MIB)
+    batch.write(b'b')
+    assert raw.tell() == tool.MIB
+    assert batch.begin('archive.sqlite3') is raw and raw.tell() == tool.MIB+1
+    batch.begin(name).write(b'c')
+    def defer():
+        raise tool.RecorderDeferred('deferred')
+    with monkeypatch.context() as patch:
+        patch.setattr(tool.cache, 'io_checkpoint', defer)
+        with pytest.raises(tool.RecorderDeferred):
+            batch.flush()
+    assert raw.tell() == tool.MIB+1
+    monkeypatch.setattr(raw, 'write', lambda data: len(data)-1)
+    with pytest.raises(OSError, match='Incomplete depth batch'):
+        batch.flush()
+
+
+def test_parallel_checks_cover_all_groups_and_both_copies(tmp_path, monkeypatch):
+    root = tmp_path/'backup'
+    files = {}
+    for n in range(136):
+        path = put(root/f'{n}.bin', bytes([n])*1024)
+        files[path.name] = dict(bytes=1024, sha256=tool.cache.checksum(path), sqlite=False, reused=True)
+    manifest = put(root/'backup-manifest.json', json.dumps(dict(files=files)).encode())
+    pin = tool.cache.checksum(manifest)
+    original = tool.hashlib.file_digest
+    pair = threading.Barrier(2, timeout=5)
+    threads = set()
+    def observe(stream, algorithm):
+        if Path(stream.name).name in ('0.bin', '32.bin'):
+            threads.add(threading.get_ident())
+            pair.wait()
+        return original(stream, algorithm)
+    with monkeypatch.context() as patch:
+        patch.setattr(tool.hashlib, 'file_digest', observe)
+        assert tool.verify_streamed_tree(root, pin)['files'] == files
+    assert len(threads) == 2
+    with pytest.raises(ValueError, match='manifest changed'):
+        tool.verify_streamed_tree(root, 'f'*64)
+    for index in (34, 135):
+        item = root/f'{index}.bin'
+        old = item.read_bytes()
+        put(item, b'x'*len(old))
+        with pytest.raises(ValueError, match='checksum mismatch'):
+            tool.verify_restored_content(root, streamed_manifest_sha256=pin)
+        put(item, old)
+    files['../outside'] = files.pop('0.bin')
+    put(tmp_path/'outside', (root/'0.bin').read_bytes())
+    put(manifest, json.dumps(dict(files=files)).encode())
+    with pytest.raises(ValueError, match='Invalid backup member'):
+        tool.verify_streamed_tree(root, tool.cache.checksum(manifest))
+
+
+@pytest.mark.parametrize('marked', [True, False])
+def test_parallel_verifier_fails_closed_on_invalid_sqlite_with_matching_hash(tmp_path, marked):
+    path = put(tmp_path/'data.sqlite3', b'not a database')
+    record = dict(bytes=path.stat().st_size, sha256=tool.cache.checksum(path), sqlite=marked)
+    manifest = put(tmp_path/'backup-manifest.json', json.dumps(dict(files={path.name: record})).encode())
+    with pytest.raises(sqlite3.DatabaseError):
+        tool.verify_streamed_tree(tmp_path, tool.cache.checksum(manifest))
 
 
 def test_incremental_link_pairs_and_revalidate_both_copies(tmp_path, monkeypatch):

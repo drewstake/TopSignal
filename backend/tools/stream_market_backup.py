@@ -25,7 +25,7 @@ from uuid import uuid4
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import backup_market_cache as cache
 from backup_io import BackupIO
-from check_market_archive_restore import verify_restored_content
+from check_market_archive_restore import verify_restored_content, verify_streamed_tree
 from run_market_archive_backup import atomic_json, publish, remote, ssh_options, utc
 
 MIB = 1024**2
@@ -58,13 +58,40 @@ class RecordingGuard(BackupIO):
     # Reserve at most one MiB in advance. A 1 KiB marker used to incur a
     # full 15.6 ms Windows timer tick on each read. Never bank idle time.
     remaining = 0
+    read_started = None
+    read_seconds = 0
+    last_read = None
+
+    @contextmanager
+    def measuring_reads(self):
+        # Only time synchronous reads or SQLite backup steps. Never count
+        # SSH backpressure, idle time, or our own pacing sleeps as disk work.
+        if self.read_started is not None:
+            raise RuntimeError('Nested backup read')
+        self.read_started = self.clock()
+        if self.last_read is not None and self.rate and self.read_started-self.last_read >= MIB/self.rate:
+            self.read_seconds = 0
+        try:
+            yield
+        finally:
+            self.last_read = self.clock()
+            self.read_started = None
 
     def check(self, size=0):
-        inspect = self.clock() >= self.next_check
+        now = self.clock()
+        previous_check = self.next_check
+        if size and self.read_started is not None:
+            self.read_seconds += max(0, now-self.read_started)
         charge = max(0, size-self.remaining)
         if 0 < charge < MIB:
             charge = MIB
         self.remaining += charge-size
+        if charge:
+            # A slow disk can satisfy at most the current reservation. No
+            # elapsed time carries into a second block or the next transfer.
+            if self.read_started is not None:
+                charge -= min(charge, MIB, int(self.read_seconds*self.rate))
+            self.read_seconds = 0
         try:
             super().check(charge)  # Check health even when using a prepaid block.
         except RuntimeError as exc:
@@ -73,12 +100,33 @@ class RecordingGuard(BackupIO):
             if str(exc) != 'Backup deferred: recorder health is unavailable, stale or under pressure':
                 raise
             raise RecorderDeferred(str(exc)) from exc
-        if inspect:
+        inspected = self.next_check != previous_check
+        if inspected:
             health = json.loads(self.status_path.read_bytes())
             storage = health['storage']
             if storage['scan_stalled'] or storage['blocked_reason'] or storage['scan_error']:
                 raise RecorderDeferred('Backup deferred by recorder storage health')
+        if self.read_started is not None:
+            self.read_started = self.clock()
+        if inspected:
             return health
+
+
+@contextmanager
+def measured_reads():
+    guard = cache._IO_GUARD
+    if isinstance(guard, RecordingGuard):
+        with guard.measuring_reads():
+            yield
+    else:
+        yield
+
+
+def read_block(stream, length):
+    with measured_reads():
+        block = stream.read(length)
+        cache.io_checkpoint(len(block))
+    return block
 
 
 def recorder_epoch(config):
@@ -225,8 +273,9 @@ def depth_receipt(path):
     marker = path.with_name(path.name.split('.')[0]+'.segment.json')
     if marker.stat().st_size > MIB:
         raise ValueError('Oversized depth receipt')
-    raw = marker.read_bytes()
-    cache.io_checkpoint(len(raw))
+    with measured_reads():
+        raw = marker.read_bytes()
+        cache.io_checkpoint(len(raw))
     receipt = json.loads(raw)
     if (receipt.get('schema') != 'mnq-depth-segment-v1'
             or receipt.get('file') != marker.name.removesuffix('.segment.json')+'.ndjson.gz'
@@ -248,7 +297,9 @@ def snapshot(path, scratch):
             if shutil.disk_usage(scratch).free < FLOOR + 2*size:
                 raise OSError('SQLite scratch capacity')
             with closing(sqlite3.connect(copy)) as dest:
-                cache.backup_sqlite(src, dest, timeout_seconds=cache.snapshot_deadline(size))
+                cache.io_checkpoint()  # Opening a live database can require a lengthy WAL read.
+                with measured_reads():
+                    cache.backup_sqlite(src, dest, timeout_seconds=cache.snapshot_deadline(size))
                 if dest.execute('PRAGMA journal_mode=DELETE').fetchone()[0] != 'delete':
                     raise ValueError('Could not seal SQLite snapshot')
         yield copy
@@ -292,10 +343,9 @@ def partial_path(root, key, seed):
 def prefix_hash(stream, length):
     digest = hashlib.sha256()
     while length:
-        block = stream.read(min(length, MIB))
+        block = read_block(stream, min(length, MIB))
         if not block:
             raise EOFError('Short checkpoint prefix')
-        cache.io_checkpoint(len(block))
         digest.update(block)
         length -= len(block)
     return digest
@@ -361,6 +411,40 @@ def transfer_source(path, scratch, key, resume, seed):
     receipt.unlink()
 
 
+class DepthBatch:
+    """Coalesce stream-v2 writes without combining file identities or hashes."""
+
+    def __init__(self, output):
+        self.output = output
+        self.pending = bytearray()
+        self.members = 0
+
+    def begin(self, name):
+        depth = name.startswith(DEPTH+'/')
+        if not depth or self.members >= 16:
+            self.flush()
+        if not depth:
+            return self.output
+        self.members += 1
+        return self
+
+    def write(self, data):
+        if len(self.pending)+len(data) > MIB:
+            self.flush()
+            self.members = 1
+        if len(data) > MIB:
+            raise ValueError('Oversized depth write')
+        self.pending.extend(data)
+
+    def flush(self):
+        if self.pending:
+            cache.io_checkpoint()
+            if self.output.write(self.pending) != len(self.pending):
+                raise OSError('Incomplete depth batch write')
+            self.pending.clear()
+        self.members = 0
+
+
 def send(source, scratch, plan, start, out, prior=None, *, identity=None, plan_hash=None,
          resume=None, seed=None, acknowledgements=None):
     # A separate bounded SSH call continues at the next complete member.
@@ -368,10 +452,12 @@ def send(source, scratch, plan, start, out, prior=None, *, identity=None, plan_h
         raise ValueError('Invalid snapshot offset')
     deadline = time.monotonic() + 1800
     buffered_marker = None
+    batch = DepthBatch(out)
     for index in range(start, len(plan)):
         if index > start and time.monotonic() >= deadline:
             break
         name, (_, expected, origin, *_) = plan[index]
+        out = batch.begin(name)
         key = transfer_key(identity, plan_hash, index, name)
         partial = resume if index == start else None
         offset = partial['offset'] if partial else 0
@@ -422,10 +508,9 @@ def send(source, scratch, plan, start, out, prior=None, *, identity=None, plan_h
                 line(out, [index, name, size, offset])
                 remaining = size-offset
                 while remaining:
-                    block = stream.read(min(remaining, MIB))
+                    block = read_block(stream, min(remaining, MIB))
                     if not block:
                         raise EOFError('Source truncated')
-                    cache.io_checkpoint(len(block))
                     if not fast:
                         digest.update(block)
                     out.write(block)
@@ -441,7 +526,8 @@ def send(source, scratch, plan, start, out, prior=None, *, identity=None, plan_h
                 out.flush()
                 if acknowledgements.readline(256) != (key+' '+actual+'\n').encode():
                     raise EOFError('Database acknowledgement missing')
-    line(out, None)
+    batch.flush()
+    line(batch.output, None)
 
 
 def receive(stream, root, files, plan, budget, ledger=None, *, identity=None, plan_hash=None,
@@ -653,7 +739,7 @@ def link_member(source, target, name):
 def restore_check(source, output, previous=None):
     """Restore sealed files only. Never hard-link a backup to its restore."""
     checksum = cache.checksum(source/'backup-manifest.json')
-    manifest = cache.verify(source)
+    manifest = verify_streamed_tree(source, checksum)
     output.mkdir(parents=True, exist_ok=False)
     source, target = cache.filesystem_path(source), cache.filesystem_path(output)
     for name, record in manifest['files'].items():
@@ -670,7 +756,7 @@ def restore_check(source, output, previous=None):
     shutil.copyfile(source/'backup-manifest.json', target/'backup-manifest.json')
     if cache.checksum(target/'backup-manifest.json') != checksum:
         raise ValueError('Restore manifest changed')
-    return verify_restored_content(output)
+    return verify_restored_content(output, streamed_manifest_sha256=checksum)
 
 
 def finish(config, identity, files, previous=None):
@@ -691,13 +777,16 @@ def finish(config, identity, files, previous=None):
         atomic_json(manifest, dict(created_at=utc(), source=config['remote_source'], files=files,
                     prior_manifest_sha256=config.get('prior_manifest_sha256'),
                     depth_snapshot=dict(sealed_segments=sealed, active_partials_excluded=True)))
+    pin = cache.checksum(manifest)
     print(utc(), 'Verifying and restoring', flush=True)
     restored = restore_check(dest, root/'restore-checks'/(identity+'-'+uuid4().hex[:8]), previous)
     if not restored['verified']:
         raise ValueError('Restore failed')
+    if cache.checksum(manifest) != pin or cache.checksum(Path(restored['restored_to'])/manifest.name) != pin:
+        raise ValueError('Manifest changed before publication')
     result = dict(schema=1, status='verified', destination=str(dest), last_verified_at=utc(),
                   last_restore_at=utc(), restore=restored, verified_files=len(files),
-                  manifest_sha256=cache.checksum(manifest),
+                  manifest_sha256=pin,
                   incremental_from=previous['identity'] if previous else None,
                   reused_files=sum(bool(v.get('reused')) for v in files.values()),
                   transferred_bytes=sum(v['bytes'] for v in files.values() if not v.get('reused')),

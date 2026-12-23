@@ -4,14 +4,18 @@ Stdlib only: this never loads application credentials, connects to a provider or
 starts a bot. Retain the restored evidence and receipt; no automatic deletion.
 """
 import argparse
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import hashlib
+from itertools import islice
 import json
 from pathlib import Path
 import sqlite3
+from threading import Lock
 import zlib
 
-from backup_market_cache import backup, verify
+from backup_market_cache import SQLITE_SUFFIXES, backup, checksum, filesystem_path, verify, verify_sqlite
 
 
 def digest(value):
@@ -24,9 +28,53 @@ def restore_check(source, output):
     return verify_restored_content(output)
 
 
-def verify_restored_content(output):
+def verify_streamed_tree(root, manifest_sha256):
+    """Deep verification of one complete, local stream snapshot, including reused files."""
+    root = filesystem_path(root).resolve(strict=True)
+    path = root/'backup-manifest.json'
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != manifest_sha256:
+        raise ValueError('Streamed manifest changed')
+    manifest = json.loads(raw)
+    del raw
+    sqlite_lock = Lock()
+
+    def check_group(group):
+        for name, expected in group:
+            member = (root/name).resolve(strict=True)
+            if not member.is_relative_to(root) or not member.is_file():
+                raise ValueError('Invalid backup member')
+            with member.open('rb') as stream:
+                digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+            if digest != expected['sha256'] or member.stat().st_size != expected['bytes']:
+                raise ValueError('Backup checksum mismatch: '+name)
+            if expected['sqlite'] or member.suffix in SQLITE_SUFFIXES:
+                # Never double-book the scratch volume reserve or SQLite cache.
+                with sqlite_lock:
+                    verify_sqlite(member, expected['sha256'])
+
+    # Keep only four groups in flight, even for hundreds of thousands of
+    # small recordings. Propagate every failure before copying or publishing.
+    entries = iter(manifest['files'].items())
+    pending = deque()
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix='restore') as pool:
+        while group := tuple(islice(entries, 32)):
+            pending.append(pool.submit(check_group, group))
+            if len(pending) == 4:
+                pending.popleft().result()
+        for job in pending:
+            job.result()
+    if checksum(path) != manifest_sha256:
+        raise ValueError('Streamed manifest changed during verification')
+    return manifest
+
+
+def verify_restored_content(output, *, streamed_manifest_sha256=None):
     """Check immutable restored files and the original decision dependencies."""
-    verify(output)
+    if streamed_manifest_sha256 is None:
+        verify(output)
+    else:
+        verify_streamed_tree(output, streamed_manifest_sha256)
     samples = []
     for path in sorted(output.glob('market-archive/v1/*/archive.sqlite3')):
         with closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True)) as db:

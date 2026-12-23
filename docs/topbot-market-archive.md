@@ -336,6 +336,20 @@ deadline and normally end between members after 30 minutes. The sender prepays
 up to 1 MiB of reads so tiny files share one pacing interval. It checks
 recorder health even when using those prepaid bytes.
 
+The streaming helper counts synchronous read time and SQLite backup steps
+toward the current 8 MiB/s reservation. Excess time expires at the next
+charge. Time waiting on SSH earns no credit. Consecutive depth files share
+bounded writes of up to 1 MiB and 16 members. Stream-v2 framing, individual
+hashes, ledger flushes, durable database acknowledgements and partial-file
+keys are unchanged. Flush any pending batch before a database or end of stream.
+
+On the receiving PC, two low-priority threads check local files in groups
+of 32, with at most four groups outstanding. The full backup must pass before
+the isolated restore starts. The restore gets a separate complete check,
+including reused files. SQLite integrity checks take turns to preserve the
+scratch reserve. Both manifests must match the original digest through
+publication. Original archived decision inputs and models are still required.
+
 For automatic recovery of an authorized run, set `auto_resume_recorders` to
 JSON `true` on the receiver. Pin `progress_scopes_sha256` on the sender after
 reviewing all enabled trade recorders. Hash the UTF-8 bytes of Python's
