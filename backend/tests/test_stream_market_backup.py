@@ -142,7 +142,7 @@ def test_reject_escape(tmp_path, name):
         tool.safe_member(tmp_path, name)
 
 
-def test_resume_only_complete_members(tmp_path):
+def test_resume_at_first_missing_byte(tmp_path):
     source, target = tmp_path/'source', tmp_path/'receiver'
     target.mkdir()
     put(source/'a')
@@ -155,9 +155,35 @@ def test_resume_only_complete_members(tmp_path):
     files = tool.completed(ledger, plan, target)
     assert list(files) == ['a'] and not (target/'b').exists()
     assert list(tmp_path.glob('*.partial'))
-    tool.receive(stream(source, tmp_path, plan, start=1), target, files, plan, 1000)
+    saved = tool.checkpoint(target, tool.transfer_key(None, None, 1, 'b'))
+    assert saved['offset'] == len(b'data ')
+    resumed = BytesIO()
+    tool.send(source, tmp_path, plan, 1, resumed, resume=saved)
+    assert b'data before disconnect' not in resumed.getvalue()
+    resumed.seek(0)
+    tool.receive(resumed, target, files, plan, 1000, resume=saved)
     assert list(files) == ['a', 'b']
     assert (source/'b').read_bytes() == (target/'b').read_bytes()
+
+
+def test_progress_separates_partial_and_complete_bytes_without_network(tmp_path, monkeypatch):
+    identity = 'c'*32
+    stage = tmp_path/'transfers'/identity
+    target = tmp_path/'backups'/identity
+    raw = json.dumps([['a', [3, None, 'live']], ['b', [9, None, 'live']]]).encode()
+    digest = sha256(raw).hexdigest()
+    put(stage/'inventory.json', raw)
+    put(stage/'inventory.sha256', digest.encode())
+    put(stage/'base.json', b'null')
+    put(stage/'completed.ndjson', b'["a", {"bytes":3}]\n')
+    put(target/'a', b'abc')
+    key = tool.transfer_key(identity, digest, 1, 'b')
+    put(tool.partial_path(target, key, None), b'part')
+    put(target.parent/'unrelated.partial', b'junk')
+    monkeypatch.setattr(tool, 'remote', lambda *args, **kwargs: pytest.fail('unexpected network request'))
+    assert tool.progress(dict(destination=tmp_path), identity) == dict(
+        completed_files=1, completed_bytes=3, partial_bytes=4, saved_bytes=7,
+        estimated_transfer_bytes=12, reused_files=0)
 
 
 def test_reject_corrupt_depth_and_transport_or_oversize(tmp_path):
@@ -210,8 +236,9 @@ def test_bounded_ssh_chunks_resume_then_reject_failed_restore(tmp_path, monkeypa
                 return
             offset = int(command[-1].split()[-1])
             calls.append(offset)
+            self.stdin = BytesIO()
             self.stdout = BytesIO()
-            tool.line(self.stdout, sha256(raw).hexdigest())
+            tool.line(self.stdout, ['stream-v2', sha256(raw).hexdigest()])
             tool.send(source, tmp_path, plan[:offset+5], offset, self.stdout)
             self.stdout.seek(0)
 
@@ -322,3 +349,135 @@ def test_incremental_link_pairs_and_revalidate_both_copies(tmp_path, monkeypatch
     with pytest.raises(ValueError, match='checksum mismatch'):
         run('d'*32, prior)
     assert len(publications) == 2
+
+
+def test_database_retry_uses_retained_snapshot_even_if_live_data_changes(tmp_path):
+    source, target = tmp_path/'live', tmp_path/'receiver'
+    target.mkdir()
+    db = database(source/'progress.sqlite3')
+    plan = tool.inventory(source)
+    metadata = dict(identity='a'*32, plan_hash='b'*64)
+    key = tool.transfer_key('a'*32, 'b'*64, 0, db.name)
+    buf = BytesIO()
+    with pytest.raises(EOFError, match='acknowledgement'):
+        tool.send(source, tmp_path, plan, 0, buf, acknowledgements=BytesIO(), **metadata)
+    sealed = tmp_path/(key+'.sqlite3')
+    expected = sealed.read_bytes()
+    header_length = buf.getvalue().index(b'\n')+1
+    sent = 3073
+    with pytest.raises(EOFError):
+        tool.receive(BytesIO(buf.getvalue()[:header_length+sent]), target, {}, plan, 10**6, **metadata)
+    partial = tool.checkpoint(target, key)
+    assert partial['offset'] == sent
+    with closing(sqlite3.connect(db)) as live:
+        live.execute('INSERT INTO records VALUES (2)')
+        live.commit()
+    # A second disconnect after more bytes must keep the original snapshot.
+    out = BytesIO()
+    with pytest.raises(EOFError, match='acknowledgement'):
+        tool.send(source, tmp_path, plan, 0, out, resume=partial, acknowledgements=BytesIO(b'bad\n'), **metadata)
+    assert out.getvalue().split(b'\n', 1)[1].startswith(expected[sent:])
+    with pytest.raises(EOFError):
+        tool.receive(BytesIO(out.getvalue()[:out.getvalue().index(b'\n')+1+127]),
+                     target, {}, plan, 10**6, resume=partial, **metadata)
+    partial = tool.checkpoint(target, key)
+    assert partial['offset'] == sent+127 and sealed.read_bytes() == expected
+    ack = (key+' '+sha256(expected).hexdigest()+'\n').encode()
+    out = BytesIO()
+    tool.send(source, tmp_path, plan, 0, out, resume=partial, acknowledgements=BytesIO(ack), **metadata)
+    assert not sealed.exists()
+    out.seek(0)
+    returned = BytesIO()
+    files = {}
+    with (tmp_path/'ledger').open('ab') as ledger:
+        tool.receive(out, target, files, plan, 10**6, ledger, resume=partial,
+                     acknowledgements=returned, **metadata)
+    assert returned.getvalue() == ack
+    assert (target/db.name).read_bytes() == expected
+    assert files[db.name]['source_state'] is None
+    assert files == tool.completed(tmp_path/'ledger', plan, target)
+    with closing(sqlite3.connect(target/db.name)) as restored:
+        assert restored.execute('SELECT id FROM records').fetchall() == [(1,)]
+
+
+def test_legacy_snapshot_tail_only_and_full_hash_gate(tmp_path):
+    source, target = tmp_path/'live', tmp_path/('b'*32)
+    target.mkdir()
+    db = database(source/'worker.sqlite3')
+    plan = tool.inventory(source)
+    key = tool.transfer_key(None, None, 0, db.name)
+    sealed = database(tmp_path/'saved'/'snapshot.sqlite3')
+    data = sealed.read_bytes()
+    partial = put(tmp_path/(target.name+'.'+'f'*32+'.partial'), data[:-54])
+    seed = dict(key=key, partial=partial.name, prefix=tool.cache.checksum(partial),
+                offset=len(data)-54, state=tool.regular(sealed), size=len(data),
+                sha256=tool.cache.checksum(sealed), snapshot=str(sealed))
+    saved = tool.checkpoint(target, key, seed)
+    ack = (key+' '+seed['sha256']+'\n').encode()
+    with pytest.raises(ValueError, match='snapshot changed'):
+        tool.send(source, tmp_path, plan, 0, BytesIO(), resume=saved,
+                  seed=dict(seed, state=[]), acknowledgements=BytesIO(ack))
+    buf = BytesIO()
+    tool.send(source, tmp_path, plan, 0, buf, resume=saved, seed=seed, acknowledgements=BytesIO(ack))
+    header, tail = buf.getvalue().split(b'\n', 1)
+    assert json.loads(header)[3] == len(data)-54 and tail[:54] == data[-54:] and len(tail) < 200
+    put(partial, b'x'+data[1:-54])
+    with pytest.raises(ValueError, match='checksum mismatch'):
+        tool.checkpoint(target, key, seed)
+    put(partial, data[:-54])
+    damaged = header+b'\n'+bytes([tail[0]^1])+tail[1:]
+    with pytest.raises(ValueError, match='checksum mismatch'):
+        tool.receive(BytesIO(damaged), target, {}, plan, 10**6, seed=seed, resume=saved)
+    assert not (target/db.name).exists()
+    put(partial, data[:-54])
+    buf.seek(0)
+    tool.receive(buf, target, {}, plan, 10**6, seed=seed, resume=saved)
+    assert (target/db.name).read_bytes() == sealed.read_bytes() == data
+
+
+def test_reject_mismatched_partial_and_wrong_scope_or_changed_source(tmp_path):
+    source, target = tmp_path/'live', tmp_path/'receiver'
+    target.mkdir()
+    member = put(source/'sample', b'0123456789')
+    plan = tool.inventory(source)
+    key = tool.transfer_key(None, None, 0, member.name)
+    temp = put(tool.partial_path(target, key, None), b'0123')
+    saved = tool.checkpoint(target, key)
+    for wrong in (dict(saved, key='f'*64), dict(saved, offset=-1), dict(saved, offset=11),
+                  dict(saved, prefix='a'*64)):
+        with pytest.raises(ValueError):
+            tool.send(source, tmp_path, plan, 0, BytesIO(), resume=wrong)
+    buf = BytesIO()
+    tool.send(source, tmp_path, plan, 0, buf, resume=saved)
+    put(temp, b'xxxx')
+    with pytest.raises(ValueError, match='prefix changed'):
+        tool.receive(BytesIO(buf.getvalue()), target, {}, plan, 1000, resume=saved)
+    assert temp.read_bytes() == b'xxxx'
+    put(member, b'changed')
+    with pytest.raises(ValueError, match='prefix mismatch'):
+        tool.send(source, tmp_path, plan, 0, BytesIO(), resume=saved)
+    with pytest.raises(ValueError, match='Unexpected byte offset'):
+        tool.receive(BytesIO(buf.getvalue()), target, {}, plan, 1000)
+    with pytest.raises(ValueError, match='capacity'):
+        tool.receive(BytesIO(buf.getvalue()), target, {}, plan, 7, resume=saved)
+
+
+def test_interrupted_marker_and_missing_database_snapshot(tmp_path):
+    source, target = tmp_path/'live', tmp_path/'receiver'
+    target.mkdir()
+    raw = sealed(source)
+    marker = raw.parent/'00000000.segment.json'
+    plan = [item for item in tool.inventory(source) if item[0].endswith('.json')]
+    key = tool.transfer_key(None, None, 0, plan[0][0])
+    put(tool.partial_path(target, key, None), marker.read_bytes()[:25])
+    saved = tool.checkpoint(target, key)
+    buf = BytesIO()
+    tool.send(source, tmp_path, plan, 0, buf, resume=saved)
+    buf.seek(0)
+    tool.receive(buf, target, {}, plan, 10000, resume=saved)
+    assert (target/plan[0][0]).read_bytes() == marker.read_bytes()
+    db = database(tmp_path/'db'/'worker.sqlite3')
+    key = tool.transfer_key(None, None, 0, db.name)
+    with pytest.raises(ValueError, match='No matching sealed snapshot'):
+        tool.send(db.parent, tmp_path, tool.inventory(db.parent), 0, BytesIO(),
+                  resume=dict(saved, key=key), acknowledgements=BytesIO())

@@ -350,8 +350,25 @@ counting shared files twice against the 250 GB limit. Never edit a retained
 snapshot in place. A hard link shares its bytes with earlier snapshots.
 
 For an interrupted transfer, confirm the sender has exited and review the
-failure and health status. Run the same receiver with `--resume <snapshot-id>`
-to continue from the completed member ledger in `transfers/<snapshot-id>`.
+failure and health status. Use `--progress <snapshot-id>` on the receiver to
+inspect local completed and partial byte counts without starting a transfer.
+Only run `--resume <snapshot-id>` when authorized to resume. Use matching
+stream-v2 helpers with the original inventory and private scratch directory.
+The receiver checks the completed member ledger in `transfers/<snapshot-id>`
+and hashes the saved prefix of the next member. Its key binds the snapshot,
+inventory digest, selected index and path. The sender checks the prefix
+and sends only the remaining bytes. Both sides require a complete SHA-256
+match. The sender retains a sealed online SQLite snapshot across a pause,
+even if the live database changes, until the receiver confirms the file
+and ledger have been flushed to disk. Missing or mismatched checkpoints
+stop the attempt. Do not splice a new database snapshot into a partial file.
+
+Older randomly named partials require an explicit private `resume_seed` on
+both PCs. Identify the exact sealed scratch database and recording from
+the frozen inventory and database metadata. Independently hash the partial
+and the same prefix of that database, then pin the matching offset, prefix
+hash, file identity, size, full hash and transfer key. Never select an
+unidentified partial by length or time alone. Preserve prior attempts.
 Keep partial files and failed restores. A new isolated restore checks every
 file, database integrity and archived decision dependencies before the helper
 publishes a verified receipt. A failure leaves the earlier host receipt visible.

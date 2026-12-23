@@ -197,7 +197,102 @@ def line(stream, data):
     stream.write(json.dumps(data, separators=(',', ':')).encode() + b'\n')
 
 
-def send(source, scratch, plan, start, out, prior=None):
+def transfer_key(identity, plan_hash, index, name):
+    raw = json.dumps([identity, plan_hash, index, name], separators=(',', ':')).encode()
+    return hashlib.sha256(raw).hexdigest()
+
+
+def regular(path, *, exclusive=False):
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or (exclusive and info.st_nlink != 1)
+            or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise ValueError('Unsafe partial or snapshot')
+    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
+
+
+def partial_path(root, key, seed):
+    if seed and seed['key'] == key:
+        name = seed['partial']
+        if not re.fullmatch(re.escape(root.name)+r'\.[a-f0-9]{32}\.partial', name):
+            raise ValueError('Invalid legacy partial')
+        return safe_member(root.parent, name)
+    return root.parent/(root.name+'.'+key+'.partial')
+
+
+def prefix_hash(stream, length):
+    digest = hashlib.sha256()
+    while length:
+        block = stream.read(min(length, MIB))
+        if not block:
+            raise EOFError('Short checkpoint prefix')
+        cache.io_checkpoint(len(block))
+        digest.update(block)
+        length -= len(block)
+    return digest
+
+
+def checkpoint(root, key, seed=None):
+    path = partial_path(root, key, seed)
+    pinned = seed if seed and seed['key'] == key else None
+    if not path.exists() and not pinned:
+        return None
+    state = regular(path, exclusive=True)
+    size = state[2]
+    with path.open('rb') as stream:
+        if pinned:
+            if not pinned['offset'] <= size <= pinned['size']:
+                raise ValueError('Legacy partial size mismatch')
+            digest = prefix_hash(stream, pinned['offset'])
+            if digest.hexdigest() != pinned['prefix']:
+                raise ValueError('Legacy partial checksum mismatch')
+            while block := stream.read(MIB):
+                digest.update(block)
+        else:
+            digest = prefix_hash(stream, size)
+    if state != regular(path, exclusive=True):
+        raise ValueError('Partial changed during validation')
+    return dict(key=key, offset=size, prefix=digest.hexdigest())
+
+
+@contextmanager
+def transfer_source(path, scratch, key, resume, seed):
+    """Retain only sealed online snapshots until durable receiver acknowledgement."""
+    if not key or path.suffix not in cache.SQLITE_SUFFIXES:
+        with snapshot(path, scratch) as item:
+            yield item, False
+        return
+    if seed and seed['key'] == key:
+        # Pre-upgrade snapshot and prefix were independently identified and
+        # hashed on the two PCs. Never delete or replace the original files.
+        item = Path(seed['snapshot'])
+        if (not resume or item.resolve(strict=True) != item or regular(item) != seed['state']
+                or item.stat().st_size != seed['size'] or list(item.parent.glob(item.name+'-*'))):
+            raise ValueError('Legacy snapshot changed')
+        yield item, True
+        return
+    copy = scratch/(key+'.sqlite3')
+    receipt = scratch/(key+'.sealed.json')
+    if receipt.exists():
+        info = json.loads(receipt.read_bytes())
+        if (info['key'] != key or info['state'] != regular(copy)
+                or list(scratch.glob(copy.name+'-*'))):
+            raise ValueError('Sealed snapshot changed')
+        yield copy, True
+    else:
+        if resume or copy.exists():
+            raise ValueError('No matching sealed snapshot for partial database')
+        with snapshot(path, scratch) as item:
+            os.link(item, copy)
+            atomic_json(receipt, dict(key=key, state=regular(copy)))
+            yield copy, False
+    # Reached only after the receiver durably committed this exact member.
+    # On disconnect both disposable scratch files stay available for resume.
+    copy.unlink()
+    receipt.unlink()
+
+
+def send(source, scratch, plan, start, out, prior=None, *, identity=None, plan_hash=None,
+         resume=None, seed=None, acknowledgements=None):
     # A separate bounded SSH call continues at the next complete member.
     if not 0 <= start < len(plan):
         raise ValueError('Invalid snapshot offset')
@@ -207,6 +302,12 @@ def send(source, scratch, plan, start, out, prior=None):
         if index > start and time.monotonic() >= deadline:
             break
         name, (_, expected, origin, *_) = plan[index]
+        key = transfer_key(identity, plan_hash, index, name)
+        partial = resume if index == start else None
+        offset = partial['offset'] if partial else 0
+        if partial and (partial['key'] != key or type(offset) is not int or offset < 0):
+            raise ValueError('Wrong checkpoint scope or offset')
+        pinned = seed if seed and seed['key'] == key else None
         path = safe_member(prior if origin == 'history' else source,
                            'backup-manifest.json' if origin == 'manifest' else name)
         if name.startswith(DEPTH+'/'):
@@ -218,8 +319,10 @@ def send(source, scratch, plan, start, out, prior=None):
                 actual = hashlib.sha256(raw).hexdigest()
                 if expected and expected != actual:
                     raise ValueError('Depth marker changed')
-                line(out, [index, name, len(raw)])
-                out.write(raw)
+                if partial and (offset > len(raw) or hashlib.sha256(raw[:offset]).hexdigest() != partial['prefix']):
+                    raise ValueError('Depth prefix mismatch')
+                line(out, [index, name, len(raw), offset])
+                out.write(raw[offset:])
                 line(out, [actual, None])
                 buffered_marker = None
                 continue
@@ -229,51 +332,88 @@ def send(source, scratch, plan, start, out, prior=None):
             expected = digest
             buffered_marker = (name.removesuffix('.ndjson.gz')+'.segment.json', raw)
         before = None if expected else cache.source_state(path)
-        with snapshot(path, scratch) as item:
+        durable = acknowledgements is not None and path.suffix in cache.SQLITE_SUFFIXES
+        with transfer_source(path, scratch, key if durable else None, partial, pinned) as (item, retained):
             size = item.stat().st_size
-            line(out, [index, name, size])
-            digest = hashlib.sha256()
+            if offset > size:
+                raise ValueError('Offset exceeds source')
             with item.open('rb') as stream:
-                while block := stream.read(MIB):
+                # A pinned, pre-hashed legacy snapshot can seek directly. All
+                # other resumes re-read the prefix locally under the I/O guard.
+                fast = pinned and retained and partial and offset == pinned['offset']
+                if fast:
+                    if partial['prefix'] != pinned['prefix']:
+                        raise ValueError('Legacy checkpoint mismatch')
+                    stream.seek(offset)
+                else:
+                    digest = prefix_hash(stream, offset)
+                    if partial and digest.hexdigest() != partial['prefix']:
+                        raise ValueError('Partial prefix mismatch')
+                line(out, [index, name, size, offset])
+                remaining = size-offset
+                while remaining:
+                    block = stream.read(min(remaining, MIB))
+                    if not block:
+                        raise EOFError('Source truncated')
                     cache.io_checkpoint(len(block))
-                    digest.update(block)
+                    if not fast:
+                        digest.update(block)
                     out.write(block)
-            actual = digest.hexdigest()
-            if expected and actual != expected:
+                    remaining -= len(block)
+            actual = pinned['sha256'] if fast else digest.hexdigest()
+            if (expected and actual != expected) or (pinned and actual != pinned['sha256']):
                 raise ValueError('Sealed record changed')
-            stable = before if before and cache.source_state(path) == before else None
+            stable = before if not retained and before and cache.source_state(path) == before else None
             if item == path and not expected and (not stable or cache.checksum(path) != actual):
                 raise ValueError('Source changed while copying')
             line(out, [actual, stable if reusable_source(name) else None])
+            if durable:
+                out.flush()
+                if acknowledgements.readline(256) != (key+' '+actual+'\n').encode():
+                    raise EOFError('Database acknowledgement missing')
     line(out, None)
 
 
-def receive(stream, root, files, plan, budget, ledger=None):
+def receive(stream, root, files, plan, budget, ledger=None, *, identity=None, plan_hash=None,
+            resume=None, seed=None, acknowledgements=None):
     used = sum(item['bytes'] for item in files.values())
     seen = {n.casefold() for n in files}
     initial = len(files)
     report = time.monotonic()+60
-    temporary = root.parent/(root.name+'.'+uuid4().hex+'.partial')
     while True:
         header = json.loads(stream.readline(16384))
         if header is None:
             if stream.read(1) or len(files) == initial:
                 raise ValueError('Invalid or empty stream')
             return
-        index, name, size = header
+        index, name, size, offset = header
         if (type(index) is not int or index != len(files) or index >= len(plan)
                 or name.casefold() in seen or name != plan[index][0] or type(size) is not int
                 or not 0 <= size <= budget-used):
             raise ValueError('Invalid transfer sequence or capacity exceeded')
-        if shutil.disk_usage(root).free < size+FLOOR:
+        key = transfer_key(identity, plan_hash, index, name)
+        partial = resume if index == initial else None
+        if (type(offset) is not int or not 0 <= offset <= size
+                or offset != (partial['offset'] if partial else 0) or (partial and partial['key'] != key)):
+            raise ValueError('Unexpected byte offset or identity')
+        temporary = partial_path(root, key, seed)
+        if shutil.disk_usage(root).free < size-offset+FLOOR:
             raise OSError('Off-device volume reserve')
         target = safe_member(root, name)
         target.parent.mkdir(parents=True, exist_ok=True)
         digest = hashlib.sha256()
         if target.exists():
             raise FileExistsError('Existing backup member')
-        with temporary.open('xb') as output:
-            remaining = size
+        if partial and regular(temporary, exclusive=True)[2] != offset:
+            raise ValueError('Partial size changed')
+        with temporary.open('r+b' if partial else 'xb') as output:
+            if partial:
+                digest = prefix_hash(output, offset)
+                if digest.hexdigest() != partial['prefix']:
+                    raise ValueError('Receiver prefix changed')
+                output.seek(offset)
+                print(utc(), 'Continuing at byte', offset, 'of', size, flush=True)
+            remaining = size-offset
             while remaining:
                 block = stream.read(min(remaining, MIB))
                 if not block:
@@ -281,8 +421,12 @@ def receive(stream, root, files, plan, budget, ledger=None):
                 output.write(block)
                 digest.update(block)
                 remaining -= len(block)
+            if target.suffix in cache.SQLITE_SUFFIXES or size >= 16*MIB:
+                output.flush()
+                os.fsync(output.fileno())
         actual, stable = json.loads(stream.readline(512))
-        if (actual != digest.hexdigest()
+        if (actual != digest.hexdigest() or regular(temporary, exclusive=True)[2] != size
+                or (seed and seed['key'] == key and (actual != seed['sha256'] or size != seed['size']))
                 or plan[index][1][1] and digest.hexdigest() != plan[index][1][1]):
             raise ValueError('Transport checksum mismatch')
         temporary.rename(target)
@@ -290,8 +434,11 @@ def receive(stream, root, files, plan, budget, ledger=None):
                            origin=plan[index][1][2], source_state=stable)
         if ledger is not None:
             line(ledger, [name, files[name]])
-            if len(files) % 1000 == 0 or size >= 16*MIB:
-                ledger.flush()
+            ledger.flush()
+            if acknowledgements is not None and files[name]['sqlite']:
+                os.fsync(ledger.fileno())
+                acknowledgements.write((key+' '+actual+'\n').encode())
+                acknowledgements.flush()
         seen.add(name.casefold())
         used += size
         if ledger is not None and time.monotonic() >= report:
@@ -333,15 +480,18 @@ def host(config, identity, offset, *, compare=False, select=False):
     else:
         data = path.read_bytes()
         cache.io_checkpoint(len(data))
-        line(sys.stdout.buffer, hashlib.sha256(data).hexdigest())
+        plan_hash = hashlib.sha256(data).hexdigest()
+        line(sys.stdout.buffer, ['stream-v2', plan_hash])
+        sys.stdout.buffer.flush()
         plan = json.loads(data)
+        resume = json.loads(sys.stdin.buffer.readline(512))
         if select:
-            sys.stdout.buffer.flush()  # Receiver checks the inventory hash before sending its selection.
-            selection = sys.stdin.buffer.read(len(plan)+1)
+            selection = sys.stdin.buffer.read(len(plan))
             if len(selection) != len(plan) or not set(selection) <= {0, 1}:
                 raise ValueError('Invalid selection')
             plan = [entry for entry, take in zip(plan, selection) if take]
-        send(source, scratch, plan, offset, sys.stdout.buffer, prior)
+        send(source, scratch, plan, offset, sys.stdout.buffer, prior, identity=identity,
+             plan_hash=plan_hash, resume=resume, seed=config.get('resume_seed'), acknowledgements=sys.stdin.buffer)
 
 
 def require_idle(config):
@@ -515,6 +665,34 @@ def receiver_bytes(root):
     return used
 
 
+def progress(config, identity):
+    """Local read only. Report saved bytes separately from completed members."""
+    if not re.fullmatch('[0-9a-f]{32}', identity):
+        raise ValueError('Invalid snapshot identity')
+    root = Path(config['destination']).resolve(strict=True)
+    stage = root/'transfers'/identity
+    raw = (stage/'inventory.json').read_bytes()
+    plan_hash = hashlib.sha256(raw).hexdigest()
+    if plan_hash != (stage/'inventory.sha256').read_text():
+        raise ValueError('Invalid frozen inventory')
+    previous = prior_snapshot(root, json.loads((stage/'base.json').read_bytes()), config)
+    plan = json.loads(raw)
+    reused = unchanged(plan, previous)
+    plan = [entry for entry in plan if entry[0] not in reused]
+    dest = cache.filesystem_path(root/'backups'/identity)
+    files = completed(stage/'completed.ndjson', plan, dest)
+    done = sum(record['bytes'] for record in files.values())
+    partial = 0
+    if len(files) < len(plan):
+        key = transfer_key(identity, plan_hash, len(files), plan[len(files)][0])
+        path = partial_path(dest, key, config.get('resume_seed'))
+        if path.exists():
+            partial = regular(path, exclusive=True)[2]
+    return dict(completed_files=len(files), completed_bytes=done, partial_bytes=partial,
+                saved_bytes=done+partial, estimated_transfer_bytes=sum(row[1][0] for row in plan),
+                reused_files=len(reused))
+
+
 def pull(config, identity, resume=False):
     root = Path(config['destination']).resolve(strict=True)
     if not root.is_dir():
@@ -536,7 +714,7 @@ def pull(config, identity, resume=False):
         if selection:
             suffix += ' --select'
         args = command[:-1]+[command[-1]+suffix]
-        return subprocess.Popen(args, stdin=subprocess.PIPE if selection else subprocess.DEVNULL, stdout=subprocess.PIPE,
+        return subprocess.Popen(args, stdin=subprocess.PIPE if offset is not None else subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
     used = receiver_bytes(root)
     capacity = min(LIMIT-used, shutil.disk_usage(root).free-FLOOR)
@@ -586,18 +764,24 @@ def pull(config, identity, resume=False):
         raise OSError('Backup and restore capacity insufficient')
     with ledger.open('ab') as progress:
         while len(files) < count:
-            print(utc(), 'Receiving', len(files), 'of', count, flush=True)
+            key = transfer_key(identity, plan_hash, len(files), plan[len(files)][0])
+            seed = config.get('resume_seed')
+            partial = checkpoint(target, key, seed)
+            print(utc(), 'Receiving', len(files), 'of', count, 'saved bytes in next file',
+                  partial['offset'] if partial else 0, flush=True)
             require_idle(config)
             with invoke(len(files)) as proc:
                 timer = threading.Timer(7200, proc.kill)
                 timer.start()
                 try:
-                    if json.loads(proc.stdout.readline(100)) != plan_hash:
-                        raise ValueError('Inventory changed')
+                    if json.loads(proc.stdout.readline(128)) != ['stream-v2', plan_hash]:
+                        raise ValueError('Inventory or sender protocol changed')
+                    line(proc.stdin, partial)
                     if selection:
                         proc.stdin.write(selection)
-                        proc.stdin.close()
-                    receive(proc.stdout, target, files, plan, budget, progress)
+                    proc.stdin.flush()
+                    receive(proc.stdout, target, files, plan, budget, progress, identity=identity,
+                            plan_hash=plan_hash, resume=partial, seed=seed, acknowledgements=proc.stdin)
                     if proc.wait(timeout=15):
                         raise RuntimeError('Sender failed')
                     progress.flush()
@@ -615,14 +799,22 @@ def pull(config, identity, resume=False):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--send')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--send')
+    mode.add_argument('--progress')
+    mode.add_argument('--resume')
     parser.add_argument('--offset', type=int)
-    parser.add_argument('--resume')
     parser.add_argument('--compare', action='store_true')
     parser.add_argument('--select', action='store_true')
     args = parser.parse_args()
+    if args.send is None and (args.offset is not None or args.compare or args.select):
+        parser.error('Sender arguments require --send')
+    if args.resume is not None and not re.fullmatch('[0-9a-f]{32}', args.resume):
+        parser.error('Invalid resume identity')
     settings = json.loads(Path(__file__).with_name('stream-config.json').read_text(encoding='utf-8-sig'))
-    if args.send:
+    if args.progress is not None:
+        print(json.dumps(progress(settings, args.progress)))
+    elif args.send is not None:
         host(settings, args.send, args.offset, compare=args.compare, select=args.select)
     else:
         import msvcrt
