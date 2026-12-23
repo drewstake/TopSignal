@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from "react";
 import { eventName, held, qqqHeld, symbols, type ContextView, type Health, type Model,
-  type Models, type Participation, type StreamHealth, type Sweep } from "./context";
+  type Models, type Participation, type ConnectionHealth, type Sweep } from "./context";
 import { Popup } from "./controls";
 import { contextSections, type Change, type ContextSection, type Layout } from "./layout";
 import { count, direction, etClock, px, signed, useRead, type Desk } from "./market";
@@ -253,29 +253,30 @@ function Flow({models}:{models?:Models}) {
 }
 
 const lag = (ms?:number|null) => ms == null ? "—" : count(ms)+" ms";
-function Connection({name,feed}:{name:string; feed:StreamHealth}) {
+function Connection({name,feed,http=false}:{name:string; feed:ConnectionHealth; http?:boolean}) {
   const {quote,tick} = feed.latency ?? {};
   const peaks = [quote?.max_ms,tick?.max_ms].filter(n => n != null);
   const late = quote && tick ? quote.late+tick.late : null;
-  const details = "Quotes · "+count(quote?.count)+" messages, "+count(quote?.late)+" late, peak "+lag(quote?.max_ms)
+  const details = (http ? "Snapshots" : "Quotes")+" · "+count(quote?.count)+" messages, "+count(quote?.late)+" late, peak "+lag(quote?.max_ms)
     +"\nTrades · "+count(tick?.count)+" messages, "+count(tick?.late)+" late, peak "+lag(tick?.max_ms);
+  const unavailable = <span title="HTTP polling has no stream heartbeat or drop counter. See endpoint errors below.">N/A</span>;
   return <tr>
-    <td><b>{name}</b></td>
-    <td className={feed.state === "subscribed" ? "tm-up" : "tm-warn"}
+    <td><b>{name}</b> · {http ? "HTTP" : "WebSocket"}</td>
+    <td className={feed.state === (http ? "polling" : "subscribed") ? "tm-up" : "tm-warn"}
       title={"Since "+clock(feed.since)+" ET · "+count(feed.failures)+" failures · "+count(feed.rejected)+" rejected"}>{feed.state}</td>
-    <td>{clock(feed.heartbeat)}</td>
+    <td>{http ? unavailable : clock(feed.heartbeat)}</td>
     <td>{clock(feed.quote)}</td><td className={(quote?.last_ms ?? 0)>3000 ? "tm-warn" : ""}>{lag(quote?.last_ms)}</td>
     <td>{clock(feed.tick)}</td><td className={(tick?.last_ms ?? 0)>3000 ? "tm-warn" : ""}>{lag(tick?.last_ms)}</td>
     <td title={details}>{peaks.length ? lag(Math.max(...peaks)) : "—"}</td>
     <td title={details} className={late ? "tm-warn" : ""}>{count(late)}</td>
-    <td className={feed.dropped ? "tm-warn" : ""}>{count(feed.dropped)}</td>
+    <td className={!http && feed.dropped ? "tm-warn" : ""}>{http ? unavailable : count(feed.dropped)}</td>
   </tr>;
 }
 
 function Provider({health:h}:{health?:Health}) {
   if (!h) return <div className="tm-empty">No provider telemetry</div>;
   return <>
-    <div className="tm-row"><strong>Webull{h.connections && h.premium && " · Dedicated streams"}</strong>
+    <div className="tm-row"><strong>Webull{h.connections && h.premium && " · Dedicated QQQ stream"}</strong>
       <span>Stream · {h.stream}</span>{!h.connections && <span>Heartbeat · {clock(h.heartbeat)} ET</span>}
       <span>Recorder · {h.storage}</span><span>{count(h.saved)} saved · {count(h.failed)} failed</span>
       <span>{count(h.gaps)} gaps · {count(h.dropped)} dropped · {count(h.rejected)} rejected</span>
@@ -285,14 +286,15 @@ function Provider({health:h}:{health?:Health}) {
       <span>{count(h.cuts)} capped trade responses · {count(h.omitted)} missing series</span></div>
     {h.connections && <table aria-label="Webull connections"><thead><tr>
       <th>Connection</th><th>Status</th><th>Heartbeat · ET</th>
-      <th>Quote · ET</th><th title="Latest quote delay from Webull timestamp to host receipt">Quote lag</th>
-      <th>Trade · ET</th><th title="Latest trade delay from Webull timestamp to host receipt">Trade lag</th>
-      <th title="Longest quote or trade delay since connection">Peak lag</th>
-      <th title="Quotes and trades delayed more than three seconds since connection">Over 3s</th>
+      <th title="Host receipt of last QQQ quote or basket snapshot">Price · ET</th>
+      <th title="Latest quote or snapshot delay from Webull timestamp to host receipt">Price lag</th>
+      <th title="Host receipt of last trade">Trade · ET</th><th title="Latest trade delay from Webull timestamp to host receipt">Trade lag</th>
+      <th title="Longest price or trade delay since connection">Peak lag</th>
+      <th title="Prices and trades delayed more than three seconds since connection">Over 3s</th>
       <th title="Drops reported by the latest Webull heartbeat">Drops</th>
     </tr></thead><tbody>
       <Connection name="QQQ" feed={h.connections.qqq}/>
-      <Connection name="SPY + basket" feed={h.connections.basket}/>
+      <Connection name="SPY + basket" feed={h.connections.basket} http/>
     </tbody></table>}
     <table aria-label="Webull endpoints"><thead><tr><th>Endpoint</th><th>Status</th><th>Last OK · ET</th><th>Requests / min</th>
       <th title="Local pacing target in requests per minute">Target</th><th title="Route ceiling shared across primary and context requests">Limit</th>

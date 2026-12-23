@@ -190,7 +190,7 @@ ticks = Endpoint(300, 270, precise=True)
 directory = Endpoint(60, 48)
 subscribe = Endpoint(300, 48)
 stock_depth = Endpoint(300, 120, precise=True)
-stock_snapshots = Endpoint(300, 60, precise=True)
+stock_snapshots = Endpoint(300, 120, precise=True)
 webull = dict(snapshots=snapshots, trades=ticks, directory=directory, subscribe=subscribe)
 public = {name: Endpoint(600, 420) for name in ("chains", "expirations", "quotes", "token", "accounts")}
 public_account = Endpoint(600, 420)

@@ -1,7 +1,7 @@
 # Options Intelligence and the DOM study
 
 See [Webull market context](webull-context.md) for the additional equity
-subscriptions on the separate basket socket, reserved option budgets, NDX and SPX
+snapshots and trade polling for the basket, reserved option budgets, NDX and SPX
 estimates, volatility, participation and sweep research. The QQQ capture
 below describes the primary subscription and archive.
 
@@ -49,7 +49,7 @@ For a licensed NQ pilot, first filter the [instrument definitions by actual unde
 
 ## Webull Nasdaq Basic capture
 
-The production API worker records the owner's QQQ ETF best bid and offer with sizes and time and sales through the [Webull streaming API](https://developer.webull.com/apis/docs/market-data-api/data-streaming-api/). The [Nasdaq Basic Non-Display permission](https://developer.webull.com/apis/docs/market-data-api/overview/) covers equity Level 1. Options data needs separate OPRA entitlement. QQQ has a dedicated connection for quote and tick topics. A separate connection handles SPY and the eight stocks after QQQ subscribes. The documented [streaming categories](https://developer.webull.com/apis/docs/market-data-api/data-streaming-api/) include US ETFs. No US option stream is assumed. Unused symbol slots cannot substitute for option snapshots. The collector makes no order calls or subscription management path.
+The production API worker records the owner's QQQ ETF best bid and offer with sizes and time and sales through the [Webull streaming API](https://developer.webull.com/apis/docs/market-data-api/data-streaming-api/). The [Nasdaq Basic Non-Display permission](https://developer.webull.com/apis/docs/market-data-api/overview/) covers equity Level 1. Options data needs separate OPRA entitlement. QQQ has a dedicated connection for quote and tick topics. SPY and the eight stocks use separate HTTP routes to avoid displacing QQQ. The documented [streaming categories](https://developer.webull.com/apis/docs/market-data-api/data-streaming-api/) include US ETFs. No US option stream is assumed. Unused symbol slots cannot substitute for option snapshots. The collector makes no order calls or subscription management path.
 
 For first setup, run `backend/.venv/Scripts/pythonw.exe scripts/connect-webull.py` on the viewing PC. Use the owner's production market data credentials. Never send them through chat, Git, logs or command arguments. The window pipes the two masked values over the existing verified SSH connection into the current release. Complete any [phone verification](https://developer.webull.com/apis/docs/authentication/token/) within five minutes. The host seals the credential in `runtime/webull-qqq-tape-v1.fernet` with the recorder owner binding, SYSTEM and Administrators full access and service read access. Setup refuses to overwrite an existing file. No automatic token creation by the worker or changes to account security. Review an expired or revoked key with the owner before replacing it.
 

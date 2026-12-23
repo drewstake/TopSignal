@@ -45,6 +45,7 @@ class _History:
     """Distinct provider marks. Never fill a missing interval with the last price or volume."""
     def __init__(self):
         self.rows = deque(maxlen=640)
+        self.trades = deque(maxlen=160)
 
     def sample(self, now, mark):
         rows = self.rows
@@ -53,6 +54,7 @@ class _History:
         new = not rows or mark["at"] > rows[-1][1]["at"]
         if rows and (now-rows[-1][0] > MAX_GAP or mark["at"]-rows[-1][1]["at"] > MAX_GAP):
             rows.clear()
+            self.trades.clear()
         while rows and now-rows[0][0] > LOOKBACK + MAX_GAP:
             rows.popleft()
         price = mark["price"]
@@ -80,7 +82,17 @@ class _History:
         if momentum is not None and benchmark is not None:
             relative = round(momentum-benchmark, 4)
             divergent = momentum*benchmark < 0
-        window = [(t, row) for t, row in reversed(self.rows) if t > now-75]
+        # A snapshot can show the latest execution before its trade batch arrives.
+        # Count each newly received batch once, starting on this observation only.
+        window = self.trades
+        while window and window[0][0] <= now-75:
+            window.popleft()
+        receipt = mark.get("trade_received", mark["at"])
+        if (_number(mark.get("volume"), zero=True) and _number(receipt) and 0 <= now-receipt <= 3
+                and (not window or receipt > window[-1][1]["receipt"])
+                and equity_session(receipt) == equity_session(now)):
+            window.append((now, dict(receipt=receipt, volume=mark["volume"], turnover=mark.get("turnover"),
+                                     buy=mark.get("buy"), sell=mark.get("sell"))))
         recent = [row for t, row in window if t > now-15]
         volume, buy, sell = (_total(recent, k) for k in ("volume", "buy", "sell"))
         ratio = None

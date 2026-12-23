@@ -197,10 +197,9 @@ class Scanner:
         self.rotation = Rotation()
         self.errors = Counter()
         self.states = {}
-        self.stock_ticks = qqq_health.Endpoint(300, 210, precise=True)
+        self.stock_ticks = qqq_health.Endpoint(300, 270, precise=True)
         self.stock_tick_watermarks = {}
         self.stock_tick_cuts = 0
-        self.last_equity = 0.
         self.due = {}
         self.cursors = Counter()
 
@@ -340,18 +339,20 @@ class Scanner:
             due = min(max(g.next, g.paused_until)-g.clock() for g in (self.snapshots, self.trades))
             yield min(.25, due) if due > .01 else (.05 if work else .25)
 
-    def stock_fallback(self, http, cfg):
-        yield from context_stock_ticks.fallback(self, http, cfg)
+    def stock_trades(self, http, cfg):
+        yield from context_stock_ticks.collect(self, http, cfg)
 
     def equities(self, http, cfg):
-        # Quote fallback has a separate route and never touches either stream.
+        # One request returns all nine names. QQQ never competes for this route.
+        gate = qqq_health.stock_snapshots
         while True:
-            now = time.time()
-            if equity_session(now) != "closed" and now-self.last_equity > 2:
-                rows, ns, _ = get(http, self.stop, qqq_health.stock_snapshots, cfg, STOCKS_PATH,
-                                  dict(category="US_STOCK", symbols=",".join(context_feed.EQUITIES),
-                                       extend_hour_required="true", overnight_required="false"))
-                if not isinstance(rows, list) or len(rows) > len(context_feed.EQUITIES):
-                    raise FeedFailure("invalid_stocks")
-                self.inbox.push(("stocks", None, ns/1e9, rows))
-            yield 1
+            if equity_session(time.time()) == "closed":
+                yield 1
+                continue
+            rows, ns, _ = get(http, self.stop, gate, cfg, STOCKS_PATH,
+                              dict(category="US_STOCK", symbols=",".join(context_feed.BASKET),
+                                   extend_hour_required="true", overnight_required="false"))
+            if not isinstance(rows, list) or len(rows) > len(context_feed.BASKET):
+                raise FeedFailure("invalid_stocks")
+            self.inbox.push(("stocks", None, ns/1e9, rows), auxiliary=True)
+            yield max(0., gate.next-gate.clock())

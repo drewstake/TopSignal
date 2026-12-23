@@ -10,7 +10,7 @@ from fastapi import HTTPException, Response
 import pytest
 
 from app.nasdaq_gex_routes import terminal_context
-from app.services import context_feed, context_stream, webull_context as study, webull_tape as tape
+from app.services import context_feed, webull_context as study, webull_tape as tape
 from app.services.probabilistic_shadow import scope_hash
 from app.services.qqq_levels import TRADING_TZ, Quote
 from tools import context_report
@@ -27,28 +27,23 @@ def emit(batch, symbol, kind, now=NOW, dup=False, **kw):
     batch.receive(None, None, SimpleNamespace(topic=kind, payload=message.SerializeToString(), dup=dup))
 
 
-def test_dedicated_streams_isolate_qqq_and_measure_sampled_pressure(monkeypatch):
+def test_dedicated_qqq_and_http_basket_measure_sampled_pressure(monkeypatch):
     inbox = context_feed.Inbox(OWNER)
     monkeypatch.setattr(context_feed, "active", inbox)
     monkeypatch.setattr(tape, "time", SimpleNamespace(time_ns=lambda: int((NOW+.1)*1e9)))
-    monkeypatch.setattr(context_stream, "time", tape.time)
     batch = tape.Batch(dict(rejected=0), OWNER)
-    aux = context_stream.Receiver(inbox)
     quote = dict(bids=[dict(price="499.99", size="50")], asks=[dict(price="500.01", size="30")])
-    emit(aux, "NVDA", "quote", **quote)
+    emit(batch, "NVDA", "quote", **quote)
     assert not batch.activity and not batch.rows
     emit(batch, "QQQ", "quote", **quote)
     emit(batch, "XYZ", "quote", **quote)
-    trade = dict(price="500.01", volume="30", time="19:05:00", side="B")
-    emit(aux, "NVDA", "tick", **trade)
-    emit(aux, "NVDA", "tick", **trade, dup=True)
-    emit(aux, "NVDA", "tick", **dict(trade, time="15:59:59"))
     batch.receive(None, None, SimpleNamespace(topic="notice", payload=b'{"type":1001,"drop":1}'))
-    assert len(batch.rows) == 1 and batch.health["rejected"] == 1
+    assert len(batch.rows) == 1 and batch.health["rejected"] == 2
     assert batch.health["provider_drop"] == 1 and batch.health["heartbeat"] > NOW
     meter = study.Equities()
     for args in inbox.drain():
         meter.stream(*args)
+    meter.stock_ticks("NVDA", NOW+.1, [(NOW, 500.01, 30, "B"), (NOW-4, 500, 200, "S")])
     marks = meter.sample(NOW+1)
     assert marks["QQQ"]["price"] == 500 and "volume" not in marks["QQQ"]
     assert marks["NVDA"]["buy"] == 30 and marks["NVDA"]["sell"] == 0
@@ -57,30 +52,36 @@ def test_dedicated_streams_isolate_qqq_and_measure_sampled_pressure(monkeypatch)
     assert meter.sample(NOW+4) == {}
 
 
-def test_source_switch_does_not_double_count_the_same_execution_second():
+def test_stock_quote_midpoint_and_trade_receipt_are_independent():
     meter = study.Equities()
-    def stream(t):
-        meter.stream("tick", "MSFT", t+.1, (0, "tick", t*1000, "", "", "19:05:%02d" % (t-NOW), 90, 12, "S"))
-    stream(NOW)
-    assert meter.sample(NOW+.1)["MSFT"]["volume"] == 12
-    meter = study.Equities(meter.watermarks)
-    meter.fallback("MSFT", NOW+2, [(NOW+.8, 90, 12, "S"), (NOW+1.1, 91, 20, "B")])
-    stream(NOW+1)
-    assert meter.sample(NOW+2)["MSFT"]["volume"] == 20
-    stream(NOW+3)
-    stream(NOW+3)
-    assert meter.sample(NOW+3.5)["MSFT"]["volume"] == 24
+    row = dict(symbol="MSFT", quote_time=NOW*1000, bid=100, ask=100.04)
+    meter.snapshots([row, dict(row, symbol="QQQ"), dict(row, symbol="NVDA", bid=101),
+                     dict(row, symbol="META", delay_minutes=15), dict(row, symbol="AVGO", bid=98)], NOW+.25)
+    meter.stock_ticks("MSFT", NOW+.5, [(NOW-.1, 99, 35, "B")])
+    meter.stock_ticks("QQQ", NOW+.5, [(NOW-.1, 99, 22, "S")])
+    marks = meter.sample(NOW+1)
+    assert list(marks) == ["MSFT"]
+    assert marks["MSFT"]["trade_received"] == NOW+.5
+    assert marks["MSFT"]["volume"] == 35 and marks["MSFT"]["price"] == pytest.approx(100.02)
+    feed = meter.http_health(NOW+1)
+    assert feed["quote"] == NOW+.25 and feed["tick"] == NOW+.5
+    assert feed["latency"]["quote"]["last_ms"] == 250
 
 
-def test_stream_health_preserves_repair_evidence_without_private_ids(monkeypatch):
-    monkeypatch.setattr(study.qqq_health.health, "stream", dict(state="subscribed", since=NOW,
-                        heartbeat=NOW, capture="private", owner=OWNER, latency={"tick": {"late": 1}}))
-    monkeypatch.setattr(context_feed, "auxiliary", dict(state="subscribed", heartbeat=NOW-110,
-                        since=NOW-120, primary_repairs=1, generation=2, cooldowns=1, repair_at=NOW-120))
-    feeds = study.Observer.connections(NOW)
+def test_independent_http_health_and_primary_privacy(monkeypatch):
+    at = NOW-8*3600
+    monkeypatch.setattr(study.qqq_health.health, "stream", dict(state="subscribed", since=at,
+                        heartbeat=at, capture="private", owner=OWNER, latency={"tick": {"late": 1}}))
+    meter = study.Equities()
+    obj = SimpleNamespace(equities=meter)
+    assert study.Observer.connections(obj, at)["basket"]["state"] == "degraded"
+    meter.snapshots([dict(symbol="MSFT", price=10, last_trade_time=at*1000)], at+.1)
+    meter.stock_ticks("MSFT", at+.4, [(at, 10, 12, "S")])
+    feeds = study.Observer.connections(obj, at+1)
     assert feeds["qqq"]["state"] == "subscribed" and feeds["qqq"]["latency"]["tick"]["late"] == 1
-    assert feeds["basket"]["state"] == "degraded" and feeds["basket"]["primary_repairs"] == 1
+    assert feeds["basket"]["state"] == "polling"
     assert "private" not in json.dumps(feeds) and OWNER not in json.dumps(feeds)
+    assert meter.http_health(at+10)["state"] == "degraded"
 
 
 def test_fallback_distinguishes_afternoon_close_from_evening():

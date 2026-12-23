@@ -1,4 +1,4 @@
-"""Sample recent basket trades only while the optional MQTT session is offline."""
+"""Sample basket trades without opening a competing Webull streaming session."""
 import time
 
 from . import context_feed
@@ -10,17 +10,6 @@ from .webull_tape import FeedFailure
 TICKS = "/market-data/stocks/ticks/list"
 COUNT = 200
 SESSIONS = {"premarket": "PRE", "regular": "RTH", "evening": "ATH"}
-
-
-def _outage(scanner, now):
-    # A missing individual subscription is also called degraded. Its socket
-    # is still running and may deliver trades while it repairs the topic.
-    state = context_feed.auxiliary
-    primary = context_feed.connection
-    if (primary and primary[0] == scanner.inbox.owner and state.get("state") == "degraded"
-            and state.get("reason") and now < state.get("retry_at", 0)
-            and equity_session(now) != "closed"):
-        return primary, state["generation"], state["retry_at"]
 
 
 def _trades(data, symbol, received, previous):
@@ -60,20 +49,13 @@ def _trades(data, symbol, received, previous):
     return accepted, newest
 
 
-def fallback(scanner, http, cfg):
+def collect(scanner, http, cfg):
     """Persist only one millisecond watermark per symbol across worker retries."""
     gate = scanner.stock_ticks
     marks = scanner.stock_tick_watermarks
     while True:
-        outage = _outage(scanner, time.time())
-        if not outage:
+        if equity_session(time.time()) == "closed":
             yield 1
-            continue
-        # Recheck the connection after pacing or a 429 instead of queuing a
-        # request behind the gate that could start after the socket recovers.
-        wait = max(gate.next, gate.paused_until)-gate.clock()
-        if wait > 0:
-            yield min(1., wait)
             continue
         symbol = context_feed.BASKET[scanner.cursors["stock_ticks"] % len(context_feed.BASKET)]
         scanner.cursors["stock_ticks"] += 1
@@ -82,7 +64,7 @@ def fallback(scanner, http, cfg):
                           dict(symbol=symbol, category=category, count=str(COUNT)))
         received = ns/1e9
         trades, newest = _trades(data, symbol, received, marks.get(symbol, 0))
-        if trades and _outage(scanner, max(time.time(), received)) == outage:
+        if trades:
             # All 200 rows new within the fresh window means overlap is unknown.
             if len(trades) == COUNT:
                 scanner.stock_tick_cuts += 1

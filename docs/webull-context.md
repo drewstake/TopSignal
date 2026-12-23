@@ -53,23 +53,28 @@ between quotes and 42 seconds between trades around 09:58 ET. The watchdog
 restored it and the temporary clients were closed. Avoid live saturation
 tests. A subscription acknowledgment alone cannot prove continuity.
 
-Use two independent TLS MQTT sessions with unique IDs and 30-second
-keepalives on the same host. [Webull streaming](https://developer.webull.com/apis/docs/market-data-api/data-streaming-api/)
+[Webull streaming](https://developer.webull.com/apis/docs/market-data-api/data-streaming-api/)
 lists up to five connections per key. The [FAQ](https://developer.webull.com/apis/docs/market-data-api/faq/)
-specifies one device for equity data and 100 symbols per request. US option
-inputs continue over HTTP.
+specifies one device for equity data and 100 symbols per request. During
+the first switch at 10:13 ET the second socket received the basket while
+QQQ went quiet. Resubscribing QQQ restored it and the basket stopped.
+The release guard returned to the previous version after an independent
+recorder connection error. Keep QQQ alone on the only active MQTT session
+with TLS, unique IDs and a 30-second keepalive. Do not retry parallel
+subscriptions on this live key. Missing events cannot be reconstructed.
 
-QQQ owns the first connection. The second takes the eight stocks and SPY,
-with a separate bounded queue, once QQQ is subscribed and regular-hours
-messages are flowing. Five seconds without any regular-hours QQQ messages
-triggers one QQQ-only subscription repair on the original connection.
-Continuing silence, renewed silence or displacement backs off the basket
-for 15, 30, then 60 minutes. During a basket outage stock trade polling
-samples up to 200 recent trades per symbol. Only executions within three
-seconds and the current session qualify. At handover the observer excludes
-the shared second conservatively to avoid duplicate volume. There is no
-QQQ tape backfill. Missing events cannot be reconstructed. Quotes may be
-coalesced. Duplicate-flagged MQTT deliveries are excluded from context.
+SPY and the eight stocks use separate HTTP sessions for batch snapshots
+and recent trades. On peteamdpc a single stock snapshot request returned
+all nine names with timed bid, ask and last prices. Each observation uses
+the freshest valid price and prefers a checked midpoint on a tie. Poll
+up to twice per second. Rotate trade requests at up to 270 per minute,
+roughly once every two seconds per symbol. Only the latest 200 rows,
+within three seconds and in the active session, qualify. A per-symbol
+millisecond watermark filters overlap. Late additions at the same timestamp
+can be missed. Count each received batch once even if the corresponding
+price already arrived by snapshot. The observer has a separate bounded
+basket queue. QQQ receives no HTTP writes into its tape. US option inputs
+continue over HTTP.
 
 [Production limits](https://developer.webull.com/apis/docs/rate-limits/)
 apply by key and endpoint. Budget in rolling starts per 60 seconds, including
@@ -80,10 +85,10 @@ failures and retries. The Health table shows partitions separately.
 | Option snapshots | 300 | 270 | 24 |
 | Option trades | 300 | 270 | 24 |
 | Contract directory | 60 | 48 | 8 |
-| Non-display subscribe | 300 | 48 shared, QQQ first | same gate |
+| Non-display subscribe | 300 | 48 QQQ | 0 |
 | Stock depth | 300 | 120 SPY | 0 |
-| Stock snapshots | 300 | 0 | 60 when coverage is thin |
-| Stock trades | 300 | 0 | 210 during basket outages |
+| Stock snapshots | 300 | 0 | 120 batched |
+| Stock trades | 300 | 0 | 270 rotated |
 
 The process has one scanner per role. Each auxiliary partition has its own
 spacing and cannot borrow primary starts. All callers on a throttled route
@@ -109,9 +114,11 @@ uses half the increase above 300 plus its current 24 starts, capped at 120.
 Unset, malformed or out-of-range values keep the current budget. Webull
 returned no quota headers on the sampled requests. The advertised 1,500
 has not been verified by saturation or established for any single route.
-The targets above total 1,082 starts per minute including fallback capacity,
-or 1,274 at the largest supported auxiliary settings. Health shows both
-connection states and receipt delays. Confirm advancing messages and
+The targets above total 1,202 starts per minute including reconnect capacity,
+or 1,394 at the largest supported auxiliary settings. Health shows
+the QQQ stream and HTTP basket separately. HTTP lag covers accepted
+snapshots and the newest accepted trade in each batch. The three-second
+freshness filter excludes stale basket data before those measurements. Confirm advancing messages and
 archive commits on both paths. Host configuration follows the separate
 reviewed procedure.
 

@@ -1,4 +1,4 @@
-"""Bounded basket fallback with a simulated clock and the real endpoint gate."""
+"""Bounded basket polling with a simulated clock and the real endpoint gate."""
 from collections import Counter
 from datetime import date
 from threading import Event
@@ -27,14 +27,10 @@ def worker(monkeypatch):
     clock = SimpleNamespace(now=AT)
     clock.time = lambda: clock.now
     scanner = SimpleNamespace(stop=Event(), inbox=feed.Inbox(OWNER), stock_tick_watermarks={},
-                              stock_tick_cuts=0, stock_ticks=Endpoint(300, 210, precise=True),
+                              stock_tick_cuts=0, stock_ticks=Endpoint(300, 270, precise=True),
                               cursors=Counter(), calls=[], clock=clock)
     monkeypatch.setattr(scanner.stock_ticks, "clock", clock.time)
     monkeypatch.setattr(ticks, "time", clock)
-    monkeypatch.setattr(feed, "connection", PRIMARY)
-    monkeypatch.setattr(feed, "auxiliary", dict(state="degraded", generation=1,
-                                               retry_at=AT+120, reason="disconnected"))
-
     def get(http, stop, gate, cfg, path, query):
         assert gate is scanner.stock_ticks and gate.admit(stop)
         assert path == "/market-data/stocks/ticks/list" and query["count"] == "200"
@@ -47,55 +43,27 @@ def worker(monkeypatch):
     return scanner
 
 
-def test_offline_only_round_robin_uses_own_budget_and_queue(worker):
-    gen = ticks.fallback(worker, None, {})
+def test_continuous_round_robin_uses_own_budget_and_queue(worker):
+    gen = ticks.collect(worker, None, {})
     for _ in range(18):
         worker.clock.now += next(gen)
     assert worker.calls == list(feed.BASKET)*2 and "QQQ" not in worker.calls
     assert worker.stock_ticks.total == 18
-    assert worker.clock.now-AT >= 18*60/210-.001
+    assert worker.clock.now-AT >= 18*60/270-.001
     assert worker.inbox.queue.empty()
     assert [s for kind, s, _, _ in worker.inbox.drain() if kind == "stock_ticks"] == worker.calls
     assert len(worker.stock_tick_watermarks) == 9
 
 
-def test_no_requests_while_connected_repairing_closed_or_throttled(worker, monkeypatch):
-    gen = ticks.fallback(worker, None, {})
-    for state in ("waiting", "connecting", "subscribed", "stopped"):
-        monkeypatch.setitem(feed.auxiliary, "state", state)
-        assert next(gen) > 0
-    monkeypatch.setitem(feed.auxiliary, "state", "degraded")
-    for connection in (None, ("other", "socket")):
-        monkeypatch.setattr(feed, "connection", connection)
-        assert next(gen) > 0
-    monkeypatch.setattr(feed, "connection", PRIMARY)
+def test_basket_does_not_depend_on_qqq_and_sleeps_while_closed(worker, monkeypatch):
+    gen = ticks.collect(worker, None, {})
     worker.clock.now = OPEN-6*3600
-    assert next(gen) > 0
-    worker.clock.now = AT+120
-    assert next(gen) > 0
+    assert next(gen) > 0 and not worker.calls
     worker.clock.now = AT
-    worker.stock_ticks.paused_until = AT+60
-    assert next(gen) > 0
-    worker.clock.now += 60
-    monkeypatch.setattr(feed, "auxiliary", dict(state="degraded", generation=1, missing=["AAPL"]))
-    assert next(gen) > 0
-    assert not worker.calls and not worker.stock_ticks.total
-
-
-@pytest.mark.parametrize("transition", [dict(state="subscribed"), dict(state="connecting"),
-                                       dict(generation=2), dict(retry_at=AT+240)])
-def test_reconnect_or_new_outage_during_read_discards_reply(worker, monkeypatch, transition):
-    original = ticks.get
-
-    def reconnect(*args):
-        response = original(*args)
-        feed.auxiliary.update(transition)
-        return response
-
-    monkeypatch.setattr(ticks, "get", reconnect)
-    next(ticks.fallback(worker, None, {}))
-    assert worker.calls == ["NVDA"]
-    assert not worker.stock_tick_watermarks and not list(worker.inbox.drain())
+    for primary in (None, PRIMARY, None):
+        monkeypatch.setattr(feed, "connection", primary)
+        worker.clock.now += next(gen)
+    assert worker.calls == list(feed.BASKET[:3])
 
 
 def test_overlapping_replies_preserve_multiplicity_across_restart(worker, monkeypatch):
@@ -110,7 +78,7 @@ def test_overlapping_replies_preserve_multiplicity_across_restart(worker, monkey
     monkeypatch.setattr(ticks, "get", get)
     for _ in range(3):
         worker.cursors["stock_ticks"] = 0
-        next(ticks.fallback(worker, None, {}))
+        next(ticks.collect(worker, None, {}))
     assert worker.stock_tick_watermarks == {"NVDA": int(AT*1000)}
     assert [batch for _, _, _, batch in worker.inbox.drain()] == [
         [(AT-.3, 459.36, 80, ""), (AT-.1, 459.36, 80, "B"), (AT-.1, 459.36, 80, "B")],
@@ -121,7 +89,7 @@ def test_overlapping_replies_preserve_multiplicity_across_restart(worker, monkey
 def test_full_fresh_reply_without_overlap_flags_possible_cut_once(worker, monkeypatch):
     data = dict(symbol="NVDA", result=[trade(AT-i/1000) for i in range(200)])
     monkeypatch.setattr(ticks, "get", lambda *args: (data, int(AT*1e9), AT))
-    gen = ticks.fallback(worker, None, {})
+    gen = ticks.collect(worker, None, {})
     next(gen)
     worker.cursors["stock_ticks"] = 0
     next(gen)

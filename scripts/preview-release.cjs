@@ -98,7 +98,7 @@ function contextFeed(status) {
       connections:{
         qqq:{state:"subscribed",since:now-900,heartbeat:now-2,quote:now-.4,tick:now-.6,dropped:0,failures:0,rejected:0,
           latency:{quote:{count:2620,late:0,last_ms:116,max_ms:478},tick:{count:6725,late:0,last_ms:105,max_ms:826}}},
-        basket:{state:"subscribed",since:now-896,heartbeat:now-13,quote:now-.7,tick:now-.3,dropped:0,failures:0,rejected:0,
+        basket:{state:"polling",since:now-896,quote:now-.7,tick:now-.3,failures:0,rejected:0,
           latency:{quote:{count:14470,late:1,last_ms:206,max_ms:3104},tick:{count:36748,late:3,last_ms:231,max_ms:3682}}}},
       endpoints:{snapshots:{rpm:185,target:270,limit:300,errors:0,throttles:0,retry:0,status:"ok",last_ok:now-1},
         context_snapshots:{rpm:22,target:24,limit:300,errors:0,throttles:0,retry:0,status:"ok",last_ok:now-2}}}};
@@ -379,6 +379,7 @@ async function preview() {
       if (section === "Health") {
         const connections = contextPanel.getByRole("table",{name:"Webull connections"});
         assert.equal(await connections.locator("tbody tr").count(),2);
+        await connections.getByText("polling",{exact:true}).waitFor();
         await contextPanel.getByRole("table",{name:"Webull endpoints"}).waitFor();
       }
       await capture("context-"+section.toLowerCase());

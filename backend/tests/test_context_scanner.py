@@ -40,7 +40,7 @@ def worker(monkeypatch, tmp_path):
     for key in ("SNAPSHOT", "TICK"):
         monkeypatch.delenv(f"TOPSIGNAL_WEBULL_CONFIRMED_OPTION_{key}_RPM", raising=False)
     for key, limit, target in (("snapshots", 300, 270), ("ticks", 300, 270), ("subscribe", 300, 48),
-                               ("directory", 60, 48), ("stock_snapshots", 300, 60)):
+                               ("directory", 60, 48), ("stock_snapshots", 300, 120)):
         monkeypatch.setattr(qqq_health, key, qqq_health.Endpoint(limit, target))
     clock = Clock()
     monkeypatch.setattr(scan, "time", clock)
@@ -87,8 +87,8 @@ def test_extra_capacity_requires_explicit_per_route_enrollment(worker, monkeypat
     assert qqq_health.snapshots.target == 270
 
 
-@pytest.mark.parametrize("higher, total", [(False, 1082), (True, 1274)])
-def test_partitions_fit_premium_even_with_all_fallbacks_active(worker, monkeypatch, higher, total):
+@pytest.mark.parametrize("higher, total", [(False, 1202), (True, 1394)])
+def test_partitions_fit_premium_with_concurrent_basket_polling(worker, monkeypatch, higher, total):
     if higher:
         for key in ("SNAPSHOT", "TICK"):
             monkeypatch.setenv(f"TOPSIGNAL_WEBULL_CONFIRMED_OPTION_{key}_RPM", "1500")
@@ -245,22 +245,32 @@ def test_market_poll_cooldown_allows_other_route_and_records_possible_cut(worker
     assert worker.rotation.last[code] == AT and worker.rotation.cuts == 1
 
 
-def test_equities_use_bounded_extended_hours_fallback_after_silence(worker, monkeypatch):
+def test_equities_use_bounded_extended_hours_polling(worker, monkeypatch):
     scan.time.now = AT+8.5*3600
     def get(http, stop, gate, cfg, endpoint, query):
         assert endpoint == scan.STOCKS_PATH and gate is qqq_health.stock_snapshots
         assert query["extend_hour_required"] == "true" and query["overnight_required"] == "false"
-        assert set(query["symbols"].split(",")) == set(feed.EQUITIES)
+        assert set(query["symbols"].split(",")) == set(feed.BASKET)
         return [dict(symbol="SPY")], int(scan.time.now*1e9), 0
     monkeypatch.setattr(scan, "get", get)
     next(worker.equities(None, {}))
     assert list(worker.inbox.drain()) == [("stocks", None, scan.time.now, [dict(symbol="SPY")])]
 
 
-def test_snapshot_fallback_has_no_path_to_subscribe_on_qqq(worker, monkeypatch):
+def test_price_polling_and_queue_are_independent_of_qqq(worker, monkeypatch):
     monkeypatch.setattr(feed, "connection", (OWNER, "primary"))
-    worker.last_equity = AT
-    assert next(worker.equities(None, {})) == 1
+    def get(http, stop, gate, cfg, endpoint, query):
+        assert "QQQ" not in query["symbols"] and gate.admit(scan.time)
+        scan.time.now += .15
+        return [], int(scan.time.now*1e9), 0
+    monkeypatch.setattr(scan, "get", get)
+    assert next(worker.equities(None, {})) == pytest.approx(.35)
+    assert worker.inbox.queue.empty() and worker.inbox.basket.qsize() == 1
+    for _ in range(worker.inbox.basket.maxsize):
+        worker.inbox.push(("stocks", None, AT, []), auxiliary=True)
+    worker.inbox.push(("tick", "QQQ", AT, ()))
+    assert worker.inbox.dropped == 1
+    assert next(worker.inbox.drain())[:2] == ("tick", "QQQ")
     assert not hasattr(scan, "request") and not hasattr(scan, "SUBSCRIBE")
     assert worker.stock_ticks is not qqq_health.ticks
     assert worker.stock_ticks.target < worker.stock_ticks.limit

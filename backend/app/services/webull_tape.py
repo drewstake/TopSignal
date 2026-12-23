@@ -105,12 +105,12 @@ def numeric(value, *, zero=False):
     return value
 
 
-def decode(topic, raw, received_ns, *, auxiliary=False):
+def decode(topic, raw, received_ns):
     if topic not in ("quote", "tick") or len(raw) > 65536:
         raise ValueError("Unexpected message")
     msg = MESSAGES[topic.title()].FromString(raw)
     info = msg.basic
-    if info.symbol not in (context_feed.BASKET if auxiliary else ("QQQ",)) or not info.timestamp:
+    if info.symbol != "QQQ" or not info.timestamp:
         raise ValueError("Unmatched message")
     values = [received_ns, topic, info.timestamp, info.instrument_id, info.trading_session]
     if topic == "tick":
@@ -126,7 +126,7 @@ def decode(topic, raw, received_ns, *, auxiliary=False):
                 values += [None, None]
     if any(isinstance(x, str) and len(x) > 64 for x in values):
         raise ValueError("Oversized field")
-    return (info.symbol, tuple(values)) if auxiliary else tuple(values)
+    return tuple(values)
 
 
 def notice_drops(raw):
@@ -150,10 +150,13 @@ class Latency:
         age = received-int(stamp)*1_000_000
         if age < 0:
             return
+        self.record(kind, age/1e6)
+
+    def record(self, kind, age_ms):
         metrics = self.values[kind]
         metrics["count"] += 1
-        metrics["late"] += int(age > 3_000_000_000)
-        metrics["last_ms"] = round(age/1e6, 3)
+        metrics["late"] += int(age_ms > 3000)
+        metrics["last_ms"] = round(age_ms, 3)
         metrics["max_ms"] = max(metrics["max_ms"], metrics["last_ms"])
 
     def snapshot(self):
@@ -309,16 +312,12 @@ def connect(client, stop):
     return not stop.is_set()
 
 
-def enroll(stop, cfg, session_id, symbols, category, *, primary=None):
+def enroll(stop, cfg, session_id):
     if not subscribe.admit(stop):
         return False
-    # Recheck after waiting on the gate. A primary reconnect invalidates a
-    # secondary worker's outstanding subscription or same-session repair.
-    if primary is not None and primary != context_feed.connection:
-        raise FeedFailure("primary_changed", 60)
     started = subscribe.clock()
     try:
-        request(cfg, SUBSCRIBE, dict(session_id=session_id, symbols=list(symbols), category=category,
+        request(cfg, SUBSCRIBE, dict(session_id=session_id, symbols=["QQQ"], category="US_ETF",
                                      sub_types=["QUOTE", "TICK"]))
     except Exception as exc:
         subscribe.finish(started, str(exc) if isinstance(exc, FeedFailure) else "unavailable",
@@ -340,7 +339,7 @@ def stream(stop, path, owner, folder, health):
         prepare(db, folder)
         try:
             report(folder, health, "connecting")
-            if not connect(client, stop) or not enroll(stop, cfg, batch.capture, ["QQQ"], "US_ETF"):
+            if not connect(client, stop) or not enroll(stop, cfg, batch.capture):
                 return
             subscribed = time.time()
             context_feed.connection = (owner, batch.capture)

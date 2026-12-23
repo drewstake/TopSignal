@@ -54,6 +54,50 @@ def test_evening_observed_volume_momentum_and_missing_values():
     assert repeat["qqq"]["sell"] == 112 and repeat["qqq"]["buy"] == 28
 
 
+def test_trades_arriving_after_same_price_snapshot_count_once_on_observation():
+    calc = Participation()
+    for i in range(76):
+        t = NOW+i
+        mark = dict(at=t, price=100)
+        if i == 5:
+            mark.update(volume=10, turnover=1000, buy=0, sell=10)
+        before = calc.update(t, None, {"NVDA": mark})["stocks"][0]
+    assert before["volume"] is None and before["vwap_source"] is None
+    batch = dict(mark, volume=10, turnover=990, buy=8, sell=2, trade_received=t+.5)
+    first = calc.update(t+1, None, {"NVDA": batch})["stocks"][0]
+    batch["trade_received"] = t+1.5
+    second = calc.update(t+2, None, {"NVDA": batch})["stocks"][0]
+    repeat = calc.update(t+3, None, {"NVDA": batch})["stocks"][0]
+    assert len(calc.equities["NVDA"].rows) == 76
+    assert before["volume"] is None and first["volume"] == 10
+    assert second == repeat and second["volume"] == 20
+    assert (second["buy"], second["sell"], second["volume_ratio"]) == (16, 4, 8)
+    assert second["vwap_source"] == "sampled_60s" and second["above_vwap"]
+    for i in range(4, 18):
+        price = dict(at=t+i, price=100)
+        result = calc.update(t+i, None, {"NVDA": price})["stocks"][0]
+        if i == 16:
+            assert result["volume"] == 10
+    assert result["volume"] is None and result["vwap_source"] == "sampled_60s"
+
+
+def test_future_regressing_and_stale_trade_receipts_are_ignored_and_gaps_reset_volume():
+    calc = Participation()
+    mark = dict(price=100, volume=5, turnover=500, buy=4, sell=1)
+    for i, receipt in enumerate((NOW, NOW+2, NOW, NOW+1, NOW+.5, NOW+1.5)):
+        inputs = {"QQQ": dict(mark, at=NOW+i, trade_received=receipt)}
+        result = calc.update(NOW+i, None, inputs)["qqq"]
+        assert result["volume"] == (5 if i < 3 else 10)
+    # A future price cannot import trades or advance the receipt watermark.
+    future = dict(mark, at=NOW+7, trade_received=NOW+6)
+    assert calc.update(NOW+6, None, {"QQQ": future})["qqq"] is None
+    valid = calc.update(NOW+7, None, {"QQQ": future})["qqq"]
+    assert valid["volume"] == 15
+    calc.update(NOW+12, None, {})
+    resumed = calc.update(NOW+18, None, {"QQQ": dict(at=NOW+18, price=100)})["qqq"]
+    assert resumed["volume"] is None and resumed["buy"] is None
+
+
 def test_low_break_seven_hold_reclaim_and_immutable_review():
     calc = warmed()
     t = NOW+300

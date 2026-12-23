@@ -12,7 +12,7 @@ import threading
 import time
 import zlib
 
-from . import context_feed, context_stream, qqq_health
+from . import context_feed, qqq_health
 from .context_options import ContextOptions
 from .context_participation import Participation, equity_session
 from .context_scanner import Scanner
@@ -20,7 +20,7 @@ from .nasdaq_gex_store import DailyWalls, MARK_TTL, store_path
 from .probabilistic_shadow import cache_root
 from .qqq_collector import collector, recorder
 from .qqq_levels import CONTRACT, Quote, TRADING_TZ, number
-from .webull_tape import PURPOSE, owner_hash, report
+from .webull_tape import PURPOSE, Latency, owner_hash, report
 
 STORE = "webull-context-v1"
 LIMIT = 32*1024**3
@@ -96,14 +96,24 @@ class Archive:
 
 
 class Equities:
-    def __init__(self, watermarks=None):
+    def __init__(self):
         self.marks = {}
         self.trades = {}
-        self.activity = {}
         self.period = None
-        # A stream trade may have only second precision. Do not count the intersection
-        # of an HTTP reply and a stream subscription twice at either handover.
-        self.watermarks = watermarks if watermarks is not None else {}
+        self.receipts = {}
+        self.latency = Latency()
+
+    def delivered(self, kind, received, provider):
+        self.receipts.setdefault("since", received)
+        self.receipts[kind] = received
+        self.latency.record(kind, (received-provider)*1000)
+
+    def http_health(self, now):
+        period = equity_session(now)
+        state = "closed" if period == "closed" else "polling"
+        if period == "regular" and any(now-self.receipts.get(k, 0) > 8 for k in ("quote", "tick")):
+            state = "degraded"
+        return dict(self.receipts, state=state, latency=self.latency.snapshot())
 
     def mark(self, symbol, stamp, received, price, source):
         if symbol not in context_feed.EQUITIES or not 0 <= received-stamp <= 3:
@@ -118,28 +128,30 @@ class Equities:
             self.period = period
         return period
 
-    def trade(self, symbol, executed, price, volume, side, source):
-        times = self.watermarks.setdefault(symbol, {})
-        if int(executed) <= times.get("tick" if source == "rest" else "rest", 0):
-            return False
-        times[source] = max(int(executed), times.get(source, 0))
+    def trade(self, symbol, received, price, volume, side):
         trade = self.trades.setdefault(symbol, Counter())
+        trade["trade_received"] = max(received, trade["trade_received"])
         trade["volume"] += volume
         trade["turnover"] += volume*price
         trade["buy"] += volume if side == "B" else 0
         trade["sell"] += volume if side == "S" else 0
-        return True
 
-    def fallback(self, symbol, received, rows):
+    def stock_ticks(self, symbol, received, rows):
         period = self.session(received)
         if symbol not in context_feed.BASKET or period == "closed":
             return
+        latest = 0
         for executed, price, volume, side in rows:
-            if (0 <= received-executed <= 3 and equity_session(executed) == period
-                    and self.trade(symbol, executed, price, volume, side, "rest")):
+            if 0 <= received-executed <= 3 and equity_session(executed) == period:
+                self.trade(symbol, received, price, volume, side)
                 self.mark(symbol, executed, received, price, "rest")
+                latest = max(latest, executed)
+        if latest:
+            self.delivered("tick", received, latest)
 
     def stream(self, kind, symbol, received, row):
+        if symbol != "QQQ":
+            return
         stamp = number(row[2], 1e14)/1000
         period = self.session(received)
         if period == "closed" or not 0 <= received-stamp <= 3 or equity_session(stamp) != period:
@@ -162,21 +174,42 @@ class Equities:
             if not 0 <= received-executed <= 3 or equity_session(executed) != period:
                 return
             price, volume = number(row[6], 1e5), number(row[7], 1e9)
-            self.trade(symbol, executed, price, volume, row[8], "tick")
-        self.activity[symbol] = received
+            self.trade(symbol, received, price, volume, row[8])
         self.mark(symbol, stamp, received, price, kind)
 
     def snapshots(self, rows, received):
-        extended = equity_session(received) in ("premarket", "evening")
+        period = equity_session(received)
+        if period == "closed":
+            return
+        extended = period != "regular"
+        seen = set()
         for row in rows:
-            if str(row.get("delay_minutes", 0)) != "0":
+            if not isinstance(row, dict) or str(row.get("delay_minutes", 0)) != "0":
                 continue
-            try:
-                stamp = number(row["extend_hour_last_trade_time" if extended else "last_trade_time"], 1e14)/1000
-                price = number(row["extend_hour_last_price" if extended else "price"], 1e5)
-                self.mark(row["symbol"], stamp, received, price, "snapshot")
-            except (ValueError, TypeError, KeyError):
+            symbol = row.get("symbol")
+            if symbol not in context_feed.BASKET or symbol in seen:
                 continue
+            seen.add(symbol)
+            newest = 0
+            # Prefer the newest validated observation, using midpoint for ties.
+            for quote in (False, True):
+                try:
+                    if quote:
+                        stamp = number(row["quote_time"], 1e14)/1000
+                        bid, ask = (number(row[i], 1e5) for i in ("bid", "ask"))
+                        if not 0 < ask-bid <= max(.10, bid*.001):
+                            continue
+                        price = (bid+ask)/2
+                    else:
+                        stamp = number(row["extend_hour_last_trade_time" if extended else "last_trade_time"], 1e14)/1000
+                        price = number(row["extend_hour_last_price" if extended else "price"], 1e5)
+                    if 0 <= received-stamp <= 3 and equity_session(stamp) == period:
+                        self.mark(symbol, stamp, received, price, "midpoint" if quote else "snapshot")
+                        newest = max(newest, stamp)
+                except (ValueError, TypeError, KeyError, OverflowError):
+                    continue
+            if newest:
+                self.delivered("quote", received, newest)
 
     def sample(self, now):
         period = equity_session(now)
@@ -243,7 +276,6 @@ class Observer:
         self.last = self.gaps = self.rejected = 0
         self.contract = None
         self.connection = None
-        self.generation = context_feed.auxiliary.get("generation", 0)
         self.missing = set()
 
     def drain(self):
@@ -255,9 +287,7 @@ class Observer:
                 elif kind == "stocks":
                     self.equities.snapshots(rows, stamp)
                 elif kind == "stock_ticks":
-                    aux = context_feed.auxiliary
-                    if aux.get("state") == "degraded" and aux.get("retry_at", 0) > stamp:
-                        self.equities.fallback(name, stamp, rows)
+                    self.equities.stock_ticks(name, stamp, rows)
                 elif kind == "snapshots":
                     accepted = self.options.snapshots(name, rows, stamp)
                     if name != "QQQ":
@@ -283,12 +313,12 @@ class Observer:
 
     def sample(self):
         connection = context_feed.connection
-        generation = context_feed.auxiliary.get("generation", 0)
-        if (self.connection and self.connection != connection) or generation != self.generation:
+        if self.connection and self.connection != connection:
             self.gaps += 1
-            self.equities = Equities(self.equities.watermarks)
+            self.equities.marks.pop("QQQ", None)
+            self.equities.trades.pop("QQQ", None)
             self.participation = Participation()
-        self.connection, self.generation = connection, generation
+        self.connection = connection
         inputs, prints = self.drain()
         book = future = None
         try:
@@ -303,7 +333,6 @@ class Observer:
             self.gaps += 1
         self.last = now
         equities = self.equities.sample(now)
-        self.scanner.last_equity = min(self.equities.activity.get(s, 0) for s in context_feed.EQUITIES)
         missing = set(context_feed.EQUITIES)-equities.keys() if equity_session(now) != "closed" else set()
         self.gaps += len(missing-self.missing)
         self.missing = missing
@@ -326,25 +355,21 @@ class Observer:
         self.archive.save(frame, prints)
         return frame
 
-    @staticmethod
-    def connections(now):
-        def public(stream):
-            safe = {k: stream[k] for k in ("since", "heartbeat", "quote", "tick", "latency",
-                    "dropped", "failures", "rejected", "reported_drops", "generation", "retry_at",
-                    "primary_repairs", "repair_at", "cooldowns")
-                    if k in stream}
-            state = stream.get("state", "connecting")
-            if state == "subscribed" and now-max(safe.get(k) or 0 for k in (
-                    "since", "heartbeat", "quote", "tick")) > 100:
-                state = "degraded"
-            return dict(safe, state=state)
-        return dict(qqq=public(qqq_health.health.stream), basket=public(context_feed.auxiliary))
+    def connections(self, now):
+        stream = qqq_health.health.stream
+        primary = {k: stream[k] for k in ("since", "heartbeat", "quote", "tick", "latency",
+                                           "dropped", "failures", "rejected") if k in stream}
+        state = stream.get("state", "connecting")
+        if state == "subscribed" and now-max(primary.get(k) or 0 for k in (
+                "since", "heartbeat", "quote", "tick")) > 100:
+            state = "degraded"
+        return dict(qqq=dict(primary, state=state), basket=self.equities.http_health(now))
 
     def health(self, now):
         feeds = self.connections(now)
         stream = feeds["qqq"]
         state = stream["state"]
-        if state == "subscribed" and (not self.connection or feeds["basket"]["state"] != "subscribed"):
+        if state == "subscribed" and (not self.connection or feeds["basket"]["state"] == "degraded"):
             state = "degraded"
         if state == "subscribed":
             if equity_session(now) == "closed":
@@ -354,7 +379,7 @@ class Observer:
         rotation = self.scanner.rotation
         cuts = rotation.cuts+self.scanner.stock_tick_cuts
         return dict(stream=state, heartbeat=stream.get("heartbeat"), storage=self.archive.status,
-                    connections=feeds, premium=all(s["state"] == "subscribed" for s in feeds.values()),
+                    connections=feeds, premium=stream["state"] == "subscribed" and feeds["basket"]["state"] == "polling",
                     expanded=rotation.expanded, beyond_200=rotation.beyond_200,
                     endpoints=self.scanner.endpoints(), saved=self.archive.saved, failed=self.archive.failed,
                     dropped=self.inbox.dropped+sum(v.get("dropped") or 0 for v in feeds.values()),
@@ -418,10 +443,9 @@ async def supervise():
     scanner = Scanner(stop, root, path, context_feed.Inbox(owner))
     context_feed.active = scanner.inbox
     loop = asyncio.get_running_loop()
-    with ThreadPoolExecutor(max_workers=7, thread_name_prefix="webull-context") as pool:
+    with ThreadPoolExecutor(max_workers=6, thread_name_prefix="webull-context") as pool:
         tasks = [loop.run_in_executor(pool, scanner.run, role)
-                 for role in ("listings", "options", "equities", "stock_fallback")]
-        tasks.append(loop.run_in_executor(pool, context_stream.run, stop, root, path, scanner.inbox))
+                 for role in ("listings", "options", "equities", "stock_trades")]
         worker = asyncio.gather(loop.run_in_executor(pool, observe, stop, root, status, scanner, pool), *tasks)
         try:
             await asyncio.shield(worker)
