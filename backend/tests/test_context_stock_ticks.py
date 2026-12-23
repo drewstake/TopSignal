@@ -27,13 +27,14 @@ def worker(monkeypatch):
     clock = SimpleNamespace(now=AT)
     clock.time = lambda: clock.now
     scanner = SimpleNamespace(stop=Event(), inbox=feed.Inbox(OWNER), stock_tick_watermarks={},
+                              stock_expanded=0, stock_beyond_200=0,
                               stock_tick_cuts=0, stock_ticks=Endpoint(300, 270, precise=True),
                               cursors=Counter(), calls=[], clock=clock)
     monkeypatch.setattr(scanner.stock_ticks, "clock", clock.time)
     monkeypatch.setattr(ticks, "time", clock)
     def get(http, stop, gate, cfg, path, query):
         assert gate is scanner.stock_ticks and gate.admit(stop)
-        assert path == "/market-data/stocks/ticks/list" and query["count"] == "200"
+        assert path == "/market-data/stocks/ticks/list" and query["count"] == "1000"
         symbol = query["symbol"]
         assert query["category"] == ("US_ETF" if symbol == "SPY" else "US_STOCK")
         scanner.calls.append(symbol)
@@ -87,14 +88,38 @@ def test_overlapping_replies_preserve_multiplicity_across_restart(worker, monkey
 
 
 def test_full_fresh_reply_without_overlap_flags_possible_cut_once(worker, monkeypatch):
-    data = dict(symbol="NVDA", result=[trade(AT-i/1000) for i in range(200)])
+    data = dict(symbol="NVDA", result=[trade(AT-i/1000) for i in range(1000)])
     monkeypatch.setattr(ticks, "get", lambda *args: (data, int(AT*1e9), AT))
     gen = ticks.collect(worker, None, {})
     next(gen)
     worker.cursors["stock_ticks"] = 0
     next(gen)
     assert worker.stock_tick_cuts == 1
-    assert [len(batch) for _, _, _, batch in worker.inbox.drain()] == [200]
+    assert worker.stock_expanded == 2 and worker.stock_beyond_200 == 800
+    assert [len(batch) for _, _, _, batch in worker.inbox.drain()] == [1000]
+
+
+def test_adaptive_window_only_changes_the_next_request_for_the_busy_symbol(worker, monkeypatch):
+    worker.clock.now = OPEN+1800
+    sizes = []
+    def get(http, stop, gate, cfg, path, query):
+        sizes.append(query["count"])
+        at = worker.clock.now
+        rows = [trade(at-i/1000) for i in range(360)] if len(sizes) == 1 else []
+        return dict(symbol=query["symbol"], result=rows), int(at*1e9), at
+    monkeypatch.setattr(ticks, "get", get)
+    gen = ticks.collect(worker, None, {})
+    for index, delta in [(0, 0), (1, 1), (0, 1), (0, 90)]:
+        worker.cursors["stock_ticks"] = index
+        worker.clock.now += delta
+        next(gen)
+    assert sizes == ["500", "500", "1000", "500"]
+    assert worker.stock_beyond_200 == 160 and worker.stock_tick_cuts == 0
+    assert ticks.depth(OPEN-1, OPEN+90) == 200
+    assert ticks.depth(OPEN+900, 0) == 500
+    early_open, early_close = session(date(2026, 12, 24))
+    assert ticks.depth(early_open, 0) == ticks.depth(early_close-600, 0) == 1000
+    assert ticks.depth(early_close, 0) == 200
 
 
 @pytest.mark.parametrize("response", [None, {}, dict(symbol="QQQ", result=[]),

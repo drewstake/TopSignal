@@ -68,8 +68,12 @@ and recent trades. On peteamdpc a single stock snapshot request returned
 all nine names with timed bid, ask and last prices. Each observation uses
 the freshest valid price and prefers a checked midpoint on a tie. Poll
 up to twice per second. Rotate trade requests at up to 270 per minute,
-roughly once every two seconds per symbol. Only the latest 200 rows,
-within three seconds and in the active session, qualify. A per-symbol
+roughly once every two seconds per symbol. The first 161 seconds of HTTP
+collection had eight full 200-row stock windows. The host verified 1,000
+rows on NVDA and SPY. Use 1,000 during the first 15 and last ten regular
+minutes and for 90 seconds after a stock returns 100 or more new trades.
+Use 500 elsewhere in regular hours and 200 outside them. Only trades
+within three seconds and in the active session qualify. A per-symbol
 millisecond watermark filters overlap. Late additions at the same timestamp
 can be missed. Count each received batch once even if the corresponding
 price already arrived by snapshot. The observer has a separate bounded

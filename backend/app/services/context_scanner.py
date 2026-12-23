@@ -200,6 +200,7 @@ class Scanner:
         self.stock_ticks = qqq_health.Endpoint(300, 270, precise=True)
         self.stock_tick_watermarks = {}
         self.stock_tick_cuts = 0
+        self.stock_expanded = self.stock_beyond_200 = 0
         self.due = {}
         self.cursors = Counter()
 

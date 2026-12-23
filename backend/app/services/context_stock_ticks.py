@@ -1,21 +1,23 @@
 """Sample basket trades without opening a competing Webull streaming session."""
+from datetime import datetime
 import time
 
 from . import context_feed
 from .context_participation import equity_session
-from .qqq_levels import number
+from .qqq_levels import TRADING_TZ, number, session
 from .webull_chain import get
 from .webull_tape import FeedFailure
 
 TICKS = "/market-data/stocks/ticks/list"
 COUNT = 200
+DEEP = 1000
 SESSIONS = {"premarket": "PRE", "regular": "RTH", "evening": "ATH"}
 
 
-def _trades(data, symbol, received, previous):
+def _trades(data, symbol, received, previous, limit=COUNT):
     if (not isinstance(data, dict) or data.get("symbol") != symbol
             or str(data.get("delay_minutes", 0)) != "0"
-            or not isinstance(data.get("result"), list) or len(data["result"]) > COUNT):
+            or not isinstance(data.get("result"), list) or len(data["result"]) > limit):
         raise FeedFailure("unverified_stock_ticks")
     session = equity_session(received)
     accepted = []
@@ -49,24 +51,42 @@ def _trades(data, symbol, received, previous):
     return accepted, newest
 
 
+def depth(now, busy_until):
+    # Use the largest tested window around the auctions and on busy names.
+    # A quiet print stream need not transfer yesterday's history on each poll.
+    hours = session(datetime.fromtimestamp(now, TRADING_TZ).date())
+    if hours and hours[0] <= now < hours[1]:
+        if now-hours[0] < 900 or hours[1]-now <= 600 or now < busy_until:
+            return DEEP
+        return 500
+    return COUNT
+
+
 def collect(scanner, http, cfg):
-    """Persist only one millisecond watermark per symbol across worker retries."""
+    """Keep the millisecond watermark across retries. Never expand by making extra calls."""
     gate = scanner.stock_ticks
     marks = scanner.stock_tick_watermarks
+    busy = {}
     while True:
-        if equity_session(time.time()) == "closed":
+        now = time.time()
+        if equity_session(now) == "closed":
             yield 1
             continue
         symbol = context_feed.BASKET[scanner.cursors["stock_ticks"] % len(context_feed.BASKET)]
         scanner.cursors["stock_ticks"] += 1
         category = "US_ETF" if symbol == "SPY" else "US_STOCK"
+        limit = depth(now, busy.get(symbol, 0))
         data, ns, _ = get(http, scanner.stop, gate, cfg, TICKS,
-                          dict(symbol=symbol, category=category, count=str(COUNT)))
+                          dict(symbol=symbol, category=category, count=str(limit)))
         received = ns/1e9
-        trades, newest = _trades(data, symbol, received, marks.get(symbol, 0))
+        trades, newest = _trades(data, symbol, received, marks.get(symbol, 0), limit)
+        if limit > COUNT:
+            scanner.stock_expanded += 1
+            scanner.stock_beyond_200 += max(0, len(trades)-COUNT)
         if trades:
-            # All 200 rows new within the fresh window means overlap is unknown.
-            if len(trades) == COUNT:
+            if len(trades) >= COUNT//2:
+                busy[symbol] = received+90
+            if len(trades) == limit:
                 scanner.stock_tick_cuts += 1
             marks[symbol] = newest
             scanner.inbox.push(("stock_ticks", symbol, received, trades), auxiliary=True)

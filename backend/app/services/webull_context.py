@@ -347,6 +347,7 @@ class Observer:
                      qqq_levels=qqq, nq_levels=native, gaps=self.gaps, dropped=self.inbox.dropped,
                      cuts=self.scanner.rotation.cuts, omitted=self.scanner.rotation.missing,
                      stock_tick_cuts=self.scanner.stock_tick_cuts, connections=self.connections(now),
+                     stock_expanded=self.scanner.stock_expanded, stock_beyond_200=self.scanner.stock_beyond_200,
                      expanded=self.scanner.rotation.expanded, beyond_200=self.scanner.rotation.beyond_200,
                      rejected=self.rejected, provider_drop=qqq_health.health.stream.get("dropped"),
                      absent=sorted(missing), failed=self.archive.failed, native_ms=self.native.latency_ms)
@@ -381,6 +382,7 @@ class Observer:
         return dict(stream=state, heartbeat=stream.get("heartbeat"), storage=self.archive.status,
                     connections=feeds, premium=stream["state"] == "subscribed" and feeds["basket"]["state"] == "polling",
                     expanded=rotation.expanded, beyond_200=rotation.beyond_200,
+                    stock_expanded=self.scanner.stock_expanded, stock_beyond_200=self.scanner.stock_beyond_200,
                     endpoints=self.scanner.endpoints(), saved=self.archive.saved, failed=self.archive.failed,
                     dropped=self.inbox.dropped+sum(v.get("dropped") or 0 for v in feeds.values()),
                     rejected=self.rejected, stock_tick_cuts=self.scanner.stock_tick_cuts,
