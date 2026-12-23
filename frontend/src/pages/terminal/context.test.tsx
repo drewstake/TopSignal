@@ -104,6 +104,29 @@ describe("Terminal market context",() => {
     expect(loadLayouts("custom").current).toMatchObject({tab:"Context",flags:{ndx:true},context:{stocks:false,event:true}});
   });
 
+  it("shows each connection independently while retaining recorder and endpoint health",() => {
+    const desk = makeDesk();
+    const health = {stream:"degraded",storage:"recording",premium:true,heartbeat:now-1,
+      dropped:0,gaps:0,saved:20,endpoints:{snapshots:{status:"ok",rpm:251,target:270,limit:300,errors:0,throttles:0,retry:0}}};
+    desk.context.set(contextView({...feed,health},id,now,true));
+    const {getByRole,getByText,queryByRole} = render(<ContextPanel desk={desk} layout={layout} change={vi.fn()}/>);
+    fireEvent.click(getByRole("button",{name:"Health"}));
+    expect(queryByRole("table",{name:"Webull connections"})).toBeNull();
+    expect(getByText("Heartbeat · 10:00:59 ET")).toBeTruthy();
+    const connections = {
+      qqq:{state:"subscribed",heartbeat:now-12,quote:now-2,tick:now-1,dropped:0,
+        latency:{quote:{last_ms:102,max_ms:5025,count:42,late:2},tick:{last_ms:163,max_ms:3900,count:94,late:3}}},
+      basket:{state:"connecting",heartbeat:0,dropped:null},
+    };
+    act(() => desk.context.set(contextView({...feed,health:{...health,connections}},id,now,true)));
+    const cells = (name:string) => [...getByRole("row",{name:new RegExp("^"+name)}).querySelectorAll("td")].map(c => c.textContent);
+    expect(cells("QQQ")).toEqual(["QQQ","subscribed","10:00:48","10:00:58","102 ms","10:00:59","163 ms","5,025 ms","5","0"]);
+    expect(cells("SPY")).toEqual(["SPY + basket","connecting","—","—","—","—","—","—","—","—"]);
+    expect(getByText("5,025 ms").title).toContain("42 messages, 2 late");
+    expect(getByText("20 saved · — failed")).toBeTruthy();
+    expect(getByRole("table",{name:"Webull endpoints"}).textContent).toContain("snapshots");
+  });
+
   it("distinguishes sampled events from trading advice and removes data on failure",() => {
     const desk = makeDesk();
     desk.context.set(contextView(feed,id,now,true));

@@ -1,4 +1,4 @@
-"""Private QQQ Level 1 capture and isolated optional equity fan-out."""
+"""Dedicated QQQ Level 1 capture. Basket traffic stays on its own connection."""
 import asyncio
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -105,12 +105,12 @@ def numeric(value, *, zero=False):
     return value
 
 
-def decode(topic, raw, received_ns, *, multiplex=False):
+def decode(topic, raw, received_ns, *, auxiliary=False):
     if topic not in ("quote", "tick") or len(raw) > 65536:
         raise ValueError("Unexpected message")
     msg = MESSAGES[topic.title()].FromString(raw)
     info = msg.basic
-    if info.symbol not in (context_feed.EQUITIES if multiplex else ("QQQ",)) or not info.timestamp:
+    if info.symbol not in (context_feed.BASKET if auxiliary else ("QQQ",)) or not info.timestamp:
         raise ValueError("Unmatched message")
     values = [received_ns, topic, info.timestamp, info.instrument_id, info.trading_session]
     if topic == "tick":
@@ -126,7 +126,38 @@ def decode(topic, raw, received_ns, *, multiplex=False):
                 values += [None, None]
     if any(isinstance(x, str) and len(x) > 64 for x in values):
         raise ValueError("Oversized field")
-    return (info.symbol, tuple(values)) if multiplex else tuple(values)
+    return (info.symbol, tuple(values)) if auxiliary else tuple(values)
+
+
+def notice_drops(raw):
+    if len(raw) > 65536:
+        raise ValueError("Oversized notice")
+    notice = json.loads(raw)
+    if str(notice.get("type")) in {"status", "1001"}:
+        return max(0, int(notice.get("drop", 0)))
+
+
+class Latency:
+    """Fixed-size provider-to-callback timings for one connection, before disk I/O."""
+    def __init__(self):
+        self.values = {kind: dict(count=0, late=0, max_ms=0, last_ms=None) for kind in ("quote", "tick")}
+
+    def observe(self, row):
+        received, kind, stamp = row[:3]
+        # Timing diagnostics must never prevent a message from reaching the tape.
+        if not stamp.isascii() or not stamp.isdigit() or len(stamp) != 13:
+            return
+        age = received-int(stamp)*1_000_000
+        if age < 0:
+            return
+        metrics = self.values[kind]
+        metrics["count"] += 1
+        metrics["late"] += int(age > 3_000_000_000)
+        metrics["last_ms"] = round(age/1e6, 3)
+        metrics["max_ms"] = max(metrics["max_ms"], metrics["last_ms"])
+
+    def snapshot(self):
+        return {k: v.copy() for k, v in self.values.items()}
 
 
 def capacity(folder):
@@ -181,28 +212,28 @@ class Batch:
         self.capture = uuid4().hex
         self.activity = {}
         self.pending = deque()
+        self.latency = Latency()
 
     def receive(self, client, userdata, msg):
         received = time.time_ns()
         try:
             if msg.topic == "notice":
-                notice = json.loads(msg.payload)
-                if str(notice.get("type")) in {"status", "1001"}:
-                    self.health["provider_drop"] = int(notice.get("drop", 0))
+                dropped = notice_drops(msg.payload)
+                if dropped is not None:
+                    self.health["provider_drop"] = dropped
                     self.health["heartbeat"] = received/1e9
                 return
             if msg.topic == "echo":
                 return
-            symbol, row = decode(msg.topic, msg.payload, received, multiplex=True)
-            if not getattr(msg, "dup", False):
-                context_feed.offer(self.owner, msg.topic, symbol, received/1e9, row)
-            if symbol != "QQQ":
-                return
+            row = decode(msg.topic, msg.payload, received)
             self.rows.append((self.capture, *row))
             self.activity["last_"+msg.topic+"_ns"] = received
             telemetry.stream = {**telemetry.stream, msg.topic: received/1e9}
             if msg.topic == "quote":
                 quotes.append(self.owner, (row[9], row[11], row[2], received))
+            self.latency.observe(row)
+            if not getattr(msg, "dup", False):
+                context_feed.offer(self.owner, msg.topic, "QQQ", received/1e9, row)
         except (ValueError, TypeError, DecodeError, AttributeError, OverflowError):
             self.health["rejected"] += 1
 
@@ -256,42 +287,61 @@ def check_activity(health, subscribed, now):
             raise FeedFailure("quotes_silent")
 
 
-def stream(stop, path, owner, folder, health):
-    revision = path.stat().st_mtime_ns
-    cfg = load_config(path, owner)
-    batch = Batch(health, owner)
-    quotes.reset(owner)
-    client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=batch.capture,
+def stream_client(cfg, session_id, receive):
+    client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=session_id,
                          transport="websockets", reconnect_on_failure=False)
     client.username_pw_set(cfg["app_key"], uuid4().hex)
     client.tls_set()
     client.ws_set_options(path="/mqtt")
     client.connect_timeout = 4
-    client.on_message = batch.receive
-    health.update(capture=batch.capture, provider_drop=None, heartbeat=None)
+    client.on_message = receive
+    return client
+
+
+def connect(client, stop):
+    client.connect("data-api.webull.com", 8883, keepalive=30)
+    deadline = time.monotonic()+10
+    while not client.is_connected():
+        if stop.is_set():
+            return False
+        if client.loop(timeout=.25) or time.monotonic() >= deadline:
+            raise FeedFailure("mqtt_refused")
+    return not stop.is_set()
+
+
+def enroll(stop, cfg, session_id, symbols, category, *, primary=None):
+    if not subscribe.admit(stop):
+        return False
+    # Recheck after waiting on the gate. A primary reconnect invalidates a
+    # secondary worker's outstanding subscription or same-session repair.
+    if primary is not None and primary != context_feed.connection:
+        raise FeedFailure("primary_changed", 60)
+    started = subscribe.clock()
+    try:
+        request(cfg, SUBSCRIBE, dict(session_id=session_id, symbols=list(symbols), category=category,
+                                     sub_types=["QUOTE", "TICK"]))
+    except Exception as exc:
+        subscribe.finish(started, str(exc) if isinstance(exc, FeedFailure) else "unavailable",
+                         getattr(exc, "retry", 0))
+        raise
+    subscribe.finish(started)
+    return True
+
+
+def stream(stop, path, owner, folder, health):
+    revision = path.stat().st_mtime_ns
+    cfg = load_config(path, owner)
+    batch = Batch(health, owner)
+    quotes.reset(owner)
+    client = stream_client(cfg, batch.capture, batch.receive)
+    health.update(capture=batch.capture, provider_drop=None, heartbeat=None, latency=batch.latency.snapshot())
     with closing(sqlite3.connect(folder/"qqq.sqlite3", timeout=1, check_same_thread=False)) as db, \
             ThreadPoolExecutor(max_workers=1, thread_name_prefix="qqq-tape-archive") as worker:
         prepare(db, folder)
         try:
             report(folder, health, "connecting")
-            client.connect("data-api.webull.com", 8883, keepalive=30)
-            deadline = time.monotonic()+10
-            while not client.is_connected():
-                if stop.is_set():
-                    return
-                if client.loop(timeout=.25) or time.monotonic() >= deadline:
-                    raise FeedFailure("mqtt_refused")
-            if not subscribe.admit(stop):
+            if not connect(client, stop) or not enroll(stop, cfg, batch.capture, ["QQQ"], "US_ETF"):
                 return
-            started = time.monotonic()
-            try:
-                request(cfg, SUBSCRIBE, dict(session_id=batch.capture, symbols=["QQQ"], category="US_ETF",
-                                             sub_types=["QUOTE", "TICK"]))
-            except Exception as exc:
-                subscribe.finish(started, str(exc) if isinstance(exc, FeedFailure) else "unavailable",
-                                 getattr(exc, "retry", 0))
-                raise
-            subscribe.finish(started)
             subscribed = time.time()
             context_feed.connection = (owner, batch.capture)
             telemetry.stream = dict(state="subscribed", since=subscribed, failures=health.get("failures", 0))
@@ -309,11 +359,12 @@ def stream(stop, path, owner, folder, health):
                     if path.stat().st_mtime_ns != revision or owner_hash(folder.parent.parent) != owner:
                         raise FeedFailure("configuration_changed")
                     check_activity(batch.activity, subscribed, time.time())
+                    health["latency"] = batch.latency.snapshot()
                     telemetry.stream = dict(telemetry.stream, quote=batch.activity.get("last_quote_ns", 0)/1e9,
                                             tick=batch.activity.get("last_tick_ns", 0)/1e9,
                                             queued=len(batch.pending), uncommitted=health["uncommitted"],
                                             dropped=health.get("provider_drop"), heartbeat=health.get("heartbeat"),
-                                            rejected=health["rejected"])
+                                            rejected=health["rejected"], latency=health["latency"])
                     report(folder, health, "subscribed")
                     check_at = now+5
         finally:

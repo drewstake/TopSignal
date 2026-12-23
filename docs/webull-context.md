@@ -42,26 +42,34 @@ point-in-time weights, observed drop rates and backup capacity are reviewed.
 
 ## Capacity and connections
 
-Stay with current access. Estimated incremental subscription spend is $0 per
-month. The [retail Premium price](https://www.webull.com/help/faq/11064-Subscription-and-Fees)
-is $3.99 per month, but [OpenAPI permissions are separate](https://www.webull.com/developer/market-data).
-The public guides do not establish a 1,500 RPM allowance or a 500-symbol
-entitlement for this key. No uptime improvement was verified. Do not infer
-route limits from marketing totals. If a separately offered $3.99 plan is
-confirmed and purchased by the owner, that would add $3.99 per month before
-taxes. Confirm applicable endpoint ceilings before changing configuration.
+The owner upgraded the market-data plan on December 23, 2026. The console
+shows five connections, 500 symbols and 1,500 HTTP requests per minute.
+On peteamdpc four temporary connections joined the existing one. The
+provider accepted requests covering 490 additional distinct stock symbols
+alongside the existing ten. Each temporary client received quotes during
+the short sample. Delivery of all 500 was not established. During this test
+the original stream stalled. The QQQ tape shows approximately 37 seconds
+between quotes and 42 seconds between trades around 09:58 ET. The watchdog
+restored it and the temporary clients were closed. Avoid live saturation
+tests. A subscription acknowledgment alone cannot prove continuity.
 
-The documented ceiling is five simultaneous connections per key and one
-device per L1/L2 subscription. A subscription request can include 100
-symbols. [Webull streaming](https://developer.webull.com/apis/docs/market-data-api/data-streaming-api/)
-does not list US option streaming. MQTT reconnects with a unique session ID,
-TLS and 30-second keepalive. QQQ subscribes first. The separate context
-worker adds stock and SPY topics on that same socket after acknowledgment.
-It never reconnects the core socket. It retries its own subscriptions after
-a reconnect or persistent regular-hours silence, with no second device or
-parallel stream. Missing updates cannot be replayed. Quotes may be coalesced.
-Duplicate-flagged MQTT deliveries are excluded from context. Identical
-unflagged prints may represent different executions.
+Use two independent TLS MQTT sessions with unique IDs and 30-second
+keepalives on the same host. [Webull streaming](https://developer.webull.com/apis/docs/market-data-api/data-streaming-api/)
+lists up to five connections per key. The [FAQ](https://developer.webull.com/apis/docs/market-data-api/faq/)
+specifies one device for equity data and 100 symbols per request. US option
+inputs continue over HTTP.
+
+QQQ owns the first connection. The second takes the eight stocks and SPY,
+with a separate bounded queue, once QQQ is subscribed and regular-hours
+messages are flowing. Five seconds without any regular-hours QQQ messages
+triggers one QQQ-only subscription repair on the original connection.
+Continuing silence, renewed silence or displacement backs off the basket
+for 15, 30, then 60 minutes. During a basket outage stock trade polling
+samples up to 200 recent trades per symbol. Only executions within three
+seconds and the current session qualify. At handover the observer excludes
+the shared second conservatively to avoid duplicate volume. There is no
+QQQ tape backfill. Missing events cannot be reconstructed. Quotes may be
+coalesced. Duplicate-flagged MQTT deliveries are excluded from context.
 
 [Production limits](https://developer.webull.com/apis/docs/rate-limits/)
 apply by key and endpoint. Budget in rolling starts per 60 seconds, including
@@ -74,28 +82,38 @@ failures and retries. The Health table shows partitions separately.
 | Contract directory | 60 | 48 | 8 |
 | Non-display subscribe | 300 | 48 shared, QQQ first | same gate |
 | Stock depth | 300 | 120 SPY | 0 |
-| Stock snapshots | 300 | 0 | 30 when coverage is thin |
+| Stock snapshots | 300 | 0 | 60 when coverage is thin |
+| Stock trades | 300 | 0 | 210 during basket outages |
 
 The process has one scanner per role. Each auxiliary partition has its own
 spacing and cannot borrow primary starts. All callers on a throttled route
 share its cooldown, at least 60 seconds after HTTP 429. The scanner retries
 transport errors with bounded exponential backoff. QQQ receives no additional
 options calls. Context reuses core and wall quotes and observed prints.
-Regular-hours targets per 12 available slots are five NDX, three SPX and two
-each SPY and VIX. Inactive routes yield their slots. Each batch samples up
+Regular-hours snapshot targets per 12 available slots are five NDX, three
+SPX and two each SPY and VIX. Trade targets are three NDX, four SPX, three
+SPY and two VIX. Inactive routes yield their slots. Each batch samples up
 to ten pairs. After discovery, seven stay near the search center and three
 rotate. Every fourth selection can cover another expiration. Trade polls
 favor recent volume changes and prints, with periodic oldest-read priority.
-Full 200-print responses with uncertain overlap count as possible cuts.
+SPY and SPX each returned 1,200 prints in a single host request. Use that
+depth there and 200 for NDX and VIX. Only the most recent minute enters
+the sample. Full windows that fail to cross the previous execution time or
+the live cutoff count as possible cuts. The frame records expanded polls
+and recent rows beyond position 200 separately from committed trades.
 
 For independently **confirmed** higher route limits, the protected host
 settings `TOPSIGNAL_WEBULL_CONFIRMED_OPTION_SNAPSHOT_RPM` and
 `TOPSIGNAL_WEBULL_CONFIRMED_OPTION_TICK_RPM` apply separately. The scanner
 uses half the increase above 300 plus its current 24 starts, capped at 120.
-Unset, malformed or out-of-range values keep the current budget. The
-Premium indicator means increased route configuration, not proof of payment.
-Neither a plan name nor a successful HTTP response raises capacity.
-Host configuration changes follow the separate reviewed procedure.
+Unset, malformed or out-of-range values keep the current budget. Webull
+returned no quota headers on the sampled requests. The advertised 1,500
+has not been verified by saturation or established for any single route.
+The targets above total 1,082 starts per minute including fallback capacity,
+or 1,274 at the largest supported auxiliary settings. Health shows both
+connection states and receipt delays. Confirm advancing messages and
+archive commits on both paths. Host configuration follows the separate
+reviewed procedure.
 
 ## Recording and operations
 
@@ -118,13 +136,15 @@ first-observed recent executions for sampled non-QQQ contracts. Existing
 QQQ archives remain independent. No raw response, credential, PostgreSQL
 migration or cloud copy is involved.
 
-The preflight found about 917 GiB free on the D drive, 62 GiB on C and an
+December 23 preflight found about 916 GiB free on D, 59 GiB on C and an
 88 MiB local execution database. At 86,400 frames per day, roughly 3–6 KiB
 per frame including indexes and page slack on 22 active days, smaller
 weekend rows and 100,000–500,000 new 100-byte prints per active day, budget
-approximately 6–14 GiB per month under ordinary sampling. A stress case
-with 24 full 200-print windows per minute and no overlap could add another
-660 MiB per day at 100 bytes per row. Actual compressed
+approximately 6–14 GiB per month under ordinary sampling. Allow another
+0.85 GiB per 30 days for 350 extra compressed bytes of telemetry per frame.
+At 14 full 1,200-print and ten full 200-print windows per minute with no
+overlap, 390 regular minutes could add 699 MiB at 100 bytes per print.
+Extended sessions and any higher route limits add to this. Actual compressed
 sizes, SQLite overflow pages and trade activity determine growth. Inspect
 file size, WAL and committed counts after several full sessions. A 32 GiB
 database cap per owner and 15 GiB free-space floor pause optional writes.

@@ -10,7 +10,7 @@ from fastapi import HTTPException, Response
 import pytest
 
 from app.nasdaq_gex_routes import terminal_context
-from app.services import context_feed, webull_context as study, webull_tape as tape
+from app.services import context_feed, context_stream, webull_context as study, webull_tape as tape
 from app.services.probabilistic_shadow import scope_hash
 from app.services.qqq_levels import TRADING_TZ, Quote
 from tools import context_report
@@ -27,20 +27,22 @@ def emit(batch, symbol, kind, now=NOW, dup=False, **kw):
     batch.receive(None, None, SimpleNamespace(topic=kind, payload=message.SerializeToString(), dup=dup))
 
 
-def test_multiplex_isolates_qqq_and_measures_sampled_pressure(monkeypatch):
+def test_dedicated_streams_isolate_qqq_and_measure_sampled_pressure(monkeypatch):
     inbox = context_feed.Inbox(OWNER)
     monkeypatch.setattr(context_feed, "active", inbox)
     monkeypatch.setattr(tape, "time", SimpleNamespace(time_ns=lambda: int((NOW+.1)*1e9)))
+    monkeypatch.setattr(context_stream, "time", tape.time)
     batch = tape.Batch(dict(rejected=0), OWNER)
+    aux = context_stream.Receiver(inbox)
     quote = dict(bids=[dict(price="499.99", size="50")], asks=[dict(price="500.01", size="30")])
-    emit(batch, "NVDA", "quote", **quote)
+    emit(aux, "NVDA", "quote", **quote)
     assert not batch.activity and not batch.rows
     emit(batch, "QQQ", "quote", **quote)
     emit(batch, "XYZ", "quote", **quote)
     trade = dict(price="500.01", volume="30", time="19:05:00", side="B")
-    emit(batch, "NVDA", "tick", **trade)
-    emit(batch, "NVDA", "tick", **trade, dup=True)
-    emit(batch, "NVDA", "tick", **dict(trade, time="15:59:59"))
+    emit(aux, "NVDA", "tick", **trade)
+    emit(aux, "NVDA", "tick", **trade, dup=True)
+    emit(aux, "NVDA", "tick", **dict(trade, time="15:59:59"))
     batch.receive(None, None, SimpleNamespace(topic="notice", payload=b'{"type":1001,"drop":1}'))
     assert len(batch.rows) == 1 and batch.health["rejected"] == 1
     assert batch.health["provider_drop"] == 1 and batch.health["heartbeat"] > NOW
@@ -53,6 +55,32 @@ def test_multiplex_isolates_qqq_and_measures_sampled_pressure(monkeypatch):
     assert marks["NVDA"]["turnover"] == 500.01*30
     assert "volume" not in meter.sample(NOW+2)["NVDA"]
     assert meter.sample(NOW+4) == {}
+
+
+def test_source_switch_does_not_double_count_the_same_execution_second():
+    meter = study.Equities()
+    def stream(t):
+        meter.stream("tick", "MSFT", t+.1, (0, "tick", t*1000, "", "", "19:05:%02d" % (t-NOW), 90, 12, "S"))
+    stream(NOW)
+    assert meter.sample(NOW+.1)["MSFT"]["volume"] == 12
+    meter = study.Equities(meter.watermarks)
+    meter.fallback("MSFT", NOW+2, [(NOW+.8, 90, 12, "S"), (NOW+1.1, 91, 20, "B")])
+    stream(NOW+1)
+    assert meter.sample(NOW+2)["MSFT"]["volume"] == 20
+    stream(NOW+3)
+    stream(NOW+3)
+    assert meter.sample(NOW+3.5)["MSFT"]["volume"] == 24
+
+
+def test_stream_health_preserves_repair_evidence_without_private_ids(monkeypatch):
+    monkeypatch.setattr(study.qqq_health.health, "stream", dict(state="subscribed", since=NOW,
+                        heartbeat=NOW, capture="private", owner=OWNER, latency={"tick": {"late": 1}}))
+    monkeypatch.setattr(context_feed, "auxiliary", dict(state="subscribed", heartbeat=NOW-110,
+                        since=NOW-120, primary_repairs=1, generation=2, cooldowns=1, repair_at=NOW-120))
+    feeds = study.Observer.connections(NOW)
+    assert feeds["qqq"]["state"] == "subscribed" and feeds["qqq"]["latency"]["tick"]["late"] == 1
+    assert feeds["basket"]["state"] == "degraded" and feeds["basket"]["primary_repairs"] == 1
+    assert "private" not in json.dumps(feeds) and OWNER not in json.dumps(feeds)
 
 
 def test_fallback_distinguishes_afternoon_close_from_evening():

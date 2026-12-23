@@ -34,14 +34,13 @@ def worker(monkeypatch, tmp_path):
     def denied(*args, **kwargs):
         pytest.fail("Unexpected HTTP call")
     monkeypatch.setattr(scan.requests.Session, "request", denied)
-    monkeypatch.setattr(scan, "request", denied)
     monkeypatch.setattr(scan, "get", denied)
     monkeypatch.setattr(scan, "owner_hash", lambda root: OWNER)
     monkeypatch.setattr(feed, "connection", None)
     for key in ("SNAPSHOT", "TICK"):
         monkeypatch.delenv(f"TOPSIGNAL_WEBULL_CONFIRMED_OPTION_{key}_RPM", raising=False)
     for key, limit, target in (("snapshots", 300, 270), ("ticks", 300, 270), ("subscribe", 300, 48),
-                               ("directory", 60, 48), ("stock_snapshots", 300, 30)):
+                               ("directory", 60, 48), ("stock_snapshots", 300, 60)):
         monkeypatch.setattr(qqq_health, key, qqq_health.Endpoint(limit, target))
     clock = Clock()
     monkeypatch.setattr(scan, "time", clock)
@@ -86,6 +85,19 @@ def test_extra_capacity_requires_explicit_per_route_enrollment(worker, monkeypat
     assert other.snapshots.target == expected
     assert other.trades.target == 24 and other.directory.target == 8
     assert qqq_health.snapshots.target == 270
+
+
+@pytest.mark.parametrize("higher, total", [(False, 1082), (True, 1274)])
+def test_partitions_fit_premium_even_with_all_fallbacks_active(worker, monkeypatch, higher, total):
+    if higher:
+        for key in ("SNAPSHOT", "TICK"):
+            monkeypatch.setenv(f"TOPSIGNAL_WEBULL_CONFIRMED_OPTION_{key}_RPM", "1500")
+    scanner = scan.Scanner(worker.stop, worker.root, worker.path, worker.inbox)
+    endpoints = scanner.endpoints()
+    assert sum(e["target"] for e in endpoints.values()) == total < 1500
+    assert all(e["target"] < e["limit"] for e in endpoints.values())
+    assert Counter(scan.ORDER) == dict(NDX=5, SPX=3, SPY=2, VIX=2)
+    assert Counter(scan.TRADE_ORDER) == dict(NDX=3, SPX=4, SPY=3, VIX=2)
 
 
 def test_owner_mismatch_and_unenrolled_or_full_inbox_fail_closed(worker, monkeypatch):
@@ -245,27 +257,43 @@ def test_equities_use_bounded_extended_hours_fallback_after_silence(worker, monk
     assert list(worker.inbox.drain()) == [("stocks", None, scan.time.now, [dict(symbol="SPY")])]
 
 
-def test_equity_enrollment_reuses_existing_owned_session_and_resubscribes(worker, monkeypatch):
-    scan.time.now = AT+12*3600
-    monkeypatch.setattr(worker.stop, "wait", scan.time.wait)
+def test_snapshot_fallback_has_no_path_to_subscribe_on_qqq(worker, monkeypatch):
+    monkeypatch.setattr(feed, "connection", (OWNER, "primary"))
+    worker.last_equity = AT
+    assert next(worker.equities(None, {})) == 1
+    assert not hasattr(scan, "request") and not hasattr(scan, "SUBSCRIBE")
+    assert worker.stock_ticks is not qqq_health.ticks
+    assert worker.stock_ticks.target < worker.stock_ticks.limit
+
+
+@pytest.mark.parametrize("root", ["SPY", "SPXW"])
+def test_busy_options_take_deeper_window_with_no_extra_request(worker, monkeypatch, root):
+    code = contract(root)["symbol"]
+    worker.rotation.activity[code] = (AT, 900, AT, 400)
+    rows = [dict(time=int(AT*1000)-i*100, price=4, volume=1) for i in range(1200)]
     calls = []
-    monkeypatch.setattr(scan, "request", lambda cfg, path, body: calls.append((path, body)))
-    run = worker.equities(None, {})
-    for who in (None, ("other", "socket")):
-        monkeypatch.setattr(feed, "connection", who)
-        next(run)
-    assert not calls
-    for i in range(2):
-        socket = f"socket{i}"
-        monkeypatch.setattr(feed, "connection", (OWNER, socket))
-        next(run)
-        next(run)
-        assert len(calls) == (i+1)*2
-        assert {s for _, d in calls[-2:] for s in d["symbols"]} == {*scan.STOCKS, "SPY"}
-        for path, body in calls[-2:]:
-            assert path == scan.SUBSCRIBE and body["session_id"] == socket
-            assert body["sub_types"] == ["QUOTE", "TICK"]
-    assert not list(worker.inbox.drain())
+
+    def get(http, stop, gate, cfg, endpoint, query):
+        calls.append(query)
+        return dict(symbol=code, result=rows, delay_minutes=0), int(AT*1e9), 0
+    monkeypatch.setattr(scan, "get", get)
+    next(worker.options(None, {}))
+    assert calls == [dict(symbol=code, category="US_OPTION", count="1200")]
+    assert list(worker.inbox.drain()) == [("prints", code, AT, rows[:601])]
+    assert worker.rotation.cuts == 0 and worker.rotation.expanded == 1
+    assert worker.rotation.beyond_200 == 400
+    # Receiving a full burst newer than the last execution still flags a possible cut.
+    later = [dict(time=int(AT*1000)+2000-i) for i in range(1200)]
+    worker.rotation.prints(code, dict(result=later, symbol=code, delay_minutes=0), 1200, AT+5)
+    assert worker.rotation.cuts == 1
+
+
+def test_invalid_time_order_never_moves_option_watermark(worker):
+    code = contract("SPY")["symbol"]
+    rows = [dict(time=int(AT*1000)+i) for i in (0, 1)]
+    with pytest.raises(scan.FeedFailure, match="unordered_ticks"):
+        worker.rotation.prints(code, dict(result=rows, symbol=code, delay_minutes=0), 1200, AT+1)
+    assert not worker.rotation.last and not worker.rotation.newest
 
 
 def test_quiet_hours_no_polling_or_external_requests(worker):

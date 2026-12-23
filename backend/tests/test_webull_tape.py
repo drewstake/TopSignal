@@ -146,6 +146,32 @@ def test_reject_other_symbols_and_low_disk(tmp_path, monkeypatch):
         tape.capacity(tmp_path)
 
 
+def test_dedicated_tape_filters_basket_and_measures_qqq_latency(monkeypatch):
+    inbox = tape.context_feed.Inbox(OWNER)
+    monkeypatch.setattr(tape.context_feed, "active", inbox)
+    monkeypatch.setattr(tape.telemetry, "stream", {})
+    stamp = int(BASIC["timestamp"])*1_000_000
+    times = iter(stamp+delay for delay in (0, 3_000_000_000, 3_100_000_000, 4_000_000_000))
+    monkeypatch.setattr(tape, "time", SimpleNamespace(time_ns=lambda: next(times)))
+    batch = tape.Batch(dict(rejected=0), OWNER)
+    other = tape.MESSAGES["Tick"](basic=dict(BASIC, symbol="SPY"), price="1", volume="2")
+    batch.receive(None, None, SimpleNamespace(topic="tick", payload=other.SerializeToString()))
+    assert not batch.rows and batch.health["rejected"] == 1
+    trade = message("tick", price="611", volume="20")
+    batch.receive(None, None, trade)
+    original = batch.latency.snapshot()
+    trade.dup = True
+    batch.receive(None, None, trade)
+    batch.receive(None, None, message("quote", bids=[dict(price="600", size="5")]))
+    # Keep original raw tape semantics. Only the observer ignores MQTT retransmits.
+    assert len(batch.rows) == 3
+    assert [(k, s) for k, s, _, _ in inbox.drain()] == [("tick", "QQQ"), ("quote", "QQQ")]
+    assert original["tick"] == dict(count=1, late=0, max_ms=3000, last_ms=3000)
+    assert batch.latency.snapshot()["tick"] == dict(count=2, late=1, max_ms=3100, last_ms=3100)
+    assert batch.latency.snapshot()["quote"] == dict(count=1, late=1, max_ms=4000, last_ms=4000)
+    assert tape.Batch({}, OWNER).latency.snapshot()["quote"]["count"] == 0
+
+
 @pytest.mark.parametrize("day", [date(2026, 12, 17), date(2026, 12, 24)])
 def test_silent_subscription_reconnects_only_during_equity_hours(day):
     opening, close = tape.session(day)

@@ -93,8 +93,13 @@ function contextFeed(status) {
       SPY:{...model,flow:null},QQQ:{...model,flow:{...model.flow,by_strike:[{strike:630,premium:168000}]}},
       VIX:{...model,flow:null,iv:.61,iv_change:-.008},
       comparison:{spx:"confirms",spy:"confirms",vix:"diverges"}},
-    health:{stream:"subscribed",storage:"recording",premium:false,dropped:0,saved:811,gaps:1,
+    health:{stream:"subscribed",storage:"recording",premium:true,dropped:0,saved:811,gaps:1,
       heartbeat:now-2,failed:0,rejected:0,cuts:0,omitted:2,workers:{listings:"ok",options:"ok",equities:"ok"},
+      connections:{
+        qqq:{state:"subscribed",since:now-900,heartbeat:now-2,quote:now-.4,tick:now-.6,dropped:0,failures:0,rejected:0,
+          latency:{quote:{count:2620,late:0,last_ms:116,max_ms:478},tick:{count:6725,late:0,last_ms:105,max_ms:826}}},
+        basket:{state:"subscribed",since:now-896,heartbeat:now-13,quote:now-.7,tick:now-.3,dropped:0,failures:0,rejected:0,
+          latency:{quote:{count:14470,late:1,last_ms:206,max_ms:3104},tick:{count:36748,late:3,last_ms:231,max_ms:3682}}}},
       endpoints:{snapshots:{rpm:185,target:270,limit:300,errors:0,throttles:0,retry:0,status:"ok",last_ok:now-1},
         context_snapshots:{rpm:22,target:24,limit:300,errors:0,throttles:0,retry:0,status:"ok",last_ok:now-2}}}};
 }
@@ -371,6 +376,11 @@ async function preview() {
     for (const section of ["Stocks","Sweeps","Positioning","Flow","Health"]) {
       await contextPanel.getByRole("button",{name:section,exact:true}).click();
       await contextPanel.locator("tbody tr").first().waitFor();
+      if (section === "Health") {
+        const connections = contextPanel.getByRole("table",{name:"Webull connections"});
+        assert.equal(await connections.locator("tbody tr").count(),2);
+        await contextPanel.getByRole("table",{name:"Webull endpoints"}).waitFor();
+      }
       await capture("context-"+section.toLowerCase());
     }
     status = "stale";

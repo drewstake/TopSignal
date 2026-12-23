@@ -12,9 +12,9 @@ import threading
 import time
 import zlib
 
-from . import context_feed, qqq_health
+from . import context_feed, context_stream, qqq_health
 from .context_options import ContextOptions
-from .context_participation import Participation, STOCKS, equity_session
+from .context_participation import Participation, equity_session
 from .context_scanner import Scanner
 from .nasdaq_gex_store import DailyWalls, MARK_TTL, store_path
 from .probabilistic_shadow import cache_root
@@ -96,11 +96,14 @@ class Archive:
 
 
 class Equities:
-    def __init__(self):
+    def __init__(self, watermarks=None):
         self.marks = {}
         self.trades = {}
         self.activity = {}
         self.period = None
+        # A stream trade may have only second precision. Do not count the intersection
+        # of an HTTP reply and a stream subscription twice at either handover.
+        self.watermarks = watermarks if watermarks is not None else {}
 
     def mark(self, symbol, stamp, received, price, source):
         if symbol not in context_feed.EQUITIES or not 0 <= received-stamp <= 3:
@@ -108,12 +111,37 @@ class Equities:
         if stamp >= self.marks.get(symbol, {}).get("at", 0):
             self.marks[symbol] = dict(at=stamp, received=received, price=price, source=source)
 
-    def stream(self, kind, symbol, received, row):
-        stamp = number(row[2], 1e14)/1000
+    def session(self, received):
         period = equity_session(received)
         if period != self.period:
             self.trades.clear()
             self.period = period
+        return period
+
+    def trade(self, symbol, executed, price, volume, side, source):
+        times = self.watermarks.setdefault(symbol, {})
+        if int(executed) <= times.get("tick" if source == "rest" else "rest", 0):
+            return False
+        times[source] = max(int(executed), times.get(source, 0))
+        trade = self.trades.setdefault(symbol, Counter())
+        trade["volume"] += volume
+        trade["turnover"] += volume*price
+        trade["buy"] += volume if side == "B" else 0
+        trade["sell"] += volume if side == "S" else 0
+        return True
+
+    def fallback(self, symbol, received, rows):
+        period = self.session(received)
+        if symbol not in context_feed.BASKET or period == "closed":
+            return
+        for executed, price, volume, side in rows:
+            if (0 <= received-executed <= 3 and equity_session(executed) == period
+                    and self.trade(symbol, executed, price, volume, side, "rest")):
+                self.mark(symbol, executed, received, price, "rest")
+
+    def stream(self, kind, symbol, received, row):
+        stamp = number(row[2], 1e14)/1000
+        period = self.session(received)
         if period == "closed" or not 0 <= received-stamp <= 3 or equity_session(stamp) != period:
             return
         if kind == "quote":
@@ -134,11 +162,7 @@ class Equities:
             if not 0 <= received-executed <= 3 or equity_session(executed) != period:
                 return
             price, volume = number(row[6], 1e5), number(row[7], 1e9)
-            trade = self.trades.setdefault(symbol, Counter())
-            trade["volume"] += volume
-            trade["turnover"] += volume*price
-            trade["buy"] += volume if row[8] == "B" else 0
-            trade["sell"] += volume if row[8] == "S" else 0
+            self.trade(symbol, executed, price, volume, row[8], "tick")
         self.activity[symbol] = received
         self.mark(symbol, stamp, received, price, kind)
 
@@ -219,6 +243,7 @@ class Observer:
         self.last = self.gaps = self.rejected = 0
         self.contract = None
         self.connection = None
+        self.generation = context_feed.auxiliary.get("generation", 0)
         self.missing = set()
 
     def drain(self):
@@ -229,6 +254,10 @@ class Observer:
                     self.equities.stream(kind, name, stamp, rows)
                 elif kind == "stocks":
                     self.equities.snapshots(rows, stamp)
+                elif kind == "stock_ticks":
+                    aux = context_feed.auxiliary
+                    if aux.get("state") == "degraded" and aux.get("retry_at", 0) > stamp:
+                        self.equities.fallback(name, stamp, rows)
                 elif kind == "snapshots":
                     accepted = self.options.snapshots(name, rows, stamp)
                     if name != "QQQ":
@@ -254,12 +283,12 @@ class Observer:
 
     def sample(self):
         connection = context_feed.connection
-        if self.connection != connection:
-            if self.connection:
-                self.gaps += 1
-                self.equities = Equities()
-                self.participation = Participation()
-            self.connection = connection
+        generation = context_feed.auxiliary.get("generation", 0)
+        if (self.connection and self.connection != connection) or generation != self.generation:
+            self.gaps += 1
+            self.equities = Equities(self.equities.watermarks)
+            self.participation = Participation()
+        self.connection, self.generation = connection, generation
         inputs, prints = self.drain()
         book = future = None
         try:
@@ -274,7 +303,7 @@ class Observer:
             self.gaps += 1
         self.last = now
         equities = self.equities.sample(now)
-        self.scanner.last_equity = min(self.equities.activity.get(s, 0) for s in (*STOCKS, "SPY"))
+        self.scanner.last_equity = min(self.equities.activity.get(s, 0) for s in context_feed.EQUITIES)
         missing = set(context_feed.EQUITIES)-equities.keys() if equity_session(now) != "closed" else set()
         self.gaps += len(missing-self.missing)
         self.missing = missing
@@ -288,6 +317,8 @@ class Observer:
                      participation=participation, equities=equities, options=options, inputs=inputs,
                      qqq_levels=qqq, nq_levels=native, gaps=self.gaps, dropped=self.inbox.dropped,
                      cuts=self.scanner.rotation.cuts, omitted=self.scanner.rotation.missing,
+                     stock_tick_cuts=self.scanner.stock_tick_cuts, connections=self.connections(now),
+                     expanded=self.scanner.rotation.expanded, beyond_200=self.scanner.rotation.beyond_200,
                      rejected=self.rejected, provider_drop=qqq_health.health.stream.get("dropped"),
                      absent=sorted(missing), failed=self.archive.failed, native_ms=self.native.latency_ms)
         if frame["at"] < now:
@@ -295,22 +326,40 @@ class Observer:
         self.archive.save(frame, prints)
         return frame
 
+    @staticmethod
+    def connections(now):
+        def public(stream):
+            safe = {k: stream[k] for k in ("since", "heartbeat", "quote", "tick", "latency",
+                    "dropped", "failures", "rejected", "reported_drops", "generation", "retry_at",
+                    "primary_repairs", "repair_at", "cooldowns")
+                    if k in stream}
+            state = stream.get("state", "connecting")
+            if state == "subscribed" and now-max(safe.get(k) or 0 for k in (
+                    "since", "heartbeat", "quote", "tick")) > 100:
+                state = "degraded"
+            return dict(safe, state=state)
+        return dict(qqq=public(qqq_health.health.stream), basket=public(context_feed.auxiliary))
+
     def health(self, now):
-        stream = qqq_health.health.stream
-        heartbeat = stream.get("heartbeat") or stream.get("since") or 0
-        state = stream.get("state", "connecting")
+        feeds = self.connections(now)
+        stream = feeds["qqq"]
+        state = stream["state"]
+        if state == "subscribed" and (not self.connection or feeds["basket"]["state"] != "subscribed"):
+            state = "degraded"
         if state == "subscribed":
             if equity_session(now) == "closed":
                 state = "closed"
-            elif (not self.connection or self.connection != self.scanner.connected or self.missing
-                  or now-max(heartbeat, stream.get("quote") or 0, stream.get("tick") or 0) > 100):
+            elif self.missing:
                 state = "degraded"
         rotation = self.scanner.rotation
-        return dict(stream=state, heartbeat=heartbeat, storage=self.archive.status,
-                    premium=max(self.scanner.snapshots.limit, self.scanner.trades.limit) > 300,
+        cuts = rotation.cuts+self.scanner.stock_tick_cuts
+        return dict(stream=state, heartbeat=stream.get("heartbeat"), storage=self.archive.status,
+                    connections=feeds, premium=all(s["state"] == "subscribed" for s in feeds.values()),
+                    expanded=rotation.expanded, beyond_200=rotation.beyond_200,
                     endpoints=self.scanner.endpoints(), saved=self.archive.saved, failed=self.archive.failed,
-                    dropped=self.inbox.dropped+(stream.get("dropped") or 0), rejected=self.rejected,
-                    gaps=self.gaps+rotation.cuts, cuts=rotation.cuts, absent=sorted(self.missing),
+                    dropped=self.inbox.dropped+sum(v.get("dropped") or 0 for v in feeds.values()),
+                    rejected=self.rejected, stock_tick_cuts=self.scanner.stock_tick_cuts,
+                    gaps=self.gaps+cuts, cuts=cuts, absent=sorted(self.missing),
                     omitted=rotation.missing, workers=self.scanner.states.copy(), failures=dict(self.scanner.errors))
 
 
@@ -369,8 +418,10 @@ async def supervise():
     scanner = Scanner(stop, root, path, context_feed.Inbox(owner))
     context_feed.active = scanner.inbox
     loop = asyncio.get_running_loop()
-    with ThreadPoolExecutor(max_workers=5, thread_name_prefix="webull-context") as pool:
-        tasks = [loop.run_in_executor(pool, scanner.run, role) for role in ("listings", "options", "equities")]
+    with ThreadPoolExecutor(max_workers=7, thread_name_prefix="webull-context") as pool:
+        tasks = [loop.run_in_executor(pool, scanner.run, role)
+                 for role in ("listings", "options", "equities", "stock_fallback")]
+        tasks.append(loop.run_in_executor(pool, context_stream.run, stop, root, path, scanner.inbox))
         worker = asyncio.gather(loop.run_in_executor(pool, observe, stop, root, status, scanner, pool), *tasks)
         try:
             await asyncio.shield(worker)

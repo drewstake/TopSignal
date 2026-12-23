@@ -7,16 +7,18 @@ import time
 
 import requests
 
-from . import context_feed, qqq_health
+from . import context_feed, context_stock_ticks, qqq_health
 from .context_options import option_window, parse_code
-from .context_participation import STOCKS, equity_session
+from .context_participation import equity_session
 from .qqq_levels import number, optional, session
 from .webull_chain import LIST, PATH, get
-from .webull_options import TICKS
-from .webull_tape import FeedFailure, SUBSCRIBE, load_config, owner_hash, request
+from .webull_options import LIMIT as PRINT_LIMIT, TICKS
+from .webull_tape import FeedFailure, load_config, owner_hash
 
 STOCKS_PATH = "/market-data/stocks/snapshots/list"
 ORDER = ("NDX", "SPX", "NDX", "SPY", "VIX", "NDX", "SPX", "NDX", "SPY", "NDX", "SPX", "VIX")
+# Retain NDX priority for paired quotes. Busy ETF and SPX prints need more frequent visits.
+TRADE_ORDER = ("NDX", "SPX", "SPY", "VIX", "SPX", "NDX", "SPY", "SPX", "VIX", "NDX", "SPY", "SPX")
 SYMBOLS = tuple(dict.fromkeys(ORDER))
 ROOTS = dict(NDX=("NDXP", "NDX"), SPX=("SPXW", "SPX"), VIX=("VIXW", "VIX"), SPY=("SPY",))
 
@@ -85,6 +87,8 @@ class Rotation:
         self.wings = Counter()
         self.activity = {}
         self.last = {}
+        self.newest = {}
+        self.expanded = self.beyond_200 = 0
         self.ticks = Counter()
         self.cuts = self.missing = 0
 
@@ -135,6 +139,7 @@ class Rotation:
     def trade(self, symbol, day, now):
         self.activity = {k: v for k, v in self.activity.items() if now-v[0] <= 90}
         self.last = {k: v for k, v in self.last.items() if now-v < 300}
+        self.newest = {k: v for k, v in self.newest.items() if k in self.last}
         self.ticks[symbol] += 1
         def priority(code):
             seen, volume, traded, delta = self.activity[code]
@@ -146,6 +151,28 @@ class Rotation:
         return max((code for code in self.activity if code[:3] == symbol
                     and parse_code(code)[1] >= first and now-self.last.get(code, 0) >= 3),
                    key=priority, default=None)
+
+    def prints(self, code, data, limit, received):
+        rows = data.get("result")
+        if (data.get("symbol") != code or str(data.get("delay_minutes")) != "0"
+                or not isinstance(rows, list) or len(rows) > limit):
+            raise FeedFailure("unverified_ticks")
+        # A full response must reach past the last execution, not just the previous HTTP receipt.
+        # Ignore older history outside the live minute. Identical timestamps can be partial.
+        times = [int(r["time"]) for r in rows]
+        if any(a < b for a, b in zip(times, times[1:])):
+            raise FeedFailure("unordered_ticks")
+        cutoff = max((received-60)*1000, self.newest.get(code, 0))
+        if len(rows) == limit and times[-1] >= cutoff:
+            self.cuts += 1
+        if limit > 200:
+            self.expanded += 1
+            self.beyond_200 += sum(cutoff < t <= received*1000 for t in times[200:])
+        if times:
+            newest = next((t for t in times if t <= received*1000), 0)
+            self.newest[code] = max(self.newest.get(code, 0), newest)
+        self.last[code] = received
+        return [r for r, t in zip(rows, times) if (received-60)*1000 <= t <= received*1000]
 
 
 def dates(symbol, day):
@@ -170,16 +197,18 @@ class Scanner:
         self.rotation = Rotation()
         self.errors = Counter()
         self.states = {}
-        self.connected = None
+        self.stock_ticks = qqq_health.Endpoint(300, 210, precise=True)
+        self.stock_tick_watermarks = {}
+        self.stock_tick_cuts = 0
         self.last_equity = 0.
         self.due = {}
         self.cursors = Counter()
-        self._attempt = None
 
     def endpoints(self):
         gates = dict(qqq_health.webull, context_directory=self.directory,
                      context_snapshots=self.snapshots, context_trades=self.trades,
-                     stock_depth=qqq_health.stock_depth, stocks=qqq_health.stock_snapshots)
+                     stock_depth=qqq_health.stock_depth, stocks=qqq_health.stock_snapshots,
+                     stock_ticks=self.stock_ticks)
         return {k: gate.snapshot(gate.clock()) for k, gate in gates.items()}
 
     def guard(self):
@@ -280,8 +309,9 @@ class Scanner:
             for route, gate in (("snapshots", self.snapshots), ("prints", self.trades)):
                 if max(gate.next, gate.paused_until) > gate.clock():
                     continue
-                for _ in ORDER:
-                    symbol = ORDER[cursors[route] % len(ORDER)]
+                order = ORDER if route == "snapshots" else TRADE_ORDER
+                for _ in order:
+                    symbol = order[cursors[route] % len(order)]
                     cursors[route] += 1
                     now = time.time()
                     window = option_window(symbol, now)
@@ -300,56 +330,23 @@ class Scanner:
                         name = self.rotation.trade(symbol, day, now)
                         if not name:
                             continue
+                        limit = PRINT_LIMIT if symbol in ("SPY", "SPX") else 200
                         data, ns, _ = get(http, self.stop, gate, cfg, TICKS,
-                                          dict(category="US_OPTION", symbol=name, count="200"))
-                        rows = data["result"]
-                        if (data.get("symbol") != name or str(data.get("delay_minutes")) != "0"
-                                or not isinstance(rows, list) or len(rows) > 200):
-                            raise FeedFailure("unverified_ticks")
-                        if len(rows) == 200 and int(rows[-1]["time"])/1000 >= self.rotation.last.get(name, now-60):
-                            self.rotation.cuts += 1
-                        self.rotation.last[name] = ns/1e9
+                                          dict(category="US_OPTION", symbol=name, count=str(limit)))
+                        rows = self.rotation.prints(name, data, limit, ns/1e9)
                     self.inbox.push((route, name, ns/1e9, rows))
                     work = True
                     break
-            yield .05 if work else .25
+            due = min(max(g.next, g.paused_until)-g.clock() for g in (self.snapshots, self.trades))
+            yield min(.25, due) if due > .01 else (.05 if work else .25)
+
+    def stock_fallback(self, http, cfg):
+        yield from context_stock_ticks.fallback(self, http, cfg)
 
     def equities(self, http, cfg):
-        # Subscribe after the core acknowledgment on its existing socket. The
-        # MQTT loop never waits here. No reconnect initiated by ancillary data.
-        retry = attempts = 0
+        # Quote fallback has a separate route and never touches either stream.
         while True:
             now = time.time()
-            conn = context_feed.connection
-            if not conn or conn[0] != self.inbox.owner:
-                self.connected = None
-            elif conn != self.connected or (now-self.last_equity > 45 and equity_session(now) == "regular"):
-                if now >= retry or conn != self._attempt:
-                    self._attempt = conn
-                    try:
-                        for symbols, category in ((STOCKS, "US_STOCK"), (("SPY",), "US_ETF")):
-                            gate = qqq_health.subscribe
-                            if not gate.admit(self.stop):
-                                return
-                            started = gate.clock()
-                            try:
-                                if context_feed.connection != conn:
-                                    raise FeedFailure("connection_changed")
-                                request(cfg, SUBSCRIBE, dict(session_id=conn[1], category=category,
-                                                            symbols=list(symbols), sub_types=["QUOTE", "TICK"]))
-                            except Exception as exc:
-                                gate.finish(started, str(exc) if isinstance(exc, FeedFailure) else "unavailable",
-                                            getattr(exc, "retry", 0))
-                                raise
-                            gate.finish(started)
-                        self.connected = conn
-                        attempts = 0
-                        retry = now+180
-                    except Exception:
-                        self.connected = None
-                        attempts = min(attempts+1, 6)
-                        self.errors["subscribe"] += 1
-                        retry = now+min(300, 5*2**attempts)
             if equity_session(now) != "closed" and now-self.last_equity > 2:
                 rows, ns, _ = get(http, self.stop, qqq_health.stock_snapshots, cfg, STOCKS_PATH,
                                   dict(category="US_STOCK", symbols=",".join(context_feed.EQUITIES),
@@ -357,6 +354,4 @@ class Scanner:
                 if not isinstance(rows, list) or len(rows) > len(context_feed.EQUITIES):
                     raise FeedFailure("invalid_stocks")
                 self.inbox.push(("stocks", None, ns/1e9, rows))
-                yield 2
-            else:
-                yield 1
+            yield 1

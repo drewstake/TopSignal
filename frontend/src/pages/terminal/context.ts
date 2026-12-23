@@ -54,9 +54,18 @@ type Symbol = typeof symbols[number];
 export type Models = Partial<Record<Symbol,Model>> & {
   comparison?:{spx:Confirmation; spy:Confirmation; vix:Confirmation};
 };
+interface Latency {
+  count:number; late:number; last_ms:number|null; max_ms:number|null;
+}
+export interface StreamHealth {
+  state:string; since?:number; heartbeat?:number|null; quote?:number; tick?:number;
+  dropped?:number|null; failures?:number; rejected?:number;
+  latency?:{quote?:Latency; tick?:Latency};
+}
 export interface Health {
   stream:string; storage:string; dropped:number; gaps:number; saved:number; premium:boolean;
   heartbeat?:number; failed?:number; omitted?:number; absent?:string[]; cuts?:number; rejected?:number;
+  connections?:{qqq:StreamHealth; basket:StreamHealth};
   workers?:Record<string,string>;
   endpoints:Record<string,{rpm:number; target:number; limit:number; errors:number; throttles:number; retry:number; status:string; last_ok?:number}>;
 }
