@@ -110,7 +110,7 @@ class Review:
         if self.paths:
             self.tick(at, quote)
         if reserved:
-            view = primary_walls(owner_hash, self.contract, now)
+            view = primary_walls(owner_hash, self.contract, now, self.setup)
             self.availability(at, "MNQ depth unavailable" if not quote else "QQQ walls unavailable" if not view else None)
             self.reserved(at, quote, view, book, True)
 
@@ -138,7 +138,7 @@ class Review:
         if active and not self.setup:
             self.setup = approach(self.previous, mid, at)
             self.record("approach", self.setup, at, quote, book=book, reserved=True)
-        self.previous = (mid, view) if active else None
+        self.previous = (mid, view) if active and len(view[1]) == 2 else None
         if self.setup:
             result = advance(self.setup, mid, view, at)
             if result == "touch":

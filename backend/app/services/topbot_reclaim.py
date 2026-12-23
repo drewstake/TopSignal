@@ -1,7 +1,7 @@
 """One filled MNQ entry per published QQQ 0DTE primary wall each day.
 
 Only the worker registers a detector. Book callbacks are in-memory only and
-run under the existing depth lock. The worker commits reservations before
+run under the existing depth lock. The worker checkpoints each confirmation before
 exposing an episode to the ordinary entry, risk and dispatch checks.
 """
 from datetime import datetime, timedelta, timezone
@@ -13,8 +13,8 @@ from .trading_day import TRADING_TZ
 from .topbot_reclaim_review import Review, observe as log_review, writer
 
 REVISION = "qqq_wall_reclaim_v2"
-# Entry spacing and the last-entry buffer are independent of position duration.
-RESERVE = 126
+FILL_COOLDOWN = 126
+LAST_ENTRY_BUFFER = 126
 
 
 def selected(params):
@@ -43,19 +43,27 @@ def level_key(setup):
 
 
 def filled_levels(db, run, now):
-    """Read verified entry fills before taking the depth lock, including open trades."""
+    """Last verified entry time per wall, including still-open trades, before the depth lock."""
     from ..models import BotOrderAttempt
     scope = run.user_id, run.account_id, run.bot_config_id
     orders = day_attempts(db, scope, now.astimezone(TRADING_TZ).date())
     request = BotOrderAttempt.raw_request
     # The runner stamps entry_at only after matching broker executions. A
     # cancelled parent can have a fill. An acknowledged order may have none.
+    entry_at = request["timeExit"]["runner"]["entry_at"].as_string()
     fills = orders.filter(
         BotOrderAttempt.execution_mode == "live",
         BotOrderAttempt.status.in_(("submitted", "cancelled")),
-        request["timeExit"]["runner"]["entry_at"].as_string().isnot(None),
-    ).with_entities(request["entryEvidence"]["signal"]["reclaim"])
-    return {level_key(setup) for setup, in fills}
+        entry_at.isnot(None),
+    ).with_entities(request["entryEvidence"]["signal"]["reclaim"], entry_at)
+    latest = {}
+    for setup, timestamp in fills:
+        key = level_key(setup)
+        fill = datetime.fromisoformat(timestamp)
+        if fill.tzinfo is None:
+            raise ValueError("Missing time zone on verified QQQ entry fill")
+        latest[key] = max(latest.get(key, 0), fill.timestamp())
+    return latest
 
 
 def equity_window(now):
@@ -79,10 +87,10 @@ def entry_open(now):
     hours = equity_window(now)
     if not hours:
         return False
-    return hours[0] <= now.timestamp() <= session_cutoff(now, hours).timestamp() - RESERVE
+    return hours[0] <= now.timestamp() <= session_cutoff(now, hours).timestamp() - LAST_ENTRY_BUFFER
 
 
-def primary_walls(owner_hash, contract, now):
+def primary_walls(owner_hash, contract, now, setup=None):
     from .qqq_collector import collector
     if collector.owner != owner_hash or collector.problem or "today" not in collector.fresh_scopes:
         return None
@@ -92,11 +100,17 @@ def primary_walls(owner_hash, contract, now):
     if not view or current is committed:
         return view
     # While SQLite is committing the next sweep, the previous publication
-    # keeps its original deadline and prices. A strike change vetoes it now.
+    # keeps its original deadline and prices. Both publications must be valid.
     if current and current is collector.archiving and current["available"] > committed["available"]:
         pending = _walls(current, contract, now)
         if pending and pending[1].keys() == view[1].keys():
             return view
+        if pending and setup:
+            # Only an existing setup can bridge a change on the opposite side.
+            # Never expose the replaced wall or trade from an uncommitted price.
+            key = setup["side"], setup["strike"]
+            if key in view[1] and key in pending[1]:
+                return view[0], {key: view[1][key]}
 
 
 def _walls(data, contract, now):
@@ -165,10 +179,11 @@ class Detector:
         self.run_id = run_id
         self.wake = wake
         self.day = saved.get("day")
-        # Older ledgers counted confirmations. Rebuild from fills at each
-        # checkpoint, retaining the independent reservation across restarts.
+        # Older ledgers timed the wait from confirmation. Rebuild both limits
+        # from broker fills on every checkpoint, including after a restart.
         self.used = set()
-        self.until = saved.get("until", 0)
+        self.until = 0
+        self.confirmed_at = saved.get("confirmed_at", 0)
         self.last = self.touched = 0
         self.signal = self.released = None
         self.setup = self.review = None
@@ -188,13 +203,13 @@ class Detector:
         self.reason = reason
 
     def ledger(self):
-        return dict(day=self.day, used=sorted(self.used), until=self.until)
+        return dict(day=self.day, used=sorted(self.used), until=self.until, confirmed_at=self.confirmed_at)
 
     def start_day(self, now):
         day = now.astimezone(TRADING_TZ).date().isoformat()
         if day != self.day:
             self.reset("Waiting for a new approach", now.timestamp())
-            self.day, self.used, self.until = day, set(), 0
+            self.day, self.used, self.until, self.confirmed_at = day, set(), 0, 0
 
     def observe(self, book, now, *, discontinuity=False):
         at = now.timestamp()
@@ -217,11 +232,13 @@ class Detector:
             return
         self.start_day(now)
         if at < self.until:
-            if self.signal and not self.valid(book, now):
-                self.reset("Reclaim expired", at)
             return
+        if self.signal:
+            if self.valid(book, now):
+                return
+            self.reset("Reclaim expired", at)
         quote = top_ten(book, now)
-        view = primary_walls(self.owner_hash, self.contract, now)
+        view = primary_walls(self.owner_hash, self.contract, now, self.setup)
         if self.review and (self.review.previous or self.review.setup):
             # Finish a suppressed approach on its original 30-second clock.
             # Never seed a tradable approach from the observer's history.
@@ -235,7 +252,8 @@ class Detector:
         if not self.setup and self.previous:
             self.setup = approach(self.previous, mid, at)
             log_review(self.review, "record", "approach", self.setup, at, quote, book=book)
-        self.previous = mid, view
+        # A view limited to the active strike cannot seed the next approach.
+        self.previous = (mid, view) if len(view[1]) == 2 else None
         self.reason = "Waiting for an approach within five points"
         s = self.setup
         if not s:
@@ -255,24 +273,25 @@ class Detector:
             log_review(self.review, "record", "decision", s, at, quote, "wide_spread", book, recovered=True)
             return
         self.previous = None
-        self.until = at + RESERVE
         if level_key(s) in self.used:
             self.reason = "Level already used today"
             reason = "level_used"
         else:
+            self.confirmed_at = at
             self.reason = "Confirmed reclaim"
             reason = "confirmed"
             self.signal = dict(**quote, reclaim=s, ready=True, reason=self.reason, evidence=book.evidence_snapshot(),
                                episode_at=now.isoformat(), persistence_seconds=0)
         log_review(self.review, "record", "decision", s, at, quote, reason, book, recovered=True)
-        log_review(self.review, "reserved", at, quote, view, book, True)
-        self.wake()
+        if self.signal:
+            self.wake()
 
     def valid(self, book, now):
-        if not self.signal or not 0 <= now.timestamp() - (self.until - RESERVE) <= 2 or not entry_open(now):
+        if (not self.signal or now.timestamp() < self.until
+                or not 0 <= now.timestamp() - self.confirmed_at <= 2 or not entry_open(now)):
             return None
         s = self.signal["reclaim"]
-        view = primary_walls(self.owner_hash, self.contract, now)
+        view = primary_walls(self.owner_hash, self.contract, now, s)
         q = top_ten(book, now)
         if not q or not view or (s["side"], s["strike"]) not in view[1]:
             return None
@@ -309,15 +328,21 @@ def checkpoint(run, config, wake, now, filled):
         detector.wake = wake
         detector.released = None
         detector.start_day(now)
-        detector.used = filled
-        if detector.signal and level_key(detector.signal["reclaim"]) in filled:
-            detector.signal = None
-            detector.reason = "Level already used today"
+        detector.used = set(filled)
+        until = max(filled.values()) + FILL_COOLDOWN if filled else 0
+        # A fill can be reconciled while another approach or ticket is pending.
+        # Discard anything that began before the wait ended, even on late discovery.
+        setup = detector.signal["reclaim"] if detector.signal else detector.setup
+        if until > detector.until and (detector.last < until or (setup and setup["approach"] < until)):
+            detector.reset("Waiting after entry fill", now.timestamp())
+        elif detector.signal and level_key(setup) in filled:
+            detector.reset("Level already used today", now.timestamp())
+        detector.until = until
         if saved == detector.ledger():
             return None
         run.raw_state = {**state, "wall_reclaim": detector.ledger()}
         # A fill update alone must never release an old signal again.
-        if saved.get("until") == detector.until:
+        if not detector.signal or saved.get("confirmed_at") == detector.confirmed_at:
             return None
         return detector, detector.signal
 

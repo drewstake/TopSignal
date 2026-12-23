@@ -115,7 +115,7 @@ def test_worker_refreshes_fills_while_reconciliation_blocks_entries(session_fact
         with session_factory() as db:
             ledger = db.get(BotRun, 1).raw_state["wall_reclaim"]
             assert ledger["used"] == (["C:501"] if filled else [])
-            assert ledger["until"] == until
+            assert ledger["until"] == (NOW.timestamp()+126 if filled else 0)
 
 
 def test_background_poll_still_waits_for_manual_position_without_latching(session_factory, monkeypatch):

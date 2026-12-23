@@ -29,7 +29,7 @@ def monitored(tmp_path, monkeypatch):
         stream = {"state": WorkerDepthState(CONTRACT_ID)}
         monkeypatch.setitem(feed.streams, (str(USER_A), CONTRACT_ID), stream)
         wakes = []
-        wall.release(wall.checkpoint(run, config, lambda: wakes.append(True), NOW, set()))
+        wall.release(wall.checkpoint(run, config, lambda: wakes.append(True), NOW, {}))
         publish(monkeypatch)
         detector = stream["reclaims"][9001]
         def step(seconds, distance, **kwargs):
@@ -196,11 +196,14 @@ def test_persistent_skip_reasons_and_scope(db_session, monitored, monkeypatch, d
 
 
 def test_reservation_is_observation_only_and_tracks_executable_prices(db_session, monitored):
-    detector, step, wakes, _, _ = monitored
+    detector, step, wakes, run, config = monitored
     for i, offset in enumerate([7, 0, 2, 2, 7, 0, 2, 2, 39, 38]):
+        if i == 3:
+            fill = NOW + timedelta(seconds=.8)
+            assert wall.checkpoint(run, config, lambda: wakes.append(True), fill, {"C:500": fill.timestamp()}) is None
         step(i*.3, offset, weight=0 if i == 2 else 1)
-    assert wakes == [True] and not detector.used and not detector.signal
-    assert detector.until == pytest.approx(NOW.timestamp()+126.6, abs=.001, rel=0)
+    assert wakes == [True] and detector.used == {"C:500"} and not detector.signal
+    assert detector.until == fill.timestamp()+126
     reserved, first = history(db_session)
     assert first["decision"]["reason"] == "confirmed" and reserved["reason"] == "reservation"
     assert first["decision"]["quote"]["imbalance"] == 0
@@ -237,7 +240,7 @@ def test_first_recheck_measured_separately_from_route_and_expiry(db_session, mon
     detector, step, _, run, config = monitored
     for i, distance in enumerate([7, 0, 2]):
         step(i*.3, distance)
-    ticket = wall.checkpoint(run, config, lambda: None, NOW+timedelta(seconds=.65), set())
+    ticket = wall.checkpoint(run, config, lambda: None, NOW+timedelta(seconds=.65), {})
     wall.release(ticket)
     step(.9, 1)
     check = wall.snapshot(USER_A, 9001, CONTRACT_ID, now=NOW+timedelta(seconds=1))
@@ -252,11 +255,37 @@ def test_first_recheck_measured_separately_from_route_and_expiry(db_session, mon
     assert row["routing"]["reason"] == "expired_before_evaluation"
 
 
+@pytest.mark.parametrize("reason", ["expired_before_evaluation", "risk_blocked", "rejected"])
+def test_unfilled_signal_cannot_repeat_or_reserve_the_next_setup(db_session, monitored, reason):
+    detector, step, wakes, run, config = monitored
+    for i, distance in enumerate([7, 0, 2]):
+        step(i*.3, distance)
+    def checkpoint(seconds):
+        ticket = wall.checkpoint(run, config, lambda: wakes.append(True), NOW+timedelta(seconds=seconds), {})
+        wall.release(ticket)
+        return ticket
+    first = checkpoint(.7)
+    route(first, reason)
+    assert checkpoint(.8) is None
+    for i, distance in enumerate([1, 0, 2]):
+        step(.9+i*.3, distance)
+    assert not detector.signal and not detector.until and wakes == [True]
+    for i, distance in enumerate([7, 0, 2]):
+        step(1.8+i*.3, distance)
+    second = checkpoint(2.5)
+    assert first[1]["episode_at"] != second[1]["episode_at"]
+    assert detector.released is second[1] and not detector.until
+    assert wakes == [True, True]
+    after, before = history(db_session)
+    assert before["routing"]["reason"] == reason
+    assert after["decision"]["reason"] == "confirmed" and not after["approach"]["reserved"]
+
+
 def test_routing_reason_and_interrupted_outcome(db_session, monitored):
     _, step, _, run, config = monitored
     for i, offset in enumerate([7, 0, 2]):
         step(i*.3, offset)
-    ticket = wall.checkpoint(run, config, lambda: None, NOW+timedelta(seconds=1), set())
+    ticket = wall.checkpoint(run, config, lambda: None, NOW+timedelta(seconds=1), {})
     wall.release(ticket)
     route(ticket, "risk_blocked", codes=["proposed_stop_risk_exceeds_daily_loss_budget"], decision_id=81)
     route(ticket, "second_call")
@@ -293,7 +322,7 @@ def test_verified_trade_supersedes_simulation_and_acceptance_is_not_a_fill(db_se
     row, = history(db_session)
     assert row["status"] == "closed" and row["reason"] == "take_profit"
     assert row["actual"]["net_pnl_usd"] == 70.78
-    assert wall.filled_levels(db_session, run, NOW) == {"C:500"}
+    assert wall.filled_levels(db_session, run, NOW) == {"C:500": NOW.timestamp()}
     assert row["simulation"]["net"] < 0
     attempt.bot_run_id = 999
     db_session.commit()
@@ -326,7 +355,7 @@ def test_filled_walls_are_scoped_to_bot_and_eastern_day_across_runs(db_session):
                                      "blocked", "rejected", "error"), 510):
         order(strike, status=status, filled=False)
     db_session.commit()
-    assert wall.filled_levels(db_session, run, NOW) == {"C:500", "P:500"}
+    assert wall.filled_levels(db_session, run, NOW) == {"C:500": NOW.timestamp(), "P:500": NOW.timestamp()}
     assert not wall.filled_levels(db_session, run, NOW+timedelta(days=1))
     order(520, side=None)
     db_session.commit()
