@@ -12,6 +12,7 @@ import { useStreamVisibility } from "../bot/useStreamVisibility";
 import { price, type QqqLine } from "../bot/qqqOverlay";
 import type { OptionView } from "./options";
 import type { SpyView } from "./spy";
+import type { ContextView } from "./context";
 
 export function atom<T>(initial: T) {
   let value = initial;
@@ -237,6 +238,7 @@ export function createDesk(market: BotChartMarket, owner: string, paired = false
     sessionError: atom(false), now: atom(Date.now()),
     hover: atom<number | null>(null), selection: atom<QqqLine | null>(null),
     options: atom<OptionView[]>([]),
+    context: atom<ContextView>({status:"Connecting", lines:[]}),
     spy: atom<SpyView>({status: "", lines: []}),
     lines: atom<QqqLine[]>([]),
   };

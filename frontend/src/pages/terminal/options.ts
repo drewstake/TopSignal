@@ -178,6 +178,7 @@ export function useOptions(desk: Desk, source: Layout["source"], scope: string) 
 
 function sourceEnabled(l: QqqLine, layout: Layout) {
   if (l.id?.startsWith("spy:")) return layout.flags.spy;
+  if (l.id?.startsWith("ndx:")) return layout.flags.ndx;
   return layout.flags.qqq || !/^qqq:[CP]:/.test(l.id ?? "");
 }
 
@@ -195,9 +196,9 @@ export function showLine(l: QqqLine, layout: Layout) {
 export function useLevels(desk: Desk, layout: Layout) {
   useEffect(() => {
     function compute() {
-      const lines = desk.options.get().flatMap(view => view.lines).concat(desk.spy.get().lines).filter(l => {
+      const lines = desk.options.get().flatMap(view => view.lines).concat(desk.spy.get().lines,desk.context.get().lines).filter(l => {
         if (!sourceEnabled(l, layout)) return false;
-        if (l.id?.startsWith("spy:")) return showLine(l, layout);
+        if (/^(spy|ndx|mnq):/.test(l.id ?? "")) return showLine(l, layout);
         const rank = l.label.match(/wall #(\d+)/);
         if (rank) return Number(rank[1]) <= layout.count || desk.selection.get()?.id === l.id;
         return !l.band && !l.id?.includes(":cluster:") || showLine(l, layout);
@@ -237,7 +238,7 @@ export function useLevels(desk: Desk, layout: Layout) {
       desk.lines.set(lines.sort((a,b) => b.price-a.price));
     }
     compute();
-    const stops = [desk.options, desk.spy, desk.selection, desk.session, desk.sessionError, desk.depth, desk.tape.distribution].map(s => s.subscribe(compute));
+    const stops = [desk.options, desk.spy, desk.context, desk.selection, desk.session, desk.sessionError, desk.depth, desk.tape.distribution].map(s => s.subscribe(compute));
     return () => stops.forEach(stop => stop());
   }, [desk, layout]);
 }

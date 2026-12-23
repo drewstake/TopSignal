@@ -10,7 +10,7 @@ import time
 
 import requests
 
-from .qqq_health import Endpoint
+from .qqq_health import Endpoint, stock_depth
 from .qqq_levels import EQUITY_CLOSE_LEAD, TRADING_TZ, number, parse_chain, session
 from .wall_reaction import MAX_GAP, WINDOW, reaction
 from .webull_chain import get
@@ -93,7 +93,7 @@ class Study:
     def __init__(self):
         self.stats = dict(quotes=0, chains=0, chain_errors=0, quote_errors=0, storage_errors=0)
         self.stop = threading.Event()
-        self.depth = Endpoint(300, 120, precise=True)
+        self.depth = stock_depth
         self.public = Endpoint(600, 6)
         self.wall = self.spot = None
         self.samples = ()

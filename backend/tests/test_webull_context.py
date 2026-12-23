@@ -1,0 +1,128 @@
+import asyncio
+from datetime import datetime
+import json
+import sqlite3
+from threading import Event
+from types import SimpleNamespace
+
+from fastapi import HTTPException, Response
+import pytest
+
+from app.nasdaq_gex_routes import terminal_context
+from app.services import context_feed, webull_context as study, webull_tape as tape
+from app.services.probabilistic_shadow import scope_hash
+from app.services.qqq_levels import TRADING_TZ, Quote
+from tools import context_report
+
+OWNER = scope_hash("viewer")
+CONTRACT = "CON.F.US.MNQ.H27"
+CASH = CONTRACT.replace("MNQ", "NQ")
+NOW = datetime(2026, 12, 22, 19, 5, tzinfo=TRADING_TZ).timestamp()
+
+
+def emit(batch, symbol, kind, now=NOW, dup=False, **kw):
+    message = tape.MESSAGES[kind.title()](
+        basic=dict(symbol=symbol, trading_session="ATH", timestamp=str(int(now*1000))), **kw)
+    batch.receive(None, None, SimpleNamespace(topic=kind, payload=message.SerializeToString(), dup=dup))
+
+
+def test_multiplex_isolates_qqq_and_measures_sampled_pressure(monkeypatch):
+    inbox = context_feed.Inbox(OWNER)
+    monkeypatch.setattr(context_feed, "active", inbox)
+    monkeypatch.setattr(tape, "time", SimpleNamespace(time_ns=lambda: int((NOW+.1)*1e9)))
+    batch = tape.Batch(dict(rejected=0), OWNER)
+    quote = dict(bids=[dict(price="499.99", size="50")], asks=[dict(price="500.01", size="30")])
+    emit(batch, "NVDA", "quote", **quote)
+    assert not batch.activity and not batch.rows
+    emit(batch, "QQQ", "quote", **quote)
+    emit(batch, "XYZ", "quote", **quote)
+    trade = dict(price="500.01", volume="30", time="19:05:00", side="B")
+    emit(batch, "NVDA", "tick", **trade)
+    emit(batch, "NVDA", "tick", **trade, dup=True)
+    emit(batch, "NVDA", "tick", **dict(trade, time="15:59:59"))
+    batch.receive(None, None, SimpleNamespace(topic="notice", payload=b'{"type":1001,"drop":1}'))
+    assert len(batch.rows) == 1 and batch.health["rejected"] == 1
+    assert batch.health["provider_drop"] == 1 and batch.health["heartbeat"] > NOW
+    meter = study.Equities()
+    for args in inbox.drain():
+        meter.stream(*args)
+    marks = meter.sample(NOW+1)
+    assert marks["QQQ"]["price"] == 500 and "volume" not in marks["QQQ"]
+    assert marks["NVDA"]["buy"] == 30 and marks["NVDA"]["sell"] == 0
+    assert marks["NVDA"]["turnover"] == 500.01*30
+    assert "volume" not in meter.sample(NOW+2)["NVDA"]
+    assert meter.sample(NOW+4) == {}
+
+
+def test_fallback_distinguishes_afternoon_close_from_evening():
+    marks = study.Equities()
+    row = dict(symbol="AAPL", price=100, last_trade_time=int(NOW*1000))
+    marks.snapshots([row, dict(row, symbol="NVDA", extend_hour_last_trade_time=int(NOW*1000),
+                               extend_hour_last_price=50)], NOW+.1)
+    snapshot = marks.sample(NOW+1)
+    assert list(snapshot) == ["NVDA"] and snapshot["NVDA"]["price"] == 50
+    assert not marks.sample(NOW+3600)
+
+
+def test_archive_and_authenticated_read_are_independent_of_user_activity(tmp_path, monkeypatch):
+    monkeypatch.setattr(study, "FLOOR", 0)
+    monkeypatch.setattr(study, "time", SimpleNamespace(time=lambda: NOW+.1))
+    monkeypatch.setattr(study, "recorder", lambda *a, **kw: (CONTRACT, Quote(22000, NOW, NOW, NOW), 21999.75, 22000.25))
+    monkeypatch.setattr("app.nasdaq_gex_routes.time", lambda: NOW+.2)
+    folder = tmp_path/study.STORE/OWNER
+    folder.mkdir(parents=True)
+    receipt = tmp_path/"depth-recordings-v1"/"recording-health.json"
+    receipt.parent.mkdir()
+    receipt.write_text(json.dumps(dict(owner_hash=OWNER)))
+    archive = study.Archive(folder)
+    inbox = context_feed.Inbox(OWNER)
+    scanner = study.Scanner(Event(), tmp_path, tmp_path/"unused", inbox)
+    observer = study.Observer(tmp_path, tmp_path/"status", scanner, archive)
+    inbox.push(("stocks", None, NOW, [dict(symbol="NVDA", extend_hour_last_trade_time=NOW*1000,
+                                          extend_hour_last_price="112.5")]))
+    try:
+        frame = observer.sample()
+        assert archive.saved == 1 and frame["future"]["ask"] == 22000.25
+        assert frame["options"]["NDX"]["status"] == "closed"
+        assert frame["participation"]["stocks"][0]["symbol"] == "NVDA"
+        monkeypatch.setattr(study, "latest", (OWNER, frame, observer.health(NOW+.2)))
+        response = Response()
+        result = asyncio.run(terminal_context(response, contract=CASH, user="viewer"))
+        assert response.headers["Cache-Control"] == "private, no-store"
+        assert result["contract"] == CASH and result["status"] == "active"
+        assert "health" not in asyncio.run(terminal_context(Response(), contract=CASH, user="another"))
+        assert study.view(OWNER, CONTRACT.replace("H27", "M27"), NOW+1)["status"] == "unavailable"
+        assert study.view(OWNER, CONTRACT, NOW+9)["status"] == "stale"
+        assert OWNER not in json.dumps(result, allow_nan=False)
+        with pytest.raises(HTTPException):
+            asyncio.run(terminal_context(Response(), contract="CON.F.US.MES.H27", user="viewer"))
+        restored, = context_report.frames(tmp_path, NOW, NOW+1)
+        assert restored["future"] == frame["future"]
+        assert restored["options"] == frame["options"]
+        assert archive.saved == 1
+    finally:
+        archive.close()
+
+
+def test_restarts_preserve_first_observation_and_storage_floor(tmp_path, monkeypatch):
+    row = ("SPXW261223C07300000", int(NOW*1000), 10., 250, "B", 1)
+    archive = study.Archive(tmp_path)
+    monkeypatch.setattr(study, "FLOOR", 0)
+    for t in (NOW, NOW+1):
+        archive.save({"at": t}, [(*row, t)])
+        archive.close()
+    monkeypatch.setattr(study, "FLOOR", 10**30)
+    archive.save({"at": NOW+2}, [])
+    assert archive.saved == 2 and archive.failed == 1 and archive.status == "storage_error"
+    db = sqlite3.connect(tmp_path/"context.sqlite3")
+    try:
+        assert db.execute("SELECT received FROM prints").fetchall() == [(NOW,)]
+        assert db.execute("SELECT count(*) FROM frames").fetchone()[0] == 2
+    finally:
+        db.close()
+
+
+def test_context_off_host_disabled(monkeypatch):
+    monkeypatch.setenv("TOPSIGNAL_ENV", "test")
+    monkeypatch.setattr(study, "cache_root", lambda: pytest.fail("no private store reads"))
+    asyncio.run(study.supervise())

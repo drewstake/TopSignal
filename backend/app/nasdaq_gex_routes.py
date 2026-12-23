@@ -51,6 +51,17 @@ async def terminal_chain(contract: str = Query(max_length=40), source: Literal["
     return await asyncio.to_thread(read)
 
 
+@router.get("/terminal/context")
+async def terminal_context(response: Response, contract: str = Query(max_length=40),
+                           user: str = Depends(market_data_user_id)):
+    from .services.qqq_levels import CONTRACT
+    from .services.webull_context import view
+    if not CONTRACT.fullmatch(contract):
+        raise HTTPException(422, "Select a dated MNQ or NQ delivery.")
+    response.headers["Cache-Control"] = "private, no-store"
+    return view(scope_hash(str(user)), contract, time())
+
+
 @router.get("/terminal/spy")
 async def terminal_spy(response: Response, contract: str = Query(max_length=40),
                        user: str = Depends(market_data_user_id)):

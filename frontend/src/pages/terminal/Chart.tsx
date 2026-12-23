@@ -12,16 +12,21 @@ import { showLine } from "./options";
 type Handles = Parameters<ChartWorkspace["connect"]>;
 type Select = (line: QqqLine) => void;
 
-function ChartWarning({desk}: {desk: Desk}) {
+function ChartWarning({desk, layout}: {desk: Desk; layout: Layout}) {
   const { warning } = useRead(desk.quote);
   const price = useRead(desk.hover);
   const views = useRead(desk.options);
   const spy = useRead(desk.spy);
+  const context = useRead(desk.context);
+  const ndx = context.options?.NDX;
   const note = views.filter(v => v.status !== "Live").map(v => v.source.toUpperCase()+" · "+v.status).join("   ");
   return <div className="tm-chart-note">
     {warning && <span className="tm-warn" title={warning}>{warning.includes("Stale") ? "Stale candles" : "Check candle coverage"}</span>}
     {note && <span>{note}</span>}
     {desk.mes && spy.status && spy.status !== "Live" && <span>SPY · {spy.status}</span>}
+    {!desk.mes && (layout.flags.ndx || layout.flags.sweeps) && (context.status !== "Active" ?
+      <span>Context · {context.status}</span> : layout.flags.ndx && ndx?.basis == null &&
+      <span>NDX · {ndx?.status === "live" ? "No basis" : ndx?.status ?? "Waiting"}</span>)}
     {price != null && <strong>↕ {px(price)}</strong>}
   </div>;
 }
@@ -30,7 +35,8 @@ function Settings({layout: l, change, desk}: {layout: Layout; change: Change; de
   const {mes, paired} = desk;
   return <Popup title="Layers & appearance" icon="layers" caption="Layers">
     <div className="tm-checks">{(Object.keys(layers) as Layer[]).map(k =>
-      (paired && k === "profile") || (mes && ["qqq","secondary","flip","clusters","move","weighted"].includes(k)) ? null : <label key={k}>
+      (paired && k === "profile") || (k === "sweeps" && !desk.id.includes(".MNQ.")) ||
+      (mes && ["qqq","ndx","overlaps","secondary","flip","clusters","move","weighted"].includes(k)) ? null : <label key={k}>
       <input type="checkbox" checked={l.flags[k]} onChange={() => change({flags: {...l.flags, [k]: !l.flags[k]}})}/>
       {k === "spy" && !mes ? "SPY confirmation" : layers[k]}</label>)}</div>
     <div className="tm-row">
@@ -40,6 +46,7 @@ function Settings({layout: l, change, desk}: {layout: Layout; change: Change; de
       <NumberField label="Slow" value={l.slow} max={500} set={slow => change({slow})}/>
     </div>
     <p>Depth shows live resting contracts at the right edge. Green bars are bids and red bars are asks. Hover for price and size. Liquidity levels mark just the largest bid and ask.</p>
+    {!mes && <p>NDX lines use a synchronized futures basis. “Est.” marks an index estimate from same-day options. ◆ marks a QQQ or NQ level within five points. These are modeled levels.</p>}
     <p>{mes ? "Dashed SPY lines show the primary 0DTE walls at estimated MES prices." :
       "SPY confirmation shows the latest reclaim or rejection on SPY itself for up to 10 seconds. Wall zones extend halfway to neighboring strikes."} Hover for details. The VWAP curve uses chart bars. The right-side VWAP uses five-minute bars. Both reset at 18:00 ET.{!paired && " Volume profile uses observed trades since connection."}</p>
   </Popup>;
@@ -205,6 +212,6 @@ export const Chart = memo(function Chart({desk, layout, change, select}: {
       market={desk.market} workspace={{ connect, quote: desk.publish, frame: layout.frame, changeFrame: frame => change({frame}),
         volume, vwap, averages, ema, resting, fast:layout.fast, slow:layout.slow,
         toolbar: <ChartTools handles={handles} desk={desk} layout={layout} change={change}/> }}/>
-    <ChartWarning desk={desk}/>
+    <ChartWarning desk={desk} layout={layout}/>
   </div>;
 });

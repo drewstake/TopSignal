@@ -1,4 +1,4 @@
-"""Private QQQ Level 1 capture. No trading, option, or billing endpoints."""
+"""Private QQQ Level 1 capture and isolated optional equity fan-out."""
 import asyncio
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -20,6 +20,7 @@ from google.protobuf.message import DecodeError
 import paho.mqtt.client as mqtt
 import requests
 
+from . import context_feed
 from .probabilistic_shadow import cache_root
 from .public_qqq import retry_delay
 from .qqq_health import health as telemetry, status_json, subscribe
@@ -104,12 +105,12 @@ def numeric(value, *, zero=False):
     return value
 
 
-def decode(topic, raw, received_ns):
+def decode(topic, raw, received_ns, *, multiplex=False):
     if topic not in ("quote", "tick") or len(raw) > 65536:
         raise ValueError("Unexpected message")
     msg = MESSAGES[topic.title()].FromString(raw)
     info = msg.basic
-    if info.symbol != "QQQ" or not info.timestamp:
+    if info.symbol not in (context_feed.EQUITIES if multiplex else ("QQQ",)) or not info.timestamp:
         raise ValueError("Unmatched message")
     values = [received_ns, topic, info.timestamp, info.instrument_id, info.trading_session]
     if topic == "tick":
@@ -125,7 +126,7 @@ def decode(topic, raw, received_ns):
                 values += [None, None]
     if any(isinstance(x, str) and len(x) > 64 for x in values):
         raise ValueError("Oversized field")
-    return tuple(values)
+    return (info.symbol, tuple(values)) if multiplex else tuple(values)
 
 
 def capacity(folder):
@@ -186,12 +187,17 @@ class Batch:
         try:
             if msg.topic == "notice":
                 notice = json.loads(msg.payload)
-                if notice.get("type") == "status":
+                if str(notice.get("type")) in {"status", "1001"}:
                     self.health["provider_drop"] = int(notice.get("drop", 0))
+                    self.health["heartbeat"] = received/1e9
                 return
             if msg.topic == "echo":
                 return
-            row = decode(msg.topic, msg.payload, received)
+            symbol, row = decode(msg.topic, msg.payload, received, multiplex=True)
+            if not getattr(msg, "dup", False):
+                context_feed.offer(self.owner, msg.topic, symbol, received/1e9, row)
+            if symbol != "QQQ":
+                return
             self.rows.append((self.capture, *row))
             self.activity["last_"+msg.topic+"_ns"] = received
             telemetry.stream = {**telemetry.stream, msg.topic: received/1e9}
@@ -262,7 +268,7 @@ def stream(stop, path, owner, folder, health):
     client.ws_set_options(path="/mqtt")
     client.connect_timeout = 4
     client.on_message = batch.receive
-    health.update(capture=batch.capture, provider_drop=None)
+    health.update(capture=batch.capture, provider_drop=None, heartbeat=None)
     with closing(sqlite3.connect(folder/"qqq.sqlite3", timeout=1, check_same_thread=False)) as db, \
             ThreadPoolExecutor(max_workers=1, thread_name_prefix="qqq-tape-archive") as worker:
         prepare(db, folder)
@@ -287,6 +293,7 @@ def stream(stop, path, owner, folder, health):
                 raise
             subscribe.finish(started)
             subscribed = time.time()
+            context_feed.connection = (owner, batch.capture)
             telemetry.stream = dict(state="subscribed", since=subscribed, failures=health.get("failures", 0))
             report(folder, health, "subscribed")
             flush_at, check_at = time.monotonic()+1, time.monotonic()+5
@@ -305,10 +312,12 @@ def stream(stop, path, owner, folder, health):
                     telemetry.stream = dict(telemetry.stream, quote=batch.activity.get("last_quote_ns", 0)/1e9,
                                             tick=batch.activity.get("last_tick_ns", 0)/1e9,
                                             queued=len(batch.pending), uncommitted=health["uncommitted"],
-                                            dropped=health.get("provider_drop"), rejected=health["rejected"])
+                                            dropped=health.get("provider_drop"), heartbeat=health.get("heartbeat"),
+                                            rejected=health["rejected"])
                     report(folder, health, "subscribed")
                     check_at = now+5
         finally:
+            context_feed.connection = None
             quotes.reset(None)
             try:
                 client.disconnect()

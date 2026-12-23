@@ -1,0 +1,159 @@
+# Reading sampled Webull options in Terminal
+
+Use **Terminal → Context → Positioning** to select NDX, QQQ, SPX, SPY or VIX.
+**Flow** shows the last minute of observed premium. **Customize** controls the
+NDX overlay and overlap markers. These are observational studies. They have no
+order, risk, sizing or automatic filter path. Neither a gamma wall nor an
+execution measures resting MNQ liquidity.
+
+## Inputs and coverage
+
+The observer takes standard 100-unit pairs from Webull's
+[option snapshots](https://developer.webull.com/apis/docs/reference/option-snapshot/)
+and [individual trades](https://developer.webull.com/apis/docs/reference/option-tick/).
+The QQQ portion reuses the current recorder's Webull observations. The dedicated
+[QQQ model](qqq-options-levels.md) and [options studies](options-study.md)
+continue separately. In particular, the Context tab's smaller QQQ sample can
+differ from the full QQQ study. The overlap check uses the full model's eligible
+publication.
+
+Treat every value as a **sample**. The scanner prioritizes nearby pairs and
+rotates through wings and additional expirations. A contract that has no recent
+quote disappears. Dominant positions outside the sample may go unseen. Missing
+open interest (OI), missing Greeks, rejected data and a quiet tape have different
+meanings from zero. A live label requires at least one accepted fresh option
+quote. It says nothing about whole-chain coverage. The panel shows the number
+of fresh series and latest quote time. Individual inputs must have zero reported
+delay, belong to the session and be less than 30 seconds old. Future timestamps
+and expired series are excluded.
+
+Use New York time and the existing TopSignal holiday calendar. The observer
+samples regular hours only for QQQ, SPY and [Nasdaq index options](https://www.nasdaq.com/NDX_NDXP_Factsheet).
+Standard NDX and SPX series settle in the morning. Their last trading session
+precedes expiration. NDXP and SPXW are PM series. The observer removes expiring
+PM series at 16:00 ET, or 13:00 ET on short days. It ends regular sampling for
+the other Nasdaq and ETF expiries 15 minutes later.
+
+For [SPX](https://www.cboe.com/tradable-products/sp-500/spx-options/spx-specifications)
+and [VIX options](https://www.cboe.com/tradable_products/vix/vix_options/specifications),
+the normal [Cboe windows](https://www.cboe.com/about/hours/us-options) include
+20:15 to 09:25 ET for the following trading date and 09:30 to 17:00 ET including
+the curb. VIX and VIXW are excluded on their settlement date, including its
+preceding evening. The observer skips special holiday extensions and early-close
+curb hours. DTE counts calendar days from the exchange trading date. Wednesday
+PM contracts can therefore show 0DTE on Tuesday evening. Availability still
+depends on fresh Webull quotes and trades. The evening sample cannot inherit
+an afternoon timestamp.
+
+## Positioning and changes
+
+The dealer convention assumes long calls and short puts. For each strike,
+sum Webull gamma × OI × 100 separately by side. The call and put walls are
+the largest respective sums in the fresh sample. Use only matched call and
+put pairs sharing root, expiry and strike with reported gamma and OI.
+Require at least three distinct paired strikes and nonzero exposure on each
+side for a wall. Rank peak OI separately, including rows without gamma.
+Daily [open interest](https://www.optionseducation.org/referencelibrary/faq/general-information)
+does not identify dealers, intraday opening trades or net customer direction.
+
+Subtract put from call gamma to estimate signed delta units per index point.
+The three largest positive and three largest negative concentrations describe
+that distribution. Multiplying by the square of a fresh reference level and
+0.01 converts to estimated USD delta-notional change per 1% move. Without a
+reference, native strike rankings and per-point gamma remain usable. Dollar
+exposure is unavailable. The expiry rows separate 0DTE from later positioning.
+Changes in net exposure and wall strikes compare only the intersection of
+eligible contracts now and 60 to 65 seconds ago. Changing coverage can still
+change a displayed wall without any corresponding shift on matched contracts.
+
+The estimated NDX or SPX flip uses the same fixed-strike IV, zero-carry
+crossing solver as the QQQ model. For AM series the model uses time to
+09:30 ET by adjusting the solver's volatility width, leaving reported IV
+unchanged. For PM series it uses the equity close. A flip needs a crossing
+inside the sampled strikes, agreement with current provider gamma and adequate
+exposure. It is withheld near expiry or if the checks fail. Rates, dividends,
+settlement prices and changing volatility can all move the actual exposure.
+
+## NDX mapping and independent comparisons
+
+An eligible cash quote takes priority. Without one, use
+[put-call parity](https://www.optionseducation.org/advancedconcepts/put-call-parity)
+on actual NDXP or SPXW pairs expiring that trading day. The median of strike
+plus call midpoint minus put midpoint approximates a near-expiry forward under
+zero carry. **Parity is an estimate**, with potential rate, dividend, spread
+and timing error. This can be especially important for overnight SPX, when
+the cash index is closed. The coarser price used to center the scanner never
+supplies this estimate.
+
+- Require three or more distinct strikes within 0.5% of their implied levels.
+  Both markets must have positive bids and strictly wider asks. Quotes must be
+  under four seconds old. Call and put times may differ by at most one second.
+  The entire retained set must fit within 1.5 seconds.
+- Reject pairs with combined spread over five NDX points or 1.5 SPX points.
+  Reject the estimate if the retained midpoint range exceeds 2.5 NDX points
+  or 0.75 SPX points.
+- For the NDX overlay, pair the index estimate with the independent recorder's
+  MNQ midpoint, keeping the entire timestamp span within 1.5 seconds. Subtract
+  the index level from the futures midpoint. Require at least three distinct
+  synchronized pairs in 60 seconds with no observation gap over 30 seconds.
+  Use the median of up to seven pairs. The absolute difference must be within
+  5% of the index, the sample range within five points, and the latest estimate
+  within 2.5 points of the median.
+- Add this basis to each NDX strike and round to a quarter point. MNQ and NQ
+  use the same dated delivery's MNQ reference. Never reuse validation across
+  a source, delivery or session change. Between polls, hold a validated basis
+  for at most 12 seconds from the matched pair. Require a current recorder
+  mark under seven seconds old. A contradictory synchronized pair or a missing
+  current book suppresses the overlay. These checks bound disagreement and
+  freshness. They cannot validate the estimate against an unavailable cash feed.
+- A diamond marks another eligible model's wall within five futures points.
+  The comparison sources are the existing mapped QQQ walls and eligible
+  [native NQ daily walls](nasdaq-gex.md). The latter use dated inputs and a
+  recorded mark. Missing sources stay unknown. The distance is a display
+  tolerance with no calibrated predictive meaning.
+
+SPX and SPY stay on their own scales. Confirmation means their change has the
+same sign as the MNQ change over the sampled minute. Divergence means opposite
+signs. A flat or missing comparator yields neither. A wall reaction uses a
+30-second lookback. After approaching from above or below,
+the reference must reach or cross a known wall, then return at least 0.05
+native points to the original side. A reclaim returns above, a rejection below.
+The observation expires after ten seconds. SPY uses the existing ETF reaction
+rule with a three-second maximum gap. For SPX, require three distinct sampled
+references from one source at the same wall with no more than 15 seconds
+between observations. Sparse snapshots can miss reactions entirely.
+
+VIX context uses **options only**. It reports sampled OI, volume, premium and
+option IV. It makes no claim about live VIX index or VIX futures prices.
+Displayed IV is the median reported IV in the fresh sample. IV change is the
+median of changes for at least two matched series over the sampled minute.
+Positive and negative changes indicate expansion and contraction in those
+options. The VIX comparison tests the inverse sign against MNQ. The relationship
+is an exploratory hypothesis.
+
+## Trade interpretation and replay
+
+Gross premium equals execution price × contract volume × 100. The rolling
+60-second window groups by call or put, expiration and strike. Large means
+at least $100,000 per observed print. Repeated counts distinct series with two
+or more such prints. Unusual activity lists up to three leaders with reported
+volume of at least 100 contracts and at least twice positive daily OI. These
+are descriptive screens. They have no assigned probability or trading effect.
+
+Estimate buyer initiation only at the ask and seller initiation only at the bid
+using a valid, unlocked two-sided quote seen before the execution and no more
+than two seconds old. Midpoints, out-of-market prints, missing quotes and
+observed same-millisecond prints across multiple contracts remain unknown.
+Legs can also arrive separately or never appear in the sample. Call and put
+premium alone cannot establish sentiment. Near-wall premium requires a wall
+observed within the preceding four seconds and a trade strike within 0.1% of
+that wall.
+
+For identical contract, exchange time, price, size and vendor side, retain
+the highest multiplicity seen in any one overlapping response. Webull's
+sampled windows can truncate bursts and cannot resolve corrections reliably.
+Above 32,768 distinct trade keys per underlying, suppress the affected minute's
+summary and set `flow_overflow`. The dedicated QQQ archive continues separately.
+Only inputs received by the observer contribute. Use frame availability for
+historical studies and exclude gaps before drawing conclusions. See the
+[sweep review and holdout protocol](context-research.md).

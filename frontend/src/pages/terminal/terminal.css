@@ -223,6 +223,40 @@
 .tm .tm-tabs { gap:0; overflow-x:auto; min-width:0; flex:1; }
 .tm-tabs button { white-space:nowrap; font-weight:550; padding:7px clamp(9px, 1.1vw, 22px); color:var(--muted); border-radius:4px; }
 .tm-tabs button[aria-selected=true] { box-shadow:inset 0 -2px var(--accent); }
+.tm .tm-context > .tm-row {
+  flex-wrap:nowrap; white-space:nowrap; overflow-x:auto; border-bottom:1px solid var(--line); padding:6px 10px;
+}
+.tm-context > .tm-row > .tm-tool { margin-left:auto; }
+.tm-context .tm-segment button { background:none; padding:2px 10px; }
+.tm-context .tm-scroll .tm-row { column-gap:22px; }
+.tm .tm-context .tm-scroll :is(th,td) { padding-block:4px; }
+.tm-context .tm-scroll p { font-size:13px; padding:9px 12px; }
+.tm-context-summary { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,186px),1fr)); }
+.tm .tm-context-block {
+  display:flex; flex-direction:column; align-items:stretch; gap:4px; padding:12px 14px; text-align:left;
+  font-size:14px; color:var(--muted); border-right:1px solid var(--line); border-bottom:1px solid var(--line);
+}
+.tm-context-block strong { display:block; color:var(--soft); font-size:16px; }
+.tm-context-block .tm-labels { margin-bottom:2px; }
+.tm-context-block:hover .tm-labels { color:var(--accent); }
+.tm-context-tickers { display:flex; flex-wrap:wrap; align-items:center; padding:8px; gap:4px; }
+.tm-context-tickers > span { padding:0 8px; }
+.tm-context-tickers button {
+  display:flex; justify-content:center; align-items:center; gap:8px; flex:1; white-space:nowrap; padding:8px;
+}
+.tm-context-tickers button span { font:14px var(--numbers); }
+.tm-breadth { height:5px; margin:2px 0 4px; border-radius:2px; overflow:hidden; display:flex; background:var(--line); }
+.tm-breadth i { background:var(--up); }
+.tm-breadth i:nth-child(2) { background:var(--muted); }
+.tm-breadth i:last-child { background:var(--down); }
+@container (max-width: 1260px) {
+  .tm .tm-context-block { padding:8px 10px; gap:3px; font-size:13px; }
+  .tm-context-block strong { font-size:14px; }
+  .tm-context-summary { grid-template-columns:repeat(auto-fit,minmax(min(100%,173px),1fr)); }
+  .tm-context-tickers { padding:2px 4px; }
+  .tm-context-tickers button { gap:5px; padding:3px 5px; }
+  .tm-context-tickers button, .tm-context-tickers button span { font-size:12px; }
+}
 .tm .tm-filters { padding:0 10px; font-size:13px; }
 .tm-options { display:flex; height:100%; }
 .tm-option-source { flex:1; padding: 0 14px; overflow:auto; }

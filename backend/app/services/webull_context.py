@@ -1,0 +1,344 @@
+"""One owner-scoped, production-only observation loop. No subscriber or bot dependency."""
+import asyncio
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import threading
+import time
+import zlib
+
+from . import context_feed, qqq_health
+from .context_options import ContextOptions
+from .context_participation import Participation, STOCKS, equity_session
+from .context_scanner import Scanner
+from .nasdaq_gex_store import DailyWalls, MARK_TTL, store_path
+from .probabilistic_shadow import cache_root
+from .qqq_collector import collector, recorder
+from .qqq_levels import CONTRACT, Quote, TRADING_TZ, number
+from .webull_tape import PURPOSE, owner_hash, report
+
+STORE = "webull-context-v1"
+LIMIT = 32*1024**3
+FLOOR = 15*1024**3
+latest = None
+
+
+def view(owner, contract, now):
+    active = latest
+    empty = dict(status="unavailable", server_time=now)
+    if not active or owner != active[0]:
+        return empty
+    _, frame, health = active
+    if not 0 <= now-frame["at"] < 8:
+        return dict(empty, status="stale")
+    current = frame["contract"]
+    if not current or CONTRACT.fullmatch(current)[1] != CONTRACT.fullmatch(contract)[1]:
+        return dict(empty, health=health)
+    return dict(status="active", server_time=now, contract=contract, at=frame["at"],
+                health=health, options=frame["options"], participation=frame["participation"])
+
+
+class Archive:
+    def __init__(self, folder):
+        self.folder = folder
+        self.db = None
+        self.saved = self.failed = 0
+        self.status = "starting"
+        self.retry = 0.
+
+    def close(self):
+        if self.db:
+            self.db.close()
+            self.db = None
+
+    def open(self):
+        self.db = sqlite3.connect(self.folder/"context.sqlite3", timeout=.25)
+        db = self.db
+        if db.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
+            raise OSError("WAL unavailable")
+        db.execute("PRAGMA synchronous=FULL")
+        page = db.execute("PRAGMA page_size").fetchone()[0]
+        if db.execute(f"PRAGMA max_page_count={LIMIT//page}").fetchone()[0] > LIMIT//page:
+            raise OSError("Context capacity")
+        db.executescript("""
+          CREATE TABLE IF NOT EXISTS frames(at REAL PRIMARY KEY, payload BLOB NOT NULL);
+          CREATE TABLE IF NOT EXISTS prints(
+            symbol TEXT, trade_ms INTEGER, price REAL, volume INTEGER, side TEXT, occurrence INTEGER,
+            received REAL NOT NULL, PRIMARY KEY(symbol,trade_ms,price,volume,side,occurrence)) WITHOUT ROWID;
+        """)
+
+    def save(self, frame, prints):
+        if frame["at"] < self.retry:
+            self.failed += 1
+            return
+        try:
+            if shutil.disk_usage(self.folder).free < FLOOR:
+                raise OSError("Reserve reached")
+            if not self.db:
+                self.open()
+            payload = zlib.compress(json.dumps(frame, separators=(",", ":"), allow_nan=False).encode(), 1)
+            with self.db:
+                self.db.execute("INSERT INTO frames VALUES(?,?)", (frame["at"], payload))
+                self.db.executemany("INSERT INTO prints VALUES(?,?,?,?,?,?,?) ON CONFLICT DO NOTHING", prints)
+            self.saved += 1
+            self.status = "recording"
+        except (OSError, sqlite3.Error, ValueError, TypeError, OverflowError):
+            self.failed += 1
+            self.status = "storage_error"
+            self.retry = frame["at"]+30
+            self.close()
+
+
+class Equities:
+    def __init__(self):
+        self.marks = {}
+        self.trades = {}
+        self.activity = {}
+        self.period = None
+
+    def mark(self, symbol, stamp, received, price, source):
+        if symbol not in context_feed.EQUITIES or not 0 <= received-stamp <= 3:
+            return
+        if stamp >= self.marks.get(symbol, {}).get("at", 0):
+            self.marks[symbol] = dict(at=stamp, received=received, price=price, source=source)
+
+    def stream(self, kind, symbol, received, row):
+        stamp = number(row[2], 1e14)/1000
+        period = equity_session(received)
+        if period != self.period:
+            self.trades.clear()
+            self.period = period
+        if period == "closed" or not 0 <= received-stamp <= 3 or equity_session(stamp) != period:
+            return
+        if kind == "quote":
+            bid, ask = (number(row[i], 1e5) for i in (9, 11))
+            if not 0 < ask-bid <= max(.10, bid*.001):
+                return
+            price = (bid+ask)/2
+        else:
+            clock = row[5]
+            if clock and clock.isdigit():
+                executed = int(clock)/1000
+            elif clock:
+                local = datetime.fromtimestamp(stamp, TRADING_TZ)
+                executed = datetime.combine(local.date(), datetime.strptime(clock, "%H:%M:%S").time(),
+                                            TRADING_TZ).timestamp()
+            else:
+                return
+            if not 0 <= received-executed <= 3 or equity_session(executed) != period:
+                return
+            price, volume = number(row[6], 1e5), number(row[7], 1e9)
+            trade = self.trades.setdefault(symbol, Counter())
+            trade["volume"] += volume
+            trade["turnover"] += volume*price
+            trade["buy"] += volume if row[8] == "B" else 0
+            trade["sell"] += volume if row[8] == "S" else 0
+        self.activity[symbol] = received
+        self.mark(symbol, stamp, received, price, kind)
+
+    def snapshots(self, rows, received):
+        extended = equity_session(received) in ("premarket", "evening")
+        for row in rows:
+            if str(row.get("delay_minutes", 0)) != "0":
+                continue
+            try:
+                stamp = number(row["extend_hour_last_trade_time" if extended else "last_trade_time"], 1e14)/1000
+                price = number(row["extend_hour_last_price" if extended else "price"], 1e5)
+                self.mark(row["symbol"], stamp, received, price, "snapshot")
+            except (ValueError, TypeError, KeyError):
+                continue
+
+    def sample(self, now):
+        period = equity_session(now)
+        if self.period != period:
+            self.trades.clear()
+        output = {s: dict(mark, **self.trades.get(s, {})) for s, mark in self.marks.items()
+                  if period != "closed" and 0 <= now-mark["at"] <= 3 and equity_session(mark["at"]) == period}
+        self.trades.clear()
+        return output
+
+
+class Observer:
+    def __init__(self, root, status, scanner, archive):
+        self.root, self.status, self.scanner, self.archive = root, status, scanner, archive
+        self.inbox = scanner.inbox
+        self.owner = self.inbox.owner
+        self.equities = Equities()
+        self.options = ContextOptions()
+        self.participation = Participation()
+        self.native = DailyWalls(store_path(self.owner, root))
+        self.nq = None
+        self.last_native = self.last = self.gaps = self.rejected = 0
+        self.contract = None
+        self.connection = None
+        self.missing = set()
+
+    def drain(self):
+        inputs, prints = [], []
+        for kind, name, stamp, rows in self.inbox.drain():
+            try:
+                if kind in ("quote", "tick"):
+                    self.equities.stream(kind, name, stamp, rows)
+                elif kind == "stocks":
+                    self.equities.snapshots(rows, stamp)
+                elif kind == "snapshots":
+                    accepted = self.options.snapshots(name, rows, stamp)
+                    if name != "QQQ":
+                        inputs.append((stamp, name, accepted))
+                elif kind == "prints":
+                    accepted = self.options.prints(name, rows, stamp)
+                    if not name.startswith("QQQ"):
+                        prints.extend((*row, stamp) for row in accepted)
+            except (TypeError, KeyError, ValueError, AttributeError, ArithmeticError):
+                self.rejected += 1
+        return inputs, prints
+
+    def comparisons(self, now):
+        if not self.contract:
+            return [], []
+        try:
+            data = collector.view(self.owner, self.contract, "auto", now)
+            qqq = [w["price"] for w in data["snapshot"]["walls"]] if data["status"] == "live" else []
+        except (KeyError, TypeError, RuntimeError, ValueError):
+            # A concurrent publication may change the optional model mid-read.
+            qqq = []
+        if now-self.last_native >= 15:
+            self.nq = self.native.optional(self.contract, now)
+            self.last_native = now
+        fresh = self.nq and self.nq["mark_age"]+now-self.last_native <= MARK_TTL
+        return qqq, [w["price"] for w in self.nq["walls"]] if fresh else []
+
+    def sample(self):
+        connection = context_feed.connection
+        if self.connection != connection:
+            if self.connection:
+                self.gaps += 1
+                self.equities = Equities()
+                self.participation = Participation()
+            self.connection = connection
+        inputs, prints = self.drain()
+        book = future = None
+        try:
+            contract, future, bid, ask = recorder(self.status, self.root, self.owner, include_book=True)
+            if self.contract != contract:
+                self.nq = None
+                self.last_native = 0
+            self.contract = contract
+            book = dict(contract=contract, price=future.price, bid=bid, ask=ask,
+                        at=future.at, received=future.received, published=future.published)
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        now = time.time()
+        if self.last and not 0 < now-self.last < 2.5:
+            self.gaps += 1
+        self.last = now
+        equities = self.equities.sample(now)
+        self.scanner.last_equity = min(self.equities.activity.get(s, 0) for s in (*STOCKS, "SPY"))
+        missing = set(context_feed.EQUITIES)-equities.keys() if equity_session(now) != "closed" else set()
+        self.gaps += len(missing-self.missing)
+        self.missing = missing
+        spots = {k: Quote(v["price"], v["at"], v["received"]) for k, v in equities.items()
+                 if k in ("SPY", "QQQ")}
+        qqq, native = self.comparisons(now)
+        options = self.options.view(now, spots=spots, contract=self.contract, future=future,
+                                    qqq_levels=qqq, nq_levels=native)
+        participation = self.participation.update(now, book, equities, options)
+        frame = dict(at=time.time(), sampled=now, contract=self.contract, future=book,
+                     participation=participation, equities=equities, options=options, inputs=inputs,
+                     qqq_levels=qqq, nq_levels=native, gaps=self.gaps, dropped=self.inbox.dropped,
+                     cuts=self.scanner.rotation.cuts, omitted=self.scanner.rotation.missing,
+                     rejected=self.rejected, provider_drop=qqq_health.health.stream.get("dropped"),
+                     absent=sorted(missing), failed=self.archive.failed)
+        if frame["at"] < now:
+            raise ValueError("Clock regression")
+        self.archive.save(frame, prints)
+        return frame
+
+    def health(self, now):
+        stream = qqq_health.health.stream
+        heartbeat = stream.get("heartbeat") or stream.get("since") or 0
+        state = stream.get("state", "connecting")
+        if state == "subscribed":
+            if equity_session(now) == "closed":
+                state = "closed"
+            elif (not self.connection or self.connection != self.scanner.connected or self.missing
+                  or now-max(heartbeat, stream.get("quote") or 0, stream.get("tick") or 0) > 100):
+                state = "degraded"
+        rotation = self.scanner.rotation
+        return dict(stream=state, heartbeat=heartbeat, storage=self.archive.status,
+                    premium=max(self.scanner.snapshots.limit, self.scanner.trades.limit) > 300,
+                    endpoints=self.scanner.endpoints(), saved=self.archive.saved, failed=self.archive.failed,
+                    dropped=self.inbox.dropped+(stream.get("dropped") or 0), rejected=self.rejected,
+                    gaps=self.gaps+rotation.cuts, cuts=rotation.cuts, absent=sorted(self.missing),
+                    omitted=rotation.missing, workers=self.scanner.states.copy(), failures=dict(self.scanner.errors))
+
+
+def observe(stop, root, status, scanner):
+    global latest
+    folder = root/STORE/scanner.inbox.owner
+    archive = Archive(folder)
+    observer = Observer(root, status, scanner, archive)
+    receipt = 0
+    try:
+        while not stop.is_set():
+            began = time.monotonic()
+            try:
+                if owner_hash(root) != observer.owner:
+                    stop.set()
+                    return
+                folder.mkdir(parents=True, exist_ok=True)
+                frame = observer.sample()
+                health = observer.health(time.time())
+                latest = observer.owner, frame, health
+                if began >= receipt:
+                    states = {k: (v["status"], v.get("contracts", 0), (v.get("flow") or {}).get("contracts", 0))
+                              for k, v in frame["options"].items() if k != "comparison"}
+                    report(folder, dict(health, options=states, future=bool(frame["future"]),
+                                        covered=frame["participation"]["covered"]), archive.status)
+                    receipt = began+5
+            except Exception:
+                observer.gaps += 1
+                latest = None
+                try:
+                    report(folder, {"gaps": observer.gaps}, "observation_error")
+                except OSError:
+                    pass
+            stop.wait(max(.05, 1-(time.monotonic()-began)))
+    finally:
+        latest = None
+        archive.close()
+
+
+async def supervise():
+    status = os.getenv("TOPSIGNAL_DEPTH_RECORDER_STATUS")
+    if not status or not Path(status).is_absolute() or os.getenv("TOPSIGNAL_ENV") != "production":
+        return
+    status = Path(status)
+    path = status.parent.parent/(PURPOSE+".fernet")
+    root = cache_root()
+    while True:
+        try:
+            if await asyncio.to_thread(path.is_file):
+                owner = await asyncio.to_thread(owner_hash, root)
+                break
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        await asyncio.sleep(10)
+    stop = threading.Event()
+    scanner = Scanner(stop, root, path, context_feed.Inbox(owner))
+    context_feed.active = scanner.inbox
+    loop = asyncio.get_running_loop()
+    with ThreadPoolExecutor(max_workers=4, thread_name_prefix="webull-context") as pool:
+        tasks = [loop.run_in_executor(pool, scanner.run, role) for role in ("listings", "options", "equities")]
+        worker = asyncio.gather(loop.run_in_executor(pool, observe, stop, root, status, scanner), *tasks)
+        try:
+            await asyncio.shield(worker)
+        finally:
+            context_feed.active = None
+            stop.set()
+            await worker

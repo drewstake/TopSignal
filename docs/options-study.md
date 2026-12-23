@@ -1,5 +1,10 @@
 # Options Intelligence and the DOM study
 
+See [Webull market context](webull-context.md) for the additional equity
+subscriptions on the QQQ socket, reserved option budgets, NDX and SPX
+estimates, volatility, participation and sweep research. The QQQ capture
+below describes the primary subscription and archive.
+
 This is a private, observational study. QQQ levels prefer Webull with Public as secondary. Other levels come from the separate [native NQ model](nasdaq-gex.md). Neither the trading worker nor the independent recorder reads the study. No API order permissions, routing changes, account changes, billing changes, or scheduled-task changes are needed.
 
 ## SPY and QQQ wall rejections

@@ -77,7 +77,7 @@ def credential(status):
     return config["owner"], config["secret"]
 
 
-def recorder(status, root, owner, at=None):
+def recorder(status, root, owner, at=None, *, include_book=False):
     h = status_json(root/"depth-recordings-v1/recording-health.json")
     s = status_json(status)
     if at is None:
@@ -117,7 +117,10 @@ def recorder(status, root, owner, at=None):
         raise RecorderDelay("recorder_spread")
     if received > published or not 0 <= at-received <= 7:
         raise RecorderDelay("recorder_sample")
-    return contract, Quote((bid+ask)/2, received-max(ages)/1000, received, published)
+    quote = Quote((bid+ask)/2, received-max(ages)/1000, received, published)
+    if include_book:
+        return contract, quote, bid, ask
+    return contract, quote
 
 
 class RecorderDelay(ValueError):

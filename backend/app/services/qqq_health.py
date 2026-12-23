@@ -74,17 +74,33 @@ def row_health(state, chains, data, primary):
 
 class Endpoint:
     """Count starts, including failures and retries. Never bank unused starts."""
-    def __init__(self, limit, target=None, *, precise=False):
+    def __init__(self, limit, target=None, *, precise=False, shared=None):
         self.limit = limit
         self.target = target or limit
         self.precise = precise
-        self.lock = threading.Lock()
+        self.lock = shared.lock if shared else threading.Lock()
+        self._cooldown = shared._cooldown if shared else [0.]
         self.starts = deque(maxlen=640)
         self.durations = deque(maxlen=120)
-        self.next = self.paused_until = 0.
+        self.next = 0.
         self.throttles = self.errors = self.total = self.peak_rpm = 0
         self.success = None
         self.status = "idle"
+
+    @property
+    def paused_until(self):
+        return self._cooldown[0]
+
+    @paused_until.setter
+    def paused_until(self, deadline):
+        self._cooldown[0] = deadline
+
+    def reserve(self, target, *, confirmed=None):
+        """One independent partition of unused starts with the same route's 429 fence."""
+        limit = self.limit if confirmed is None else confirmed
+        if not self.limit <= limit <= 1500 or not 0 < target <= limit-self.target:
+            raise ValueError("Invalid secondary Webull budget")
+        return Endpoint(limit, target, precise=self.precise, shared=self)
 
     def clock(self):
         # Windows Python 3.12 rounds monotonic() to 15.625 ms. Use one
@@ -173,6 +189,8 @@ snapshots = Endpoint(300, 270, precise=True)
 ticks = Endpoint(300, 270, precise=True)
 directory = Endpoint(60, 48)
 subscribe = Endpoint(300, 48)
+stock_depth = Endpoint(300, 120, precise=True)
+stock_snapshots = Endpoint(300, 30)
 webull = dict(snapshots=snapshots, trades=ticks, directory=directory, subscribe=subscribe)
 public = {name: Endpoint(600, 420) for name in ("chains", "expirations", "quotes", "token", "accounts")}
 public_account = Endpoint(600, 420)

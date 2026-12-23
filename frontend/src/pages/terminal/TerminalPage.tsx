@@ -16,6 +16,8 @@ import { clamp, grid, loadLayouts, overview, panels, presets, tabs, updatePair, 
 import { createDesk, px, useMarket, useRead, type Desk } from "./market";
 import { showLine, useLevels, useOptions } from "./options";
 import { useSpy } from "./spy";
+import { useContextFeed } from "./context";
+import { ContextPanel } from "./ContextPanel";
 import "./terminal.css";
 
 function Divider({label, at, min, max, apply, area, vertical, top}: {
@@ -62,7 +64,7 @@ function WorkspaceControls({layout, saved, change, save, remove}: {
     </Popup>
     <Tool icon="reset" title="Reset layout" onClick={() => change(overview)}/>
     <Popup icon="keys" title="Keyboard shortcuts">
-      <p>L returns to live · M maximizes the chart · Esc restores the workspace · 1–7 switch analytics tabs.</p>
+      <p>L returns to live · M maximizes the chart · Esc restores the workspace · 1–8 switch analytics tabs.</p>
       <p>Focus the chart to use ← and → to inspect bars, Home to fit history, End for the latest bar and F to fit the price scale. Focus a divider and use the arrow keys to resize.</p>
     </Popup>
   </div>;
@@ -138,6 +140,7 @@ function PairSide({contract, market, owner, layout, change}: {
     symbol:contract.symbol_id ?? contract.name, tick_size:contract.tick_size}, owner, true), [contract,market,owner]);
   useMarket(desk);
   useOptions(desk, "qqq", "auto");
+  useContextFeed(desk,layout);
   useSpy(desk, layout.flags.spy);
   useLevels(desk, layout);
   const select = useCallback((line: QqqLine) => {
@@ -171,18 +174,20 @@ function Workspace({market, owner, state, update, contracts, canPair}: {
 }) {
   const { selectedAccountId: account } = useOutletContext<AppShellOutletContext>();
   const desk = useMemo(() => createDesk(market, owner),[market,owner]);
-  const layout = state.current, tab = desk.mes && layout.tab === "GEX" ? "Options" : layout.tab;
+  const layout = state.current, tab = desk.mes && (layout.tab === "GEX" || layout.tab === "Context") ? "Options" : layout.tab;
   const change = useCallback<Change>(patch => update(s => ({...s,current:{...s.current,...patch}})), [update]);
   const select = useCallback((line: QqqLine) => {
     if (line.id === "hover") return;
     const option = !line.id?.startsWith("market:") && !line.id?.startsWith("spy:");
+    const context = line.id?.startsWith("ndx:") || line.id?.startsWith("mnq:sweeps:");
     desk.selection.set({...line});
     update(s => ({...s,current:{ ...s.current, max:null,
       hidden:s.current.hidden.filter(p => p !== "Chart" && (!option || p !== "Analytics")),
-      ...(option && s.current.tab !== "GEX" && {tab:"Options"}) }}));
+      ...(context ? {tab:"Context"} : option && s.current.tab !== "GEX" && {tab:"Options"}) }}));
   }, [desk,update]);
   useMarket(desk);
   useOptions(desk, layout.source, layout.scope);
+  useContextFeed(desk,layout);
   useSpy(desk, layout.flags.spy);
   useLevels(desk,layout);
   useEffect(() => {
@@ -191,7 +196,7 @@ function Workspace({market, owner, state, update, contracts, canPair}: {
         (event.target as HTMLElement)?.closest("input,textarea,select,dialog,[contenteditable=true]")) return;
       if (event.key === "Escape") { desk.selection.set(null); change({max:null}); }
       if (event.key.toLowerCase() === "m") change({max:layout.max === "Chart" ? null : "Chart", hidden:layout.hidden.filter(p => p !== "Chart")});
-      if (/^[1-7]$/.test(event.key)) change({tab:tabs[Number(event.key)-1],max:null,hidden:layout.hidden.filter(p => p !== "Analytics")});
+      if (/^[1-8]$/.test(event.key)) change({tab:tabs[Number(event.key)-1],max:null,hidden:layout.hidden.filter(p => p !== "Analytics")});
     };
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
@@ -210,7 +215,7 @@ function Workspace({market, owner, state, update, contracts, canPair}: {
     <button key={key} aria-pressed={layout.flags[key]} onClick={() => change({flags:{...layout.flags,[key]:!layout.flags[key]}})}>
       <i style={{background:["#ff727e","#37d9a0","#be94ff","#5caaff"][i]}}/>{["Calls","Puts","Flip","Liquidity"][i]}</button>)}</div>;
   const analytics = <><div className="tm-tabs" role="tablist" aria-label="Analytics views">
-    {tabs.map((name,i) => desk.mes && name === "GEX" ? null : <button role="tab" key={name} title={name+" · "+(i+1)} aria-selected={tab === name}
+    {tabs.map((name,i) => desk.mes && (name === "GEX" || name === "Context") ? null : <button role="tab" key={name} title={name+" · "+(i+1)} aria-selected={tab === name}
       onClick={() => change({tab:name})}>{name}</button>)}</div>
     {!desk.mes && (tab === "Options" || tab === "GEX") && <OptionControls {...props}/>}</>;
   return <div className="tm" aria-label="Terminal">
@@ -240,6 +245,7 @@ function Workspace({market, owner, state, update, contracts, canPair}: {
           {panel === "Chart" ? <Chart {...props} select={select}/> : !visible ? null :
             panel === "Order book" ? layout.flow ? <MarketAnalytics {...props} tab="Time & Sales"/> : <OrderBook {...props}/> :
             panel === "Key levels" ? layout.flow ? <MarketAnalytics {...props} tab="Footprint"/> : <KeyLevels {...props} select={select}/> :
+            tab === "Context" ? <ContextPanel {...props}/> :
             tab === "Options" || tab === "GEX" ? <Options desk={desk} select={select} gex={tab === "GEX"}/> : <MarketAnalytics {...props} tab={tab}/>}
         </Pane>;
       })}

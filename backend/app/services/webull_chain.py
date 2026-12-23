@@ -13,6 +13,7 @@ import zlib
 
 import requests
 
+from . import context_feed
 from .public_qqq import retry_delay
 from .qqq_chain import STORE, book, closing_progress, save
 from .qqq_health import directory as listing, health, snapshots
@@ -247,6 +248,11 @@ def pipeline(stop, root, owner, state, cfg, folder, receipts):
                 scheduler.complete(codes, rows, state.day, snapshots.clock(), incomplete)
                 streak = 0
                 state.observe("webull", rows, received/1e9, started=started)
+                if context_feed.active:
+                    core = set(state.core) | set(state.walls)
+                    observed = {k: v for k, v in rows.items() if k in core}
+                    if observed:
+                        context_feed.offer(owner, "snapshots", "QQQ", received/1e9, observed)
                 writer.submit(received, codes, rows)
                 receipts["batches"] += 1
                 receipts["returned"] += len(rows)
@@ -335,6 +341,9 @@ def scan(stop, path, root, *, directory=False):
                     if not directory:
                         rows = parse(raw, codes, received/1e9)
                         state.observe("webull", rows, received/1e9)
+                        if not backfill and context_feed.active:
+                            context_feed.offer(owner, "snapshots", "QQQ", received/1e9,
+                                               {k: v for k, v in rows.items() if k in state.core})
                         save(root/STORE/owner, "webull", receipts["mode"], received, codes, rows)
                         rotation.advance(len(codes), backfill)
                         receipts["batches"] += 1

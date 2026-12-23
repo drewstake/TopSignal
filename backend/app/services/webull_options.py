@@ -12,6 +12,7 @@ import time
 
 import requests
 
+from . import context_feed
 from .probabilistic_shadow import cache_root
 from .qqq_chain import book
 from .qqq_health import Endpoint, directory, health as telemetry, ticks
@@ -135,7 +136,7 @@ def normalize(rows, hours, received_ns):
     return counts
 
 
-def poll(db, client, cfg, code, hours, mode):
+def poll(db, client, cfg, code, hours, mode, *, owner=None):
     last = db.execute("SELECT max(trade_ms) FROM prints WHERE symbol=? AND trade_ms>=?",
                       (code, int(hours[0]*1000))).fetchone()[0]
     limit = 100 if last and mode == "session" else LIMIT
@@ -157,6 +158,8 @@ def poll(db, client, cfg, code, hours, mode):
         added = db.total_changes-before
         db.execute("""INSERT INTO polls(symbol,received_ns,mode,returned,inserted,oldest_ms,newest_ms,window_cut)
             VALUES(?,?,?,?,?,?,?,?)""", (code, received, mode, len(rows), added, oldest, newest, int(cut)))
+    if added and owner and mode == "session":
+        context_feed.offer(owner, "prints", code, received/1e9, rows)
     return added, int(cut), newest
 
 
@@ -310,7 +313,7 @@ def record(stop, path, root, *, scanning=False):
                             telemetry.trades = dict(pending=len(shared.pending), failures=health["failures"],
                                                     polls=health["polls"], cuts=health["window_cuts"])
                         try:
-                            added, cut, latest = poll(db, client, cfg, code, hours, mode)
+                            added, cut, latest = poll(db, client, cfg, code, hours, mode, owner=owner)
                         except (FeedFailure, KeyError, ValueError, TypeError, InvalidOperation) as exc:
                             if isinstance(exc, FeedFailure) and str(exc) not in {
                                 "http_400", "http_404", "http_417", "invalid_window", "unverified_feed"

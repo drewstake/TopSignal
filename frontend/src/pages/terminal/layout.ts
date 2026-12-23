@@ -1,11 +1,12 @@
 import { BOT_CHART_TIMEFRAMES, type BotChartTimeframeId } from "../bot/botChartData";
 
-export const tabs = ["Options", "GEX", "Heatmap", "Footprint", "Order Flow", "Time & Sales", "Volume Profile"] as const;
+export const tabs = ["Options", "GEX", "Heatmap", "Footprint", "Order Flow", "Time & Sales", "Volume Profile", "Context"] as const;
 export type Tab = typeof tabs[number];
 export const panels = ["Chart", "Order book", "Key levels", "Analytics"] as const;
 export type Panel = typeof panels[number];
 export const layers = {
   qqq: "QQQ walls", spy: "SPY walls · 0DTE",
+  ndx: "NDX gamma", overlaps: "Highlight overlaps", sweeps: "MNQ breaks & reclaims",
   calls: "Call walls", puts: "Put walls", secondary: "Secondary walls", flip: "Gamma flip",
   clusters: "Gamma concentrations", move: "Expected move", liquidity: "Liquidity levels", resting: "Resting orders",
   previous: "Previous high / low", overnight: "Overnight high / low", opening: "Opening range · 15m",
@@ -14,13 +15,19 @@ export const layers = {
   ema: "Exponential averages",
 };
 export type Layer = keyof typeof layers;
+export const contextSections = {
+  stocks: "Nasdaq participation", event: "MNQ breaks & reclaims", gamma: "NDX positioning",
+  confirmation: "SPX & SPY", volatility: "VIX options", premium: "Options flow",
+};
+export type ContextSection = keyof typeof contextSections;
 export const overview = {
   name: "Overview", order: [...panels], hidden: [] as Panel[], max: null as Panel | null,
   width: 75, height: 66, split: 55, tab: "Options" as Tab, flow: false,
   source: "qqq" as "qqq" | "nq" | "compare", scope: "auto",
   frame: "5m" as BotChartTimeframeId, depth: "20", count: 3, fast: 9, slow: 21,
   minSize: 1, minutes: 5, center: true,
-  flags: { qqq: true, spy: true, calls: true, puts: true, secondary: false, flip: true, clusters: false, move: false, liquidity: false, resting: true,
+  context: { stocks:true, event:true, gamma:true, confirmation:true, volatility:true, premium:true },
+  flags: { qqq: true, spy: true, ndx:false, overlaps:true, sweeps:false, calls: true, puts: true, secondary: false, flip: true, clusters: false, move: false, liquidity: false, resting: true,
     previous: false, overnight: false, opening: false, session: false, vwap: true, profile: false, averages: false,
     volume: true, weighted: true, grid: true, hollow: false, ema: true },
 };
@@ -37,7 +44,7 @@ export const clamp = (n: number, min: number, max: number) => Math.max(min, Math
 function sanitize(value: unknown): Layout {
   if (!value || typeof value !== "object") return overview;
   const raw = value as Layout;
-  const result = { ...overview, flags: { ...overview.flags } };
+  const result = { ...overview, flags: { ...overview.flags }, context: { ...overview.context } };
   if (typeof raw.name === "string" && raw.name.trim()) result.name = raw.name.slice(0, 40);
   if (Array.isArray(raw.order) && raw.order.length === panels.length && panels.every(p => raw.order.includes(p))) result.order = raw.order;
   if (Array.isArray(raw.hidden)) result.hidden = panels.filter(p => raw.hidden.includes(p)).slice(0, 3);
@@ -50,6 +57,8 @@ function sanitize(value: unknown): Layout {
   if ([1, 5, 15, 30].includes(raw.minutes)) result.minutes = raw.minutes;
   for (const key of ["flow", "center"] as const) if (typeof raw[key] === "boolean") result[key] = raw[key];
   for (const key of Object.keys(layers) as Layer[]) if (typeof raw.flags?.[key] === "boolean") result.flags[key] = raw.flags[key];
+  for (const key of Object.keys(contextSections) as ContextSection[])
+    if (typeof raw.context?.[key] === "boolean") result.context[key] = raw.context[key];
   for (const [key, min, max] of [["height", 32, 84], ["width", 35, 85], ["split", 20, 80], ["minSize", 1, 10000],
     ["count", 1, 5], ["fast", 1, 500], ["slow", 1, 500]] as const) {
     if (Number.isFinite(raw[key])) result[key] = clamp(Math.round(raw[key]), min, max);

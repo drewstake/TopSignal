@@ -69,6 +69,36 @@ function options(status) {
       expirations: [expiry], regime: "balanced" } };
 }
 
+function contextFeed(status) {
+  const now = Date.now()/1000;
+  const stock = (symbol,i) => ({symbol, at:now-1, price:203+i, momentum:6-i, relative:9-i,
+    divergent:i<6, above_vwap:i<5, high:i===0, low:false, buy:901, sell:613, volume:1802, volume_ratio:1.35});
+  const moment = {at:now-18, up:6,down:1,covered:8,qqq:4.6,spx:"confirms",vix:"diverges",flow:380000};
+  const day = new Date().toISOString().slice(0,10);
+  const model = {status:"live",quoted:now-2,expires:now+28,contracts:90,iv:.213,iv_change:.002,oi_peaks:[],
+    expirations:[{day,dte:0,calls:1500,puts:1400,net:29000000}],
+    flow:{at:now-1,calls:155000,puts:13000,buy:0,sell:0,unknown:168000,large:1,repeated:0,near_wall:0,contracts:64,
+      by_strike:[{strike:26125,premium:155000}],by_expiry:[{day,premium:168000}]}};
+  return {status:status === "live" ? "active" : "stale", server_time:now,at:now-.2, contract:id,
+    participation:{session:"regular",covered:8,total:8,momentum:2.5,mnq_momentum:-3,up:6,down:1,flat:1,
+      above_vwap:5,vwap_count:8,divergent:6,qqq:stock("QQQ",2),
+      stocks:["NVDA","AAPL","MSFT","AMZN","GOOGL","META","AVGO","TSLA"].map(stock),
+      event:{at:now-18,break_at:now-23,kind:"reclaim",side:"low",level:26131,extreme:26129.75,held:7,observed:8,
+        qqq_held:true,divergent:true,absorption:false,before:{...moment,at:now-38,up:5,down:3},during:moment,after:{...moment,at:now-3,up:7}}},
+    options:{NDX:{...model,spot_source:"parity",spot:26113,basis:30,basis_expires:now+3.5,net:29000000,
+        walls:[{strike:26125,price:26155,side:"C",gamma_oi:52,exposure:350000000,oi:1100,overlap:["QQQ"]},
+          {strike:26100,price:26130,side:"P",gamma_oi:32,exposure:212000000,oi:900,overlap:[]}],
+        flip:{strike:26110,price:26140,overlap:[]}},
+      SPX:{...model,flow:null,reaction:{side:"C",direction:"reject",strike:7300,at:now-3}},
+      SPY:{...model,flow:null},QQQ:{...model,flow:{...model.flow,by_strike:[{strike:630,premium:168000}]}},
+      VIX:{...model,flow:null,iv:.61,iv_change:-.008},
+      comparison:{spx:"confirms",spy:"confirms",vix:"diverges"}},
+    health:{stream:"subscribed",storage:"recording",premium:false,dropped:0,saved:811,gaps:1,
+      heartbeat:now-2,failed:0,rejected:0,cuts:0,omitted:2,workers:{listings:"ok",options:"ok",equities:"ok"},
+      endpoints:{snapshots:{rpm:185,target:270,limit:300,errors:0,throttles:0,retry:0,status:"ok",last_ok:now-1},
+        context_snapshots:{rpm:22,target:24,limit:300,errors:0,throttles:0,retry:0,status:"ok",last_ok:now-2}}}};
+}
+
 // Installed before the production bundle. Keep real readers, parsing, chart
 // updates, unsubscribe behavior and reconnect UI, substituting only the bytes.
 function marketStreams(apiOrigin) {
@@ -156,6 +186,10 @@ async function preview() {
           if (p.endsWith("/nasdaq-gex/terminal")) {
             if (params.contract === mes.id) errors.push("Nasdaq chain requested for MES");
             return json(options(status));
+          }
+          if (p.endsWith("/nasdaq-gex/terminal/context")) {
+            if (params.contract !== id) errors.push("Context requested for unrelated contract");
+            return json(contextFeed(status));
           }
           if (p.endsWith("/nasdaq-gex/terminal/spy")) {
             const now = Date.now()/1000;
@@ -252,6 +286,40 @@ async function preview() {
     await capture("spy-reclaim");
     signal = undefined;
     await indicator.filter({hasText:"No confirmation"}).waitFor();
+    await page.getByRole("tab", {name:"Context",exact:true}).click();
+    const contextPanel = page.locator(".tm-context");
+    await contextPanel.getByText("Breadth divergence",{exact:true}).waitFor();
+    const ndx = page.locator(".tm-level").filter({hasText:"NDX est. Call"});
+    const event = page.locator(".tm-level").filter({hasText:"Low reclaim"});
+    const overlays = async () => {
+      await page.getByRole("button",{name:"Context visibility"}).click();
+      const modal = page.getByRole("dialog",{name:"Context visibility"});
+      await modal.getByRole("checkbox",{name:"NDX gamma"}).click();
+      await modal.getByRole("checkbox",{name:"MNQ sweep markers"}).click();
+      await modal.getByRole("button",{name:"Close"}).click();
+    };
+    assert.equal(await ndx.count()+await event.count(),0);
+    await overlays();
+    await ndx.waitFor();
+    await event.waitFor();
+    assert.match(await ndx.innerText(), /26,155\.00/);
+    await capture("context");
+    await page.setViewportSize({width:1366,height:768});
+    await page.waitForTimeout(350);
+    await capture("context-1366");
+    await page.setViewportSize({width:1920,height:1080});
+    for (const section of ["Stocks","Sweeps","Positioning","Flow","Health"]) {
+      await contextPanel.getByRole("button",{name:section,exact:true}).click();
+      await contextPanel.locator("tbody tr").first().waitFor();
+      await capture("context-"+section.toLowerCase());
+    }
+    status = "stale";
+    await ndx.waitFor({state:"detached"});
+    assert.equal(await event.count(),0);
+    await contextPanel.getByRole("button",{name:"Overview",exact:true}).click();
+    await contextPanel.getByText(/No fresh context/).waitFor();
+    await overlays();
+    status = "live";
     await page.getByRole("tab", { name: "GEX", exact: true }).click();
     await page.locator(".tm-strike").first().waitFor();
     await capture("gex");
