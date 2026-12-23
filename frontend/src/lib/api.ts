@@ -1845,13 +1845,25 @@ export interface MarketDepthStreamQuery {
   contractId: string;
 }
 
+export type RestingLevel = [price: number, size: number, updatedMs: number, live: boolean];
+export interface RestingUpdate {
+  contract_id: string;
+  start_ms: number;
+  timestamp_ms: number;
+  reset: boolean;
+  bids: RestingLevel[];
+  asks: RestingLevel[];
+}
+
 export interface MarketDepthStreamCallbacks {
   onState: (state: ProjectXMarketDepthState) => void;
   onSnapshot: (snapshot: ProjectXMarketDepthSnapshot) => void;
   onUpdate: (update: ProjectXMarketDepthUpdate) => void;
+  onResting?: (update: RestingUpdate) => void;
 }
 
 export type ProjectXMarketDepthSseEvent =
+  | { event: "resting"; data: RestingUpdate }
   | { event: "state"; data: ProjectXMarketDepthState }
   | { event: "snapshot"; data: ProjectXMarketDepthSnapshot }
   | { event: "update"; data: ProjectXMarketDepthUpdate };
@@ -1881,6 +1893,11 @@ export function streamProjectXMarketDepth(
   let blockedByDemo = false;
 
   const guardedCallbacks: MarketDepthStreamCallbacks = {
+    onResting: callbacks.onResting && (update => {
+      if (!closed && !blockedByDemo && !isDemoModeEnabled() && contractIdsMatch(update.contract_id, expectedContractId)) {
+        callbacks.onResting?.(update);
+      }
+    }),
     onState: (state) => {
       if (
         !closed &&
@@ -2041,7 +2058,9 @@ async function readProjectXMarketDepthConnection(
     headers.Authorization = `Bearer ${accessToken}`;
   }
 
-  const response = await fetch(buildUrl("/api/projectx/market-depth/stream", { contract_id: contractId }), {
+  const response = await fetch(buildUrl("/api/projectx/market-depth/stream", {
+    contract_id: contractId, resting: callbacks.onResting ? true : undefined,
+  }), {
     headers: Object.keys(headers).length === 0 ? undefined : headers,
     signal,
     cache: "no-store",
@@ -2090,6 +2109,8 @@ async function readProjectXMarketDepthConnection(
         }
         if (parsed?.event === "state") {
           callbacks.onState(parsed.data);
+        } else if (parsed?.event === "resting") {
+          callbacks.onResting?.(parsed.data);
         } else if (parsed?.event === "snapshot") {
           // Every snapshot is authoritative, including reset/reconnect snapshots
           // whose server-side sequence epoch may be lower than the prior one.
@@ -2145,11 +2166,14 @@ export function parseProjectXMarketDepthSseFrame(frame: string): ProjectXMarketD
     }
   }
 
-  if (dataLines.length === 0 || !["state", "snapshot", "update"].includes(eventType)) {
+  if (dataLines.length === 0 || !["state", "snapshot", "update", "resting"].includes(eventType)) {
     return null;
   }
   try {
     const value: unknown = JSON.parse(dataLines.join("\n"));
+    if (eventType === "resting") {
+      return isRestingUpdate(value) ? { event: "resting", data: value } : null;
+    }
     if (eventType === "state") {
       const state = parseMarketDepthState(value);
       return state ? { event: "state", data: state } : null;
@@ -2163,6 +2187,17 @@ export function parseProjectXMarketDepthSseFrame(frame: string): ProjectXMarketD
   } catch {
     return null;
   }
+}
+
+function isRestingUpdate(value: unknown): value is RestingUpdate {
+  const data = asUnknownRecord(value);
+  if (!data || typeof data.contract_id !== "string" || typeof data.reset !== "boolean" ||
+      !Number.isSafeInteger(data.start_ms) || !Number.isSafeInteger(data.timestamp_ms)) return false;
+  const side = (rows: unknown) => Array.isArray(rows) && rows.length <= 32768 && rows.every(row =>
+    Array.isArray(row) && row.length === 4 && Number.isFinite(row[0]) && row[0] > 0 && Number.isInteger(row[0]*4) &&
+    Number.isFinite(row[1]) && row[1] >= 0 && Number.isSafeInteger(row[2]) &&
+    (row[1] === 0 || row[2] >= Number(data.start_ms)) && typeof row[3] === "boolean");
+  return side(data.bids) && side(data.asks);
 }
 
 function parseMarketDepthState(value: unknown): ProjectXMarketDepthState | null {

@@ -98,6 +98,40 @@ partial file remains on the host for inspection and is excluded from verified
 backups. No automatic truncation, repair or deletion is performed. A reconnect
 does not backfill missed depth.
 
+## Terminal resting liquidity
+
+The API uses the independent recorder's matching status and health receipts to
+identify its owner and active MNQ delivery at startup and on contract rolls.
+The existing display hub collects depth and trades with no viewer. Other
+Terminal deliveries join when first viewed and stay warm. A restart resumes
+the current session's saved deliveries. Each full contract ID has its own book.
+The recorder, trading worker, ladder, heatmap and liquidity signals never read
+the chart cache.
+
+The nearest 100 observed levels per side are live. A zero at the moving edge of a
+full side can be a feed eviction. Terminal retains the last size and its original
+provider timestamp as unconfirmed. Interior deletions, holes in renewed coverage
+and prints strictly through a level remove old observations. A trade at the
+level can be a partial fill. The chart requires fresh two-sided depth and hides
+the overlay during interruptions. After a rebuild, only observed prices regain
+live status. Cancellations outside coverage cannot be detected until new evidence
+arrives. The cache starts empty on first installation and resets at 18:00 New York
+time without backfilling raw recordings.
+
+In **Layers**, **Cached liquidity** controls the faded, inset bars. Opacity
+defaults to 55% of live intensity and ranges from 15% to 75%. Only display
+preferences are saved in browser layouts. The authenticated depth stream
+includes a separate initial projection and coalesced changes for Terminal.
+
+The API checkpoints changed state every ten seconds and on graceful shutdown
+under `TOPSIGNAL_DATABENTO_CACHE_DIR/terminal-depth-v1/<owner-hash>/current.sqlite3`.
+An abrupt stop can lose changes since the last checkpoint. This derived cache
+is bounded to 12 deliveries and 16,384 levels per side per delivery, retaining
+the nearest levels at the limit. A typical 2,000 levels take about 80 KiB of
+JSON. The one-row checkpoint has a 32 MiB payload limit, a 16,384-page SQLite
+limit and a 10 GiB disk reserve. Storage failure logs a warning and leaves
+in-memory collection running. No execution or cloud tables change.
+
 ## Health and operation
 
 ### Contract totals and imbalance history

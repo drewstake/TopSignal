@@ -103,6 +103,11 @@ function contextFeed(status) {
 // updates, unsubscribe behavior and reconnect UI, substituting only the bytes.
 function marketStreams(apiOrigin) {
   const fallback = window.fetch;
+  const paintText = CanvasRenderingContext2D.prototype.fillText;
+  CanvasRenderingContext2D.prototype.fillText = function(text,...rest) {
+    if (/^(Cached · Last seen|Live · Updated) /.test(text)) window.depthHint = text;
+    return paintText.call(this,text,...rest);
+  };
   window.fixtureStreams = new Map();
   window.fetch = async (url, init) => {
     const u = new URL(url instanceof Request ? url.url : url, location.href);
@@ -110,6 +115,7 @@ function marketStreams(apiOrigin) {
         (init?.method ?? "GET") !== "GET") return fallback(url, init);
     const contract_id = u.searchParams.get("contract_id");
     const center = contract_id.includes(".MES.") ? 7303 : 26143;
+    const start_ms = Date.now()-90*60000;
     let timer, sequence = 0;
     const release = () => { clearInterval(timer); window.fixtureStreams.delete(timer); };
     const body = new ReadableStream({
@@ -122,9 +128,19 @@ function marketStreams(apiOrigin) {
           if (window.offline) return state();
           const timestamp = new Date().toISOString(), price = center+Math.round(3*Math.sin(++sequence*.35))*.25;
           if (u.pathname.includes("depth")) {
-            const rows = side => Array.from({ length: 48 }, (_, i) => ({
+            const rows = side => Array.from({ length: 100 }, (_, i) => ({
               price: center+side*(i+(side<0 ? 0 : 1))*.25, size: 3+((i*77+234+30*side+sequence)%19)+(i===2 ? 22 : 0) }));
             send("snapshot", { sequence, timestamp, bids: rows(-1), asks: rows(1) });
+            if (u.searchParams.get("resting") === "true") {
+              const timestamp_ms = Date.parse(timestamp);
+              const levels = side => [
+                ...rows(side).map(r => [r.price, r.size, timestamp_ms, true]),
+                ...(sequence === 1 ? Array.from({length:80}, (_, i) => [
+                  center+side*(100+i+(side<0 ? 0 : 1))*.25, i%11 === 0 ? 42 : 6+i%14, start_ms+60000*i, false,
+                ]) : []),
+              ];
+              send("resting", {start_ms, timestamp_ms, reset:sequence === 1, bids:levels(-1), asks:levels(1)});
+            }
           } else if (u.pathname.includes("trades")) {
             send("trades", { dropped: 0, trades: [{ id: "trade"+sequence, timestamp, price, volume: sequence%21+1,
               side: sequence%3 ? "buy" : "sell" }] });
@@ -252,10 +268,46 @@ async function preview() {
       await page.waitForTimeout(350);
       await capture("terminal-"+width);
     }
+    const legend = page.getByText("Faded depth · Cached", {exact:true});
+    await legend.waitFor();
+    if (!bars.length) {
+      // On the deterministic MNQ fixture the lower quarter is beyond bid 100.
+      const plot = await page.locator(".bot-chart-canvas canvas").evaluateAll(nodes => {
+        const rects = nodes.map(node => node.getBoundingClientRect());
+        return rects.sort((a,b) => b.width*b.height-a.width*a.height)[0].toJSON();
+      });
+      for (const [status, fraction] of [["Live",.35],["Cached",.83]]) {
+        await page.mouse.move(plot.right-8,plot.top+plot.height*fraction);
+        await page.waitForFunction(name => window.depthHint?.startsWith(name) && window.depthHint.endsWith(" ET"),status);
+        await capture("depth-hover-"+status.toLowerCase());
+      }
+    }
+    const layers = page.getByRole("button",{name:"Layers & appearance"});
+    await layers.click();
+    const settings = page.getByRole("dialog",{name:"Layers & appearance"});
+    const opacity = settings.getByRole("slider",{name:"Cached liquidity opacity"});
+    const cached = settings.getByRole("checkbox",{name:"Cached liquidity"});
+    await opacity.press("ArrowLeft");
+    assert.equal(await opacity.inputValue(),"54");
+    await capture("depth-settings");
+    await cached.click();
+    assert.ok(await opacity.isDisabled());
+    await settings.getByRole("button",{name:"Close"}).click();
+    await legend.waitFor({state:"detached"});
+    await page.mouse.move(0,0);
+    await capture("depth-live-only");
+    await layers.click();
+    await cached.click();
+    await settings.getByRole("button",{name:"Close"}).click();
+    await legend.waitFor();
     await indicator.click();
     await qqqCall.waitFor();
     await page.reload();
     await qqqCall.waitFor();
+    await legend.waitFor();
+    await layers.click();
+    assert.equal(await opacity.inputValue(),"54");
+    await settings.getByRole("button",{name:"Close"}).click();
     assert.equal(await indicator.getAttribute("aria-pressed"), "false");
     await indicator.click();
     await toggle("QQQ");

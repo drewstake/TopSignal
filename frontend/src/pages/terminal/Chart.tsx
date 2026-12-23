@@ -12,6 +12,12 @@ import { showLine } from "./options";
 type Handles = Parameters<ChartWorkspace["connect"]>;
 type Select = (line: QqqLine) => void;
 
+function CacheLegend({desk}: {desk: Desk}) {
+  const {resting} = useRead(desk.depth);
+  if (resting?.bids.at(-1)?.[3] !== false && resting?.asks.at(-1)?.[3] !== false) return null;
+  return <span className="tm-depth-key">Faded depth · Cached</span>;
+}
+
 function ChartWarning({desk, layout}: {desk: Desk; layout: Layout}) {
   const { warning } = useRead(desk.quote);
   const price = useRead(desk.hover);
@@ -21,6 +27,7 @@ function ChartWarning({desk, layout}: {desk: Desk; layout: Layout}) {
   const ndx = context.options?.NDX;
   const note = views.filter(v => v.status !== "Live").map(v => v.source.toUpperCase()+" · "+v.status).join("   ");
   return <div className="tm-chart-note">
+    {layout.flags.resting && layout.cachedDepth && <CacheLegend desk={desk}/>}
     {warning && <span className="tm-warn" title={warning}>{warning.includes("Stale") ? "Stale candles" : "Check candle coverage"}</span>}
     {note && <span>{note}</span>}
     {desk.mes && spy.status && spy.status !== "Live" && <span>SPY · {spy.status}</span>}
@@ -45,7 +52,16 @@ function Settings({layout: l, change, desk}: {layout: Layout; change: Change; de
       <NumberField label="Fast" value={l.fast} max={500} set={fast => change({fast})}/>
       <NumberField label="Slow" value={l.slow} max={500} set={slow => change({slow})}/>
     </div>
-    <p>Depth shows live resting contracts at the right edge. Green bars are bids and red bars are asks. Hover for price and size. Liquidity levels mark just the largest bid and ask.</p>
+    <div className="tm-row tm-cache-settings">
+      <label><input type="checkbox" checked={l.cachedDepth} onChange={() => change({cachedDepth:!l.cachedDepth})}/>
+        Cached liquidity</label>
+      <label>Opacity<input type="range" aria-label="Cached liquidity opacity" min={15} max={75} step={1}
+        disabled={!l.cachedDepth} value={l.cachedOpacity} onChange={e => change({cachedOpacity:Number(e.target.value)})}/>
+        {l.cachedOpacity}%</label>
+    </div>
+    <p>Depth shows bids in green and asks in red. Faded, inset bars show the last size seen before a level left live coverage.
+      Orders may have changed or been canceled. Hover for size, status and time. The cache resets at 18:00 ET.
+      Liquidity levels mark the largest live bid and ask.</p>
     {!mes && <p>NDX lines use a synchronized futures basis. “Est.” marks an index estimate from same-day options. ◆ marks a QQQ or NQ level within five points. These are modeled levels.</p>}
     <p>{mes ? "Dashed SPY lines show the primary 0DTE walls at estimated MES prices." :
       "SPY confirmation shows the latest reclaim or rejection on SPY itself for up to 10 seconds. Wall zones extend halfway to neighboring strikes."} Hover for details. The VWAP curve uses chart bars. The right-side VWAP uses five-minute bars. Both reset at 18:00 ET.{!paired && " Volume profile uses observed trades since connection."}</p>
@@ -157,8 +173,10 @@ export const Chart = memo(function Chart({desk, layout, change, select}: {
     const [chart, series, overlay] = handles;
     let colors = readBotChartThemeColors();
     const depth = () => {
-      const book = desk.depth.get().book;
-      overlay.setDepth(layout.flags.resting && book?.contractId === desk.id ? book : null, desk.market.tick_size ?? .25, colors);
+      const {book, resting} = desk.depth.get();
+      const valid = layout.flags.resting && book?.contractId === desk.id && book.bids[0]?.[0] < book.asks[0]?.[0];
+      const display = resting ? {...resting, cachedOpacity:layout.cachedDepth ? layout.cachedOpacity/100 : 0} : book;
+      overlay.setDepth(valid ? display : null, desk.market.tick_size ?? .25, colors);
     };
     const paint = () => {
       chart.applyOptions({ grid: { vertLines: { visible: layout.flags.grid }, horzLines: { visible: layout.flags.grid } } });
@@ -173,7 +191,7 @@ export const Chart = memo(function Chart({desk, layout, change, select}: {
       if (stop) stop();
       window.removeEventListener(APP_THEME_CHANGED_EVENT, theme);
     };
-  }, [desk, handles, layout.flags]);
+  }, [desk, handles, layout.flags, layout.cachedDepth, layout.cachedOpacity]);
   useEffect(() => {
     if (!handles) return;
     const overlay = handles[2];

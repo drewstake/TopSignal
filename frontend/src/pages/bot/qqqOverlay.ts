@@ -2,6 +2,9 @@ import type { IPrimitivePaneRenderer, IPrimitivePaneView, ISeriesPrimitive, ITim
 import type { FeedHealth } from "./OptionsFeedHealth";
 import { drawDepth, projectDepth, type DepthBar, type DepthColors, type RestingBook } from "./restingDepth";
 
+const depthTime = new Intl.DateTimeFormat("en-US", { timeZone:"America/New_York",
+  month:"short", day:"numeric", hourCycle:"h23", hour:"2-digit", minute:"2-digit", second:"2-digit" });
+
 // Leave room for the level badges and, when enabled, the resting book.
 export const levelSpace = (width: number, resting = false) => resting ? Math.min(300, width/3) : Math.min(200, width/4);
 export function returnToLive(scale: ITimeScaleApi<Time>, resting = false) {
@@ -196,7 +199,8 @@ export class QqqOverlay implements ISeriesPrimitive {
   private labels = new Map<QqqLine, number>();
 
   setDepth(book: RestingBook | null, tick: number, colors: DepthColors) {
-    this.depth = book && book.bids[0]?.[0] < book.asks[0]?.[0] && tick > 0 ? {book, tick, colors} : undefined;
+    this.depth = book && book.bids[0]?.[0] < book.asks[0]?.[0] && tick > 0 &&
+      book.bids[0][3] !== false && book.asks[0][3] !== false ? {book, tick, colors} : undefined;
     this.api?.requestUpdate();
   }
 
@@ -259,11 +263,11 @@ export class QqqOverlay implements ISeriesPrimitive {
         if (x == null || !Number.isFinite(x) || x < 0 || x >= width) return;
         this.left = x;
       }
-      // Only show the live book in the free space after the newest bar.
+      // Both layers require fresh two-sided depth and room after the newest bar.
       // Leave the price axis, candles and volume pane to the chart library.
       if (this.currentBar && this.depth && width-this.left >= 48 && Date.now()-this.depth.book.timestampMs <= 2000) {
         const {book, colors, tick} = this.depth;
-        const depth = projectDepth(book, y, height);
+        const depth = projectDepth(book, y, height, v => series.coordinateToPrice?.(v) ?? null);
         const first = depth.bars[0];
         if (first) {
           const span = Math.min(140, Math.floor((width-this.left)*.35));
@@ -367,17 +371,20 @@ export class QqqOverlay implements ISeriesPrimitive {
         ctx.fillText(text, left+8, labelY+.5);
       }
       if (this.depthHover && this.depth) {
-        const {price: at, side, size, y} = this.depthHover;
+        const {price: at, side, size, y, updatedMs, cached} = this.depthHover;
         const text = side+"  "+price(at)+"  ·  "+size.toLocaleString("en-US")+(size === 1 ? " contract" : " contracts");
-        const w = Math.min(width-12, ctx.measureText(text).width+18);
-        const x = Math.max(6, this.right-w-6), top = y > height/2 ? y-34 : y+12;
+        const detail = (cached ? "Cached · Last seen " : "Live · Updated ")+depthTime.format(updatedMs ?? this.depth.book.timestampMs)+" ET";
+        const w = Math.min(width-12, Math.max(ctx.measureText(text).width,ctx.measureText(detail).width)+20);
+        const x = Math.max(6, this.right-w-6), top = Math.max(0, Math.min(height-42, y > height/2 ? y-54 : y+12));
         ctx.globalAlpha = 1;
         ctx.fillStyle = "#0b141c";
         ctx.beginPath();
-        ctx.roundRect(x, top, w, 22, 4);
+        ctx.roundRect(x, top, w, 42, 4);
         ctx.fill();
+        ctx.fillStyle = cached ? "#ffcf89" : "#bbcad7";
+        ctx.fillText(detail, x+10, top+29, w-20);
         ctx.fillStyle = side === "Bid" ? this.depth.colors.positive : this.depth.colors.negative;
-        ctx.fillText(text, x+9, top+11, w-18);
+        ctx.fillText(text, x+10, top+13, w-20);
         return;
       }
       const hovered = this.placements.find(p => p.line === this.hover);

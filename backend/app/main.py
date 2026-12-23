@@ -198,7 +198,9 @@ from .services.projectx_client import (
     projectx_error_reason_code,
 )
 from .services.projectx_order_book import ProjectXOrderBookRegistry
-from .services.short_signal_research import ShortResearchDepthSession, subscribe_chart
+from .services.short_signal_research import subscribe_chart
+from .services.resting_liquidity import Changes
+from .services.terminal_depth import TerminalDepthSession, collect as collect_terminal_depth
 from .services.projectx_market_price import ProjectXMarketPriceSession, stream_market_prices
 from .services.projectx_market_trades import stream_market_trades
 from .services.projectx_streaming_runtime import (
@@ -282,7 +284,7 @@ _streaming_runtime = None
 _bot_worker_runtime: BotWorkerRuntime | None = None
 # Once viewed, keep depth current on the backend until shutdown, including
 # while the browser is closed. Provider outages still invalidate stale books.
-_order_book_registry = ProjectXOrderBookRegistry(session_factory=ShortResearchDepthSession, keep_alive_without_viewers=True)
+_order_book_registry = ProjectXOrderBookRegistry(session_factory=TerminalDepthSession, keep_alive_without_viewers=True)
 # Price and print viewers share one contract-trades hub per user. Tab switches,
 # reloads and browser reconnects then reuse the live ProjectX subscription
 # instead of renegotiating it; idle sessions still close after the grace.
@@ -357,6 +359,9 @@ async def app_lifespan(_: FastAPI):
     blocked_replay_task = asyncio.create_task(supervise_blocked_replay(), name="blocked-trade-reader")
     from .services.short_signal_research import collect as collect_short_prints
     short_prints_task = asyncio.create_task(collect_short_prints(SessionLocal), name="short-signal-prints")
+    terminal_depth_task = asyncio.create_task(
+        collect_terminal_depth(_order_book_registry, SessionLocal, _stream_client_for_user), name="terminal-depth",
+    )
     from .services.nasdaq_gex_store import record_marks
     gex_marks_task = asyncio.create_task(record_marks(), name="gex-recorded-mnq-marks")
     from .services.qqq_collector import collector as qqq_collector
@@ -406,13 +411,14 @@ async def app_lifespan(_: FastAPI):
             loop_monitor_task.cancel()
             blocked_replay_task.cancel()
             short_prints_task.cancel()
+            terminal_depth_task.cancel()
             gex_marks_task.cancel()
             qqq_task.cancel()
             options_task.cancel()
             tape_task.cancel()
             option_tape_task.cancel()
             context_task.cancel()
-            for task in (cleanup_task, loop_monitor_task, blocked_replay_task, short_prints_task,
+            for task in (cleanup_task, loop_monitor_task, blocked_replay_task, short_prints_task, terminal_depth_task,
                          gex_marks_task, qqq_task, options_task, tape_task, option_tape_task, context_task):
                 try:
                     await task
@@ -2889,6 +2895,7 @@ async def stream_projectx_market_trades(
 async def stream_projectx_market_depth(
     request: Request,
     contract_id: str = Query(..., min_length=1, max_length=120),
+    resting: bool = False,
 ):
     """Proxy one exact contract's ProjectX depth without exposing its JWT."""
 
@@ -2903,22 +2910,45 @@ async def stream_projectx_market_depth(
     )
 
     async def events():
+        changes = None
         try:
+            if resting:
+                profile = subscription.session.profiles.get(subscription.contract_id)
+                if profile:
+                    changes = Changes(profile)
             for initial_event in subscription.initial_events:
                 yield _serialize_sse_event(initial_event)
 
+            clock = asyncio.get_running_loop().time
+            next_sample, heartbeat = 0, clock() + 15
             while True:
                 if await request.is_disconnected():
                     break
+                # Keep the original book sequence intact. Only Terminal opts into
+                # this separate, coalesced projection on the same connection.
+                if changes and clock() >= next_sample:
+                    next_sample = clock() + .1
+                    data = changes.take()
+                    if data:
+                        yield "event: resting\ndata: " + json.dumps(data, separators=(",", ":")) + "\n\n"
                 try:
-                    event = await display_drain.next_event(subscription.queue, timeout=15.0)
+                    event = await display_drain.next_event(subscription.queue, timeout=.1 if changes else 15.0)
                     if event is None:
                         break
                 except asyncio.TimeoutError:
-                    yield ": keepalive\n\n"
+                    if not changes or clock() >= heartbeat:
+                        yield ": keepalive\n\n"
+                        heartbeat = clock() + 15
                     continue
+                if changes and event["event"] == "snapshot" and event["data"].get("reset"):
+                    # A queued disconnect can follow an already sampled reset.
+                    # Pair the new live epoch with its own display baseline.
+                    changes.reset = True
+                    next_sample = 0
                 yield _serialize_sse_event(event)
         finally:
+            if changes:
+                changes.close()
             await subscription.close()
 
     return StreamingResponse(

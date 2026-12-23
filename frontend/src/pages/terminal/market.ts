@@ -13,6 +13,7 @@ import { price, type QqqLine } from "../bot/qqqOverlay";
 import type { OptionView } from "./options";
 import type { SpyView } from "./spy";
 import type { ContextView } from "./context";
+import { RestingProfile } from "./resting";
 
 export function atom<T>(initial: T) {
   let value = initial;
@@ -202,7 +203,10 @@ export class TradeTape {
 }
 
 type Book = NonNullable<ReturnType<OrderBookStore["getLiquiditySnapshot"]>>;
-export interface Depth { book: Book | null; status: string; changes: Map<string, number>; removed: number }
+export interface Depth {
+  book: Book | null; status: string; changes: Map<string, number>; removed: number;
+  resting?: ReturnType<RestingProfile["view"]>;
+}
 export function observeDepth(store: OrderBookStore, last: Book | null): Depth {
   const book = store.getLiquiditySnapshot();
   const meta = store.getMetaSnapshot();
@@ -233,6 +237,7 @@ export function createDesk(market: BotChartMarket, owner: string, paired = false
       const last = quote.get().price;
       quote.set({ price, status, warning, move: price != null && last != null ? price-last : 0 });
     },
+    resting: new RestingProfile(id),
     depth: atom<Depth>({ book: null, status: "Connecting", changes: new Map(), removed: 0 }),
     session: atom<ReturnType<typeof summarize> | null>(null),
     sessionError: atom(false), now: atom(Date.now()),
@@ -249,7 +254,7 @@ export function useMarket(desk: Desk) {
   const { id, store, tape } = desk;
   const withTape = !desk.paired;
   const enabled = useStreamVisibility();
-  useOrderBookStream(id, store);
+  useOrderBookStream(id, store, desk.resting.stream);
   useEffect(() => {
     if (!enabled) return;
     let active = true;
@@ -261,6 +266,7 @@ export function useMarket(desk: Desk) {
     const paint = window.setInterval(() => {
       if (withTape) tape.paint();
       const next = observeDepth(store, desk.depth.get().book);
+      if (next.book) next.resting = desk.resting.view();
       if (next.book || desk.depth.get().status !== next.status) desk.depth.set(next);
     }, 200);
     const clock = window.setInterval(() => { desk.now.set(Date.now()); if (withTape) tape.updateProfile(); }, 1000);

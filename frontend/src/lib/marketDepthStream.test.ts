@@ -101,6 +101,30 @@ describe("streamProjectXMarketDepth", () => {
     close();
   });
 
+  it("opts into scoped resting updates without interfering with book sequence numbers", async () => {
+    const contract_id = "CON.F.US.MNQ.H27", stamp = Date.parse("2026-12-22T15:00:00Z");
+    const data = {contract_id, start_ms:stamp-10000, timestamp_ms:stamp, reset:true, bids:[[100,7,stamp,true]],
+      asks:[[101,5,stamp,true],[140,25,stamp-5000,false]]};
+    const payload = [
+      sseEvent("snapshot", {contract_id, sequence:1, timestamp:null, bids:[], asks:[]}),
+      sseEvent("resting", {...data,contract_id:"CON.F.US.MES.H27"}),
+      sseEvent("resting", {...data,bids:[[100,8,stamp,"false"]]}),
+      sseEvent("resting", {...data,asks:[[101,5,stamp-10001,false]]}),
+      sseEvent("resting", data),
+      sseEvent("update", {contract_id,sequence:2,timestamp:null,side:"bid",price:100,size:9}),
+    ].join("");
+    const fetchMock = vi.fn().mockResolvedValue(new Response(payload));
+    vi.stubGlobal("fetch", fetchMock);
+    const onResting = vi.fn(), onUpdate = vi.fn();
+    const close = streamProjectXMarketDepth({contractId:contract_id}, {onState:vi.fn(),onSnapshot:vi.fn(),onResting,onUpdate});
+    try {
+      await waitForCondition(() => onUpdate.mock.calls.length === 1);
+      expect(fetchMock.mock.calls[0][0]).toContain("resting=true");
+      expect(onResting).toHaveBeenCalledExactlyOnceWith(data);
+      expect(onUpdate.mock.calls[0][0].sequence).toBe(2);
+    } finally { close(); }
+  });
+
   it("treats backend configuration HTTP 500 errors as terminal while preserving their detail", async () => {
     const fetchMock = vi.fn().mockResolvedValue(new Response(
       '{"detail":"projectx_api_base_url_not_configured"}',

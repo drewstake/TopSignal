@@ -25,7 +25,7 @@ export const overview = {
   width: 75, height: 66, split: 55, tab: "Options" as Tab, flow: false,
   source: "qqq" as "qqq" | "nq" | "compare", scope: "auto",
   frame: "5m" as BotChartTimeframeId, depth: "20", count: 3, fast: 9, slow: 21,
-  minSize: 1, minutes: 5, center: true,
+  minSize: 1, minutes: 5, center: true, cachedDepth: true, cachedOpacity: 55,
   context: { stocks:true, event:true, gamma:true, confirmation:true, volatility:true, premium:true },
   flags: { qqq: true, spy: true, ndx:false, overlaps:true, sweeps:false, calls: true, puts: true, secondary: false, flip: true, clusters: false, move: false, liquidity: false, resting: true,
     previous: false, overnight: false, opening: false, session: false, vwap: true, profile: false, averages: false,
@@ -55,12 +55,12 @@ function sanitize(value: unknown): Layout {
   if (BOT_CHART_TIMEFRAMES.some(t => t.id === raw.frame)) result.frame = raw.frame;
   if (["10", "20", "50", "all"].includes(raw.depth)) result.depth = raw.depth;
   if ([1, 5, 15, 30].includes(raw.minutes)) result.minutes = raw.minutes;
-  for (const key of ["flow", "center"] as const) if (typeof raw[key] === "boolean") result[key] = raw[key];
+  for (const key of ["flow", "center", "cachedDepth"] as const) if (typeof raw[key] === "boolean") result[key] = raw[key];
   for (const key of Object.keys(layers) as Layer[]) if (typeof raw.flags?.[key] === "boolean") result.flags[key] = raw.flags[key];
   for (const key of Object.keys(contextSections) as ContextSection[])
     if (typeof raw.context?.[key] === "boolean") result.context[key] = raw.context[key];
   for (const [key, min, max] of [["height", 32, 84], ["width", 35, 85], ["split", 20, 80], ["minSize", 1, 10000],
-    ["count", 1, 5], ["fast", 1, 500], ["slow", 1, 500]] as const) {
+    ["count", 1, 5], ["fast", 1, 500], ["slow", 1, 500], ["cachedOpacity", 15, 75]] as const) {
     if (Number.isFinite(raw[key])) result[key] = clamp(Math.round(raw[key]), min, max);
   }
   return result;
