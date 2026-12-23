@@ -76,7 +76,7 @@ it("shows stale data until recovery and ignores the live shortcut in an input or
   fireEvent.keyDown(container.querySelector("input")!, { key: "l" });
   expect(scroll).not.toHaveBeenCalled();
   fireEvent.keyDown(document.body, { key: "l" });
-  expect(scroll).toHaveBeenCalledExactlyOnceWith(30, true);
+  expect(scroll).toHaveBeenCalledExactlyOnceWith(26, true);
   expect(autoScale).toHaveBeenCalledExactlyOnceWith(true);
   unmount();
   fireEvent.keyDown(document.body, { key: "l" });
@@ -115,7 +115,7 @@ it("uses the current contract's full book, clears on a gap, and remembers the De
   rerender(<Chart desk={desk} layout={saved.mes} change={change} select={select}/>);
   expect(publish.mock.lastCall?.[0]).toBeNull();
   fireEvent.keyDown(document.body,{key:"l"});
-  expect(scroll).toHaveBeenCalledExactlyOnceWith(20,true);
+  expect(scroll).toHaveBeenCalledExactlyOnceWith(18,true);
   publish.mockClear();
   act(() => receive(desk.id));
   expect(publish).not.toHaveBeenCalled();
@@ -227,7 +227,7 @@ it.each([99,401])("keeps resting depth and the short gamma guide when live price
   expect(ctx.fillRect.mock.calls).toEqual([[795,170,105,1],[879,130,21,1]]);
 });
 
-it("draws walls and live price from mid-chart to the scale, keeping VWAP badge-only and candle clicks free", () => {
+it("projects walls and live price from the latest candle to the scale and keeps VWAP beside the candle", () => {
   let current = 300 as UTCTimestamp;
   const overlay = new QqqOverlay(() => current);
   const timeToCoordinate = vi.fn((): number | null => 600);
@@ -252,16 +252,18 @@ it("draws walls and live price from mid-chart to the scale, keeping VWAP badge-o
   const draw = () => overlay.paneViews().forEach(view => view.renderer()?.draw(target));
   draw();
   expect(timeToCoordinate).toHaveBeenCalledWith(current);
-  expect(ctx.fillRect).toHaveBeenCalledExactlyOnceWith(400,180,400,50);
-  expect(ctx.strokeRect).toHaveBeenCalledExactlyOnceWith(400,180,400,50);
-  expect(ctx.moveTo.mock.calls[0]).toEqual([400,125]);
+  expect(ctx.fillRect).toHaveBeenCalledExactlyOnceWith(600,180,200,50);
+  expect(ctx.strokeRect).toHaveBeenCalledExactlyOnceWith(600,180,200,50);
+  expect(ctx.moveTo.mock.calls[0]).toEqual([600,125]);
   expect(ctx.lineTo.mock.calls[0]).toEqual([800,125]);
   expect(ctx.setLineDash.mock.calls).toEqual([[[]],[[4,4]]]);
+  expect(ctx.roundRect).toHaveBeenCalledWith(612,141,136,18,4);
   expect(ctx.fillText.mock.calls.some(([text]) => text.includes("5m VWAP"))).toBe(true);
   const pick = (x: number,y: number) => chart.subscribeClick.mock.calls[0][0]({point:{x,y},paneIndex:0});
   pick(599,200);
   pick(200,150);
   pick(610,150);
+  pick(765,150);
   expect(select).not.toHaveBeenCalled();
   pick(610,224);
   expect(select).toHaveBeenCalledExactlyOnceWith(wall);
@@ -274,7 +276,7 @@ it("draws walls and live price from mid-chart to the scale, keeping VWAP badge-o
   ctx.fillRect.mockClear();
   ctx.lineTo.mockClear();
   draw();
-  expect(ctx.fillRect.mock.calls.slice(0,2)).toEqual([[400,180,400,50],[400,50,400,30]]);
+  expect(ctx.fillRect.mock.calls.slice(0,2)).toEqual([[600,180,200,50],[600,50,200,30]]);
   expect(ctx.lineTo.mock.calls[0]).toEqual([800,125]);
   expect(ctx.fillRect.mock.calls[2]).toEqual([730,200,70,1]);
   select.mockClear();
@@ -288,12 +290,21 @@ it("draws walls and live price from mid-chart to the scale, keeping VWAP badge-o
   ctx.fillText.mockClear();
   draw();
   expect(timeToCoordinate).toHaveBeenLastCalledWith(current);
-  expect(ctx.fillRect).toHaveBeenLastCalledWith(400,180,400,50);
+  expect(ctx.fillRect).toHaveBeenLastCalledWith(740,180,60,50);
+  expect(ctx.moveTo).toHaveBeenLastCalledWith(740,125);
   expect(ctx.fillText).not.toHaveBeenCalled();
   timeToCoordinate.mockReturnValue(320);
   draw();
   expect(ctx.fillRect).toHaveBeenLastCalledWith(320,180,480,50);
   expect(ctx.moveTo).toHaveBeenCalledWith(320,125);
+  expect(ctx.roundRect).toHaveBeenCalledWith(332,141,136,18,4);
+  // On a short pane, gamma can sit just below VWAP and live price just above.
+  // Keep VWAP on its price instead of pushing it across the live line.
+  overlay.update([{...vwap,label:"Gamma flip",price:142,badgeOnly:false},{...vwap,price:159}]);
+  ctx.roundRect.mockClear();
+  draw();
+  expect(ctx.roundRect.mock.calls[0]).toEqual([332,132,136,18,4]);
+  expect(ctx.roundRect.mock.calls[1][1]).toBeGreaterThanOrEqual(154);
   for (const x of [810, null]) {
     timeToCoordinate.mockReturnValue(x);
     ctx.moveTo.mockClear();

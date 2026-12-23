@@ -6,7 +6,7 @@ const depthTime = new Intl.DateTimeFormat("en-US", { timeZone:"America/New_York"
   month:"short", day:"numeric", hourCycle:"h23", hour:"2-digit", minute:"2-digit", second:"2-digit" });
 
 // Leave room for the level badges and, when enabled, the resting book.
-export const levelSpace = (width: number, resting = false) => resting ? Math.min(300, width/3) : Math.min(200, width/4);
+export const levelSpace = (width: number, resting = false) => resting ? Math.min(260, width/3) : Math.min(180, width/4);
 export function returnToLive(scale: ITimeScaleApi<Time>, resting = false) {
   scale.scrollToPosition(levelSpace(scale.width(), resting) / scale.options().barSpacing, true);
 }
@@ -145,6 +145,7 @@ export interface Placement {
 }
 export function layout(lines: QqqLine[], coordinate: (price: number) => number | null, height: number, occupied: number[]) {
   const items: Placement[] = [];
+  const reservedCount = occupied.length;
   for (const line of lines) {
     const y = coordinate(line.price);
     if (y == null || !Number.isFinite(y)) continue;
@@ -162,7 +163,8 @@ export function layout(lines: QqqLine[], coordinate: (price: number) => number |
     let labelY = null;
     for (let step = 0; step <= 54; step += 3) {
       const candidate = [anchor-step, anchor+step].find(v =>
-        v >= 11 && v <= height-11 && occupied.every(existing => Math.abs(existing-v) >= 22));
+        v >= 11 && v <= height-11 && occupied.every((existing,i) =>
+          Math.abs(existing-v) >= (line.badgeOnly && i < reservedCount ? 12 : 22)));
       if (candidate !== undefined) {
         labelY = candidate;
         occupied.push(candidate);
@@ -177,8 +179,8 @@ export function layout(lines: QqqLine[], coordinate: (price: number) => number |
 // Price coordinates are obtained on each pane draw. No data series or autoscale
 // contribution, and the canvas never takes pointer capture from chart tools.
 export class QqqOverlay implements ISeriesPrimitive {
-  // Terminal keeps labels and interaction after the latest bar, even when
-  // the wall shading and live guide extend behind candles and resting depth.
+  // Terminal projects from the latest candle to the price scale. The
+  // standalone Bot chart keeps its full-width reference levels.
   private readonly currentBar?: () => Time | undefined;
   constructor(currentBar?: () => Time | undefined) { this.currentBar = currentBar; }
   onSelect?: (line: QqqLine) => void;
@@ -191,13 +193,12 @@ export class QqqOverlay implements ISeriesPrimitive {
   private lines: QqqLine[] = [];
   private placements: Placement[] = [];
   private hover?: QqqLine;
-  private width = 0;
   private left = 0;
   private right = 0;
   private depth?: { book: RestingBook; tick: number; colors: DepthColors };
   private cursor?: { x: number; y: number };
   private depthHover?: DepthBar;
-  private labels = new Map<QqqLine, number>();
+  private labels = new Map<QqqLine, {left: number; right: number}>();
 
   setDepth(book: RestingBook | null, tick: number, colors: DepthColors) {
     this.depth = book && book.bids[0]?.[0] < book.asks[0]?.[0] && tick > 0 &&
@@ -207,8 +208,11 @@ export class QqqOverlay implements ISeriesPrimitive {
 
   private hit = ({point, paneIndex}: MouseEventParams<Time>) => {
     const items = point && !paneIndex && point.x >= this.left && point.x <= this.right ? this.placements : [];
-    const item = point && (items.find(p => p.labelY !== null && point.x > (this.labels.get(p.line) ?? this.width) &&
-      Math.abs(point.y-p.labelY) <= 10) ?? items.find(p => !p.line.badgeOnly && Math.abs(point.y-p.y) <= 5) ??
+    const item = point && (items.find(p => {
+      const bounds = this.labels.get(p.line);
+      return bounds && p.labelY !== null && point.x >= bounds.left && point.x <= bounds.right &&
+        Math.abs(point.y-p.labelY) <= 10;
+    }) ?? items.find(p => !p.line.badgeOnly && Math.abs(point.y-p.y) <= 5) ??
       items.find(p => p.zone && point.y >= p.zone.top && point.y <= p.zone.bottom));
     return item?.line;
   };
@@ -240,13 +244,16 @@ export class QqqOverlay implements ISeriesPrimitive {
   update(lines: QqqLine[]) {
     const hovered = this.hover;
     this.hover = lines.find(l => l.label === hovered?.label && l.price === hovered.price);
-    this.lines = lines;
+    // Give VWAP its price first. Other badges have horizontal guides and
+    // can move aside without detaching the VWAP label from the curve.
+    const pinned = lines.find(l => l.badgeOnly);
+    this.lines = pinned ? [pinned, ...lines.filter(l => l !== pinned)] : lines;
     this.api?.requestUpdate();
   }
 
   private strokes: IPrimitivePaneRenderer = {
     draw: target => target.useMediaCoordinateSpace(({context: ctx, mediaSize: {width, height}}) => {
-      this.width = this.right = width;
+      this.right = width;
       this.depthHover = undefined;
       this.placements = [];
       if (!this.api || (!this.currentBar && !this.lines.length && !this.profile.length)) return;
@@ -287,7 +294,7 @@ export class QqqOverlay implements ISeriesPrimitive {
         }
       }
       const span = this.right-this.left;
-      const guideLeft = Math.min(this.left, width / 2);
+      const wallWidth = width-this.left;
       const band = this.lines.filter(l => l.band).map(l => y(l.price));
       if (band.length === 2 && band[0] != null && band[1] != null) {
         ctx.fillStyle = "rgba(115,171,245,.085)";
@@ -318,10 +325,10 @@ export class QqqOverlay implements ISeriesPrimitive {
           const alpha = ctx.globalAlpha;
           ctx.fillStyle = line.color;
           ctx.globalAlpha = alpha * (line.selected ? .32 : .12 + .05 * (line.width ?? 1));
-          ctx.fillRect(guideLeft, zone.top, width-guideLeft, zone.bottom-zone.top);
+          ctx.fillRect(this.left, zone.top, wallWidth, zone.bottom-zone.top);
           ctx.globalAlpha = alpha;
           ctx.lineWidth = line.selected ? 2 : 1;
-          ctx.strokeRect(guideLeft, zone.top, width-guideLeft, zone.bottom-zone.top);
+          ctx.strokeRect(this.left, zone.top, wallWidth, zone.bottom-zone.top);
           continue;
         }
         ctx.moveTo(this.left, y);
@@ -337,7 +344,7 @@ export class QqqOverlay implements ISeriesPrimitive {
         ctx.lineWidth = live.lineWidth;
         ctx.setLineDash([4, 4]);
         ctx.lineDashOffset = 0;
-        ctx.moveTo(guideLeft, at);
+        ctx.moveTo(this.left, at);
         ctx.lineTo(width, at);
         ctx.stroke();
       }
@@ -357,18 +364,21 @@ export class QqqOverlay implements ISeriesPrimitive {
         const text = [line.label + "   " + value, line.label, value]
           .find(t => ctx.measureText(t).width + 20 <= right-this.left);
         if (!text) continue;
-        const left = right-ctx.measureText(text).width-16;
-        this.labels.set(line, left);
+        const w = ctx.measureText(text).width+16;
+        const left = line.badgeOnly ? this.left+12 : right-w;
+        this.labels.set(line, {left, right:left+w});
         ctx.globalAlpha = line.secondary || line.muted ? .84 : .98;
-        ctx.beginPath();
-        ctx.moveTo(right-2, labelY);
-        ctx.lineTo(this.right, y);
         ctx.strokeStyle = line.color;
         ctx.lineWidth = 1;
-        ctx.stroke();
+        if (!line.badgeOnly || labelY !== y) {
+          ctx.beginPath();
+          ctx.moveTo(line.badgeOnly ? left+2 : right-2, labelY);
+          ctx.lineTo(line.badgeOnly ? this.left : this.right, y);
+          ctx.stroke();
+        }
         ctx.fillStyle = line.selected ? line.color : "#101920";
         ctx.beginPath();
-        ctx.roundRect(left, labelY-9, right-left, 18, 4);
+        ctx.roundRect(left, labelY-9, w, 18, 4);
         ctx.fill();
         ctx.stroke();
         ctx.fillStyle = line.selected ? "#101920" : line.color;
