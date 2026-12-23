@@ -206,6 +206,27 @@ it("anchors the two sides to the price scale, inspects exact sizes and hides inv
   }
 });
 
+it.each([99,401])("keeps resting depth and the short gamma guide when live price %i is off-screen", price => {
+  const overlay = new QqqOverlay(() => 300 as UTCTimestamp);
+  const chart = {timeScale: () => ({timeToCoordinate: () => 600}), subscribeCrosshairMove:vi.fn()};
+  const series = {priceToCoordinate:(p:number) => 400-p,
+    priceLines:() => [{options:() => ({id:"terminal-live",price,axisLabelVisible:true})}]};
+  overlay.attached({chart,series,requestUpdate:vi.fn()} as unknown as SeriesAttachedParameter);
+  overlay.update([{label:"Gamma flip",price:250,color:"purple",secondary:false,dashed:true,
+    muted:false,clockOffset:0,quoted:0,detail:[]}]);
+  overlay.setDepth({timestampMs:Date.now(),bids:[[230,20]],asks:[[270,4]]},.25,{positive:"green",negative:"red"});
+  const ctx = {beginPath:vi.fn(), moveTo:vi.fn(), lineTo:vi.fn(), stroke:vi.fn(), setLineDash:vi.fn(),
+    save:vi.fn(), restore:vi.fn(), fillRect:vi.fn()};
+  const target = {
+    useMediaCoordinateSpace:(draw:(args:unknown)=>void)=>draw({context:ctx,mediaSize:{width:900,height:300}}),
+  } as unknown as Parameters<IPrimitivePaneRenderer["draw"]>[0];
+  overlay.paneViews()[0].renderer()?.draw(target);
+  expect(ctx.moveTo).toHaveBeenCalledExactlyOnceWith(600,150);
+  expect(ctx.lineTo).toHaveBeenCalledExactlyOnceWith(790,150);
+  expect(ctx.setLineDash).toHaveBeenCalledExactlyOnceWith([6,5]);
+  expect(ctx.fillRect.mock.calls).toEqual([[795,170,105,1],[879,130,21,1]]);
+});
+
 it("draws walls and live price from mid-chart to the scale, keeping VWAP badge-only and candle clicks free", () => {
   let current = 300 as UTCTimestamp;
   const overlay = new QqqOverlay(() => current);
