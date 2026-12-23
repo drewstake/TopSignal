@@ -1,10 +1,11 @@
 import type { IPrimitivePaneRenderer, IPrimitivePaneView, ISeriesPrimitive, ITimeScaleApi, MouseEventParams, SeriesAttachedParameter, Time } from "lightweight-charts";
 import type { FeedHealth } from "./OptionsFeedHealth";
+import { drawDepth, projectDepth, type DepthBar, type DepthColors, type RestingBook } from "./restingDepth";
 
-// Allow a full level badge and a short length of its line at any candle spacing.
-export const levelSpace = (width: number) => Math.min(200, width/4);
-export function returnToLive(scale: ITimeScaleApi<Time>) {
-  scale.scrollToPosition(levelSpace(scale.width()) / scale.options().barSpacing, true);
+// Leave room for the level badges and, when enabled, the resting book.
+export const levelSpace = (width: number, resting = false) => resting ? Math.min(300, width/3) : Math.min(200, width/4);
+export function returnToLive(scale: ITimeScaleApi<Time>, resting = false) {
+  scale.scrollToPosition(levelSpace(scale.width(), resting) / scale.options().barSpacing, true);
 }
 
 type Side = "C" | "P";
@@ -188,10 +189,19 @@ export class QqqOverlay implements ISeriesPrimitive {
   private hover?: QqqLine;
   private width = 0;
   private left = 0;
+  private right = 0;
+  private depth?: { book: RestingBook; tick: number; colors: DepthColors };
+  private cursor?: { x: number; y: number };
+  private depthHover?: DepthBar;
   private labels = new Map<QqqLine, number>();
 
+  setDepth(book: RestingBook | null, tick: number, colors: DepthColors) {
+    this.depth = book && book.bids[0]?.[0] < book.asks[0]?.[0] && tick > 0 ? {book, tick, colors} : undefined;
+    this.api?.requestUpdate();
+  }
+
   private hit = ({point, paneIndex}: MouseEventParams<Time>) => {
-    const items = point && !paneIndex && point.x >= this.left ? this.placements : [];
+    const items = point && !paneIndex && point.x >= this.left && point.x <= this.right ? this.placements : [];
     const item = point && (items.find(p => p.labelY !== null && point.x > (this.labels.get(p.line) ?? this.width) &&
       Math.abs(point.y-p.labelY) <= 10) ?? items.find(p => Math.abs(point.y-p.y) <= 5) ??
       items.find(p => p.zone && point.y >= p.zone.top && point.y <= p.zone.bottom));
@@ -202,8 +212,11 @@ export class QqqOverlay implements ISeriesPrimitive {
     if (line) this.onSelect?.(line);
   };
   private crosshair = (param: MouseEventParams<Time>) => {
+    const previous = this.cursor;
+    this.cursor = !param.paneIndex ? param.point : undefined;
     const line = this.hit(param);
-    if (line !== this.hover) {
+    const changed = previous?.y !== this.cursor?.y || previous?.x !== this.cursor?.x;
+    if (line !== this.hover || (changed && this.depth && ((previous?.x ?? 0) > this.right || (this.cursor?.x ?? 0) > this.right))) {
       this.hover = line;
       this.api?.requestUpdate();
     }
@@ -228,7 +241,8 @@ export class QqqOverlay implements ISeriesPrimitive {
 
   private strokes: IPrimitivePaneRenderer = {
     draw: target => target.useMediaCoordinateSpace(({context: ctx, mediaSize: {width, height}}) => {
-      this.width = width;
+      this.width = this.right = width;
+      this.depthHover = undefined;
       this.placements = [];
       if (!this.api || (!this.currentBar && !this.lines.length && !this.profile.length)) return;
       const {series, chart} = this.api;
@@ -245,7 +259,28 @@ export class QqqOverlay implements ISeriesPrimitive {
         if (x == null || !Number.isFinite(x) || x < 0 || x >= width) return;
         this.left = x;
       }
-      const span = width-this.left;
+      // Only show the live book in the free space after the newest bar.
+      // Leave the price axis, candles and volume pane to the chart library.
+      if (this.currentBar && this.depth && width-this.left >= 48 && Date.now()-this.depth.book.timestampMs <= 2000) {
+        const {book, colors, tick} = this.depth;
+        const depth = projectDepth(book, y, height);
+        const first = depth.bars[0];
+        if (first) {
+          const span = Math.min(140, Math.floor((width-this.left)*.35));
+          this.right = width-span-5;
+          const cursor = this.cursor;
+          const step = Math.abs((y(first.price+tick) ?? first.y)-first.y);
+          if (cursor && cursor.x > this.right) {
+            let nearest = Math.min(6, Math.max(1, step/2));
+            for (const bar of depth.bars) {
+              const distance = Math.abs(cursor.y-bar.y);
+              if (distance <= nearest) { this.depthHover = bar; nearest = distance; }
+            }
+          }
+          drawDepth(ctx, depth, colors, width, span, step, this.depthHover);
+        }
+      }
+      const span = this.right-this.left;
       const band = this.lines.filter(l => l.band).map(l => y(l.price));
       if (band.length === 2 && band[0] != null && band[1] != null) {
         ctx.fillStyle = "rgba(115,171,245,.085)";
@@ -254,7 +289,7 @@ export class QqqOverlay implements ISeriesPrimitive {
       const levels = series.priceLines().map(l => l.options());
       const reserved = levels.flatMap(opts => {
         const v = y(opts.price);
-        return opts.axisLabelVisible && opts.title && v != null ? [Number(v)] : [];
+        return opts.axisLabelVisible && (opts.title || opts.id === "terminal-live") && v != null ? [Number(v)] : [];
       });
       this.placements = layout(this.lines, y, height, reserved);
       const painted = new Set<number>();
@@ -282,7 +317,7 @@ export class QqqOverlay implements ISeriesPrimitive {
           continue;
         }
         ctx.moveTo(this.left, y);
-        ctx.lineTo(width, y);
+        ctx.lineTo(this.right, y);
         ctx.stroke();
       }
       const live = this.currentBar && levels.find(l => l.id === "terminal-live");
@@ -296,7 +331,7 @@ export class QqqOverlay implements ISeriesPrimitive {
         ctx.setLineDash([4, 4]);
         ctx.lineDashOffset = 0;
         ctx.moveTo(this.left, at);
-        ctx.lineTo(width, at);
+        ctx.lineTo(this.right, at);
         ctx.stroke();
       }
     }),
@@ -305,7 +340,7 @@ export class QqqOverlay implements ISeriesPrimitive {
   private badges: IPrimitivePaneRenderer = {
     draw: target => target.useMediaCoordinateSpace(({context: ctx, mediaSize: {width, height}}) => {
       this.labels.clear();
-      const right = width-13;
+      const right = this.right-13;
       ctx.textBaseline = "middle";
       ctx.font = "600 11px Segoe UI, sans-serif";
       for (const {line, y, labelY} of this.placements) {
@@ -319,7 +354,7 @@ export class QqqOverlay implements ISeriesPrimitive {
         ctx.globalAlpha = line.secondary || line.muted ? .84 : .98;
         ctx.beginPath();
         ctx.moveTo(right-2, labelY);
-        ctx.lineTo(width, y);
+        ctx.lineTo(this.right, y);
         ctx.strokeStyle = line.color;
         ctx.lineWidth = 1;
         ctx.stroke();
@@ -330,6 +365,20 @@ export class QqqOverlay implements ISeriesPrimitive {
         ctx.stroke();
         ctx.fillStyle = line.selected ? "#101920" : line.color;
         ctx.fillText(text, left+8, labelY+.5);
+      }
+      if (this.depthHover && this.depth) {
+        const {price: at, side, size, y} = this.depthHover;
+        const text = side+"  "+price(at)+"  ·  "+size.toLocaleString("en-US")+(size === 1 ? " contract" : " contracts");
+        const w = Math.min(width-12, ctx.measureText(text).width+18);
+        const x = Math.max(6, this.right-w-6), top = y > height/2 ? y-34 : y+12;
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = "#0b141c";
+        ctx.beginPath();
+        ctx.roundRect(x, top, w, 22, 4);
+        ctx.fill();
+        ctx.fillStyle = side === "Bid" ? this.depth.colors.positive : this.depth.colors.negative;
+        ctx.fillText(text, x+9, top+11, w-18);
+        return;
       }
       const hovered = this.placements.find(p => p.line === this.hover);
       if (!hovered) return;

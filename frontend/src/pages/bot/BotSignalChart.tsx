@@ -272,6 +272,7 @@ export interface ChartWorkspace {
   frame: BotChartTimeframeId;
   changeFrame: (frame: BotChartTimeframeId) => void;
   volume: boolean;
+  resting?: boolean;
   vwap: boolean;
   averages: boolean;
   ema: boolean;
@@ -2873,15 +2874,16 @@ export function BotSignalChart({ workspace, monitorOnly = false, monitorDecision
       const first = timeframeViewport && scale.timeToIndex(timeframeViewport.range.from, true);
       const from = first ?? Math.max(0, last - 124);
       const width = Math.max(1, scale.width());
-      const spacing = (width-levelSpace(width)) / (last-from+1);
-      scale.setVisibleLogicalRange({ from, to: last + levelSpace(width)/spacing });
+      const room = levelSpace(width, workspace?.resting);
+      const spacing = (width-room) / (last-from+1);
+      scale.setVisibleLogicalRange({ from, to: last + room/spacing });
     } else if (monitorOnly) {
       handles.chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, closedChartCandles.length - 100), to: closedChartCandles.length + 3 });
     } else {
       handles.chart.timeScale().fitContent();
     }
     fittedViewportRef.current = { key: chartViewportKey, candleCount: closedChartCandles.length };
-  }, [bot, chartViewportKey, closedChartCandles.length, historyViewportReadyKey, monitorOnly, embedded]);
+  }, [bot, chartViewportKey, closedChartCandles.length, historyViewportReadyKey, monitorOnly, embedded, workspace?.resting]);
 
   useEffect(() => {
     const handles = chartHandlesRef.current;
@@ -2905,7 +2907,9 @@ export function BotSignalChart({ workspace, monitorOnly = false, monitorDecision
       lineStyle: LineStyle.Dashed,
       lineVisible: false,
       axisLabelVisible: true,
-      title: feedStatus.pricePrefix,
+      // Leave the innermost depth bars visible beside the live price chip.
+      // Keep Last, Stale and Delayed warnings even when depth is enabled.
+      title: workspace?.resting && feedStatus.pricePrefix === "Live" ? "" : feedStatus.pricePrefix,
       axisLabelColor: livePriceIsStale ? "rgb(217,119,6)" : embedded ? chartThemeColors.label : "rgb(8,145,178)",
       axisLabelTextColor: embedded && !livePriceIsStale ? chartThemeColors.background : "rgb(240,249,255)",
     };
@@ -2915,7 +2919,7 @@ export function BotSignalChart({ workspace, monitorOnly = false, monitorDecision
     } else {
       livePriceLineRef.current = handles.candleSeries.createPriceLine(priceLineOptions);
     }
-  }, [feedStatus.pricePrefix, livePrice, livePriceIsStale, embedded, chartThemeColors]);
+  }, [feedStatus.pricePrefix, livePrice, livePriceIsStale, embedded, workspace?.resting, chartThemeColors]);
 
   useEffect(() => {
     // These requests use independent latest-wins lanes and merge with
@@ -3346,7 +3350,7 @@ export function BotSignalChart({ workspace, monitorOnly = false, monitorDecision
       }
       if (event.key === "End") {
         event.preventDefault();
-        if (embedded) returnToLive(handles.chart.timeScale());
+        if (embedded) returnToLive(handles.chart.timeScale(), workspace?.resting);
         else handles.chart.timeScale().scrollToRealTime();
         const latestRow = chartCandlesRef.current[chartCandlesRef.current.length - 1];
         if (latestRow) {
@@ -3365,7 +3369,7 @@ export function BotSignalChart({ workspace, monitorOnly = false, monitorDecision
         setDrawingTool("cursor");
       }
     },
-    [embedded, fitPriceScaleToVisibleRange],
+    [embedded, fitPriceScaleToVisibleRange, workspace?.resting],
   );
   const activeOhlcCandle = hoveredCandle ?? latestOhlcCandle;
   const warning = error || (dataIsStale ? "Stale candles" : gapChipTitle);

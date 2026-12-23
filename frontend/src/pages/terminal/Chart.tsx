@@ -39,6 +39,7 @@ function Settings({layout: l, change, desk}: {layout: Layout; change: Change; de
       <NumberField label="Fast" value={l.fast} max={500} set={fast => change({fast})}/>
       <NumberField label="Slow" value={l.slow} max={500} set={slow => change({slow})}/>
     </div>
+    <p>Depth shows live resting contracts at the right edge. Green bars are bids and red bars are asks. Hover for price and size. Liquidity levels mark just the largest bid and ask.</p>
     <p>{mes ? "Dashed SPY lines show the primary 0DTE walls at estimated MES prices." :
       "SPY confirmation shows the latest reclaim or rejection on SPY itself for up to 10 seconds. Wall zones extend halfway to neighboring strikes."} Hover for details. The VWAP curve uses chart bars. The right-side VWAP uses five-minute bars. Both reset at 18:00 ET.{!paired && " Volume profile uses observed trades since connection."}</p>
   </Popup>;
@@ -103,13 +104,22 @@ function reveal([, series]: Handles, price: number) {
   scale.setVisibleRange({ from: min-pad, to: max+pad });
 }
 
+function DepthToggle({desk, layout, change}: {desk: Desk; layout: Layout; change: Change}) {
+  const {book, status} = useRead(desk.depth);
+  const enabled = layout.flags.resting;
+  return <Tool icon="book" title="Resting orders" aria-pressed={enabled}
+    onClick={() => change({flags:{...layout.flags, resting:!enabled}})}>
+    Depth{enabled && !book && <span className="tm-warn"> · {status}</span>}
+  </Tool>;
+}
+
 function ChartTools({handles, layout, change, desk}: {handles: Handles | null; layout: Layout; change: Change; desk: Desk}) {
   const live = useCallback(() => {
     if (!handles) return;
     desk.selection.set(null);
     handles[1].priceScale().setAutoScale(true);
-    returnToLive(handles[0].timeScale());
-  }, [handles,desk]);
+    returnToLive(handles[0].timeScale(), layout.flags.resting);
+  }, [handles,desk,layout.flags.resting]);
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
       if (e.key.toLowerCase() === "l" && !e.ctrlKey && !e.metaKey && !e.altKey &&
@@ -120,6 +130,7 @@ function ChartTools({handles, layout, change, desk}: {handles: Handles | null; l
   }, [live]);
   return <div className="tm-tool-row">
     <Measure handles={handles} frame={layout.frame}/>
+    <DepthToggle desk={desk} layout={layout} change={change}/>
     <Settings layout={layout} change={change} desk={desk}/>
     <Tool icon="live" title="Return to live · L" onClick={live}>Live</Tool>
   </div>;
@@ -136,16 +147,26 @@ export const Chart = memo(function Chart({desk, layout, change, select}: {
   }, [select]);
   useEffect(() => {
     if (!handles) return;
-    const [chart, series] = handles;
+    const [chart, series, overlay] = handles;
+    let colors = readBotChartThemeColors();
+    const depth = () => {
+      const book = desk.depth.get().book;
+      overlay.setDepth(layout.flags.resting && book?.contractId === desk.id ? book : null, desk.market.tick_size ?? .25, colors);
+    };
     const paint = () => {
-      const colors = readBotChartThemeColors();
       chart.applyOptions({ grid: { vertLines: { visible: layout.flags.grid }, horzLines: { visible: layout.flags.grid } } });
       series.applyOptions({ upColor: layout.flags.hollow ? "transparent" : colors.positive });
+      depth();
     };
     paint();
-    window.addEventListener(APP_THEME_CHANGED_EVENT, paint);
-    return () => window.removeEventListener(APP_THEME_CHANGED_EVENT, paint);
-  }, [handles, layout.flags]);
+    const theme = () => { colors = readBotChartThemeColors(); paint(); };
+    const stop = layout.flags.resting && desk.depth.subscribe(depth);
+    window.addEventListener(APP_THEME_CHANGED_EVENT, theme);
+    return () => {
+      if (stop) stop();
+      window.removeEventListener(APP_THEME_CHANGED_EVENT, theme);
+    };
+  }, [desk, handles, layout.flags]);
   useEffect(() => {
     if (!handles) return;
     const overlay = handles[2];
@@ -178,11 +199,11 @@ export const Chart = memo(function Chart({desk, layout, change, select}: {
       })];
     return () => stops.forEach(stop => stop());
   }, [desk,layout,handles]);
-  const {volume,vwap,averages,ema} = layout.flags;
-  return <div className="tm-chart">
+  const {volume,vwap,averages,ema,resting} = layout.flags;
+  return <div className={resting ? "tm-chart tm-resting" : "tm-chart"}>
     <BotSignalChart bot={null} activity={null} lastEvaluation={null} refreshToken={0} authenticatedCacheScope={desk.owner}
       market={desk.market} workspace={{ connect, quote: desk.publish, frame: layout.frame, changeFrame: frame => change({frame}),
-        volume, vwap, averages, ema, fast:layout.fast, slow:layout.slow,
+        volume, vwap, averages, ema, resting, fast:layout.fast, slow:layout.slow,
         toolbar: <ChartTools handles={handles} desk={desk} layout={layout} change={change}/> }}/>
     <ChartWarning desk={desk}/>
   </div>;

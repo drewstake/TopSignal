@@ -7,7 +7,7 @@ export type Panel = typeof panels[number];
 export const layers = {
   qqq: "QQQ walls", spy: "SPY walls · 0DTE",
   calls: "Call walls", puts: "Put walls", secondary: "Secondary walls", flip: "Gamma flip",
-  clusters: "Gamma concentrations", move: "Expected move", liquidity: "Liquidity levels",
+  clusters: "Gamma concentrations", move: "Expected move", liquidity: "Liquidity levels", resting: "Resting orders",
   previous: "Previous high / low", overnight: "Overnight high / low", opening: "Opening range · 15m",
   session: "Session high / low", vwap: "VWAP", profile: "Volume profile", averages: "Moving averages",
   volume: "Volume bars", weighted: "Weight walls by strength", grid: "Grid", hollow: "Hollow up candles",
@@ -20,7 +20,7 @@ export const overview = {
   source: "qqq" as "qqq" | "nq" | "compare", scope: "auto",
   frame: "5m" as BotChartTimeframeId, depth: "20", count: 3, fast: 9, slow: 21,
   minSize: 1, minutes: 5, center: true,
-  flags: { qqq: true, spy: true, calls: true, puts: true, secondary: false, flip: true, clusters: false, move: false, liquidity: false,
+  flags: { qqq: true, spy: true, calls: true, puts: true, secondary: false, flip: true, clusters: false, move: false, liquidity: false, resting: true,
     previous: false, overnight: false, opening: false, session: false, vwap: true, profile: false, averages: false,
     volume: true, weighted: true, grid: true, hollow: false, ema: true },
 };

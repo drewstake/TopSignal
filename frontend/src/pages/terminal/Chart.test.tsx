@@ -5,8 +5,9 @@ import { afterEach, expect, it, vi } from "vitest";
 import type { IPrimitivePaneRenderer, SeriesAttachedParameter, UTCTimestamp } from "lightweight-charts";
 import type { ChartWorkspace } from "../bot/BotSignalChart";
 import { QqqOverlay } from "../bot/qqqOverlay";
+import { projectDepth } from "../bot/restingDepth";
 import { Chart } from "./Chart";
-import { overview } from "./layout";
+import { loadLayouts, overview } from "./layout";
 import { createDesk } from "./market";
 
 type Cursor = (event: { time: number; point: { x: number; y: number } }) => void;
@@ -27,7 +28,7 @@ const handles = [
     timeScale: () => ({ scrollToPosition: scroll, width: () => 1200, options: () => ({barSpacing: 10}) }) },
   { applyOptions: vi.fn(), coordinateToPrice: (y: number) => y, createPriceLine: () => line,
     removePriceLine: removeLine, priceScale: () => ({ setAutoScale: autoScale }) },
-  { setSelect: vi.fn(), update: vi.fn(), setProfile: vi.fn(), setReference: vi.fn() },
+  { setSelect: vi.fn(), update: vi.fn(), setProfile: vi.fn(), setReference: vi.fn(), setDepth: vi.fn() },
 ] as unknown as Parameters<ChartWorkspace["connect"]>;
 
 vi.mock("../bot/BotSignalChart", () => ({
@@ -75,11 +76,55 @@ it("shows stale data until recovery and ignores the live shortcut in an input or
   fireEvent.keyDown(container.querySelector("input")!, { key: "l" });
   expect(scroll).not.toHaveBeenCalled();
   fireEvent.keyDown(document.body, { key: "l" });
-  expect(scroll).toHaveBeenCalledExactlyOnceWith(20, true);
+  expect(scroll).toHaveBeenCalledExactlyOnceWith(30, true);
   expect(autoScale).toHaveBeenCalledExactlyOnceWith(true);
   unmount();
   fireEvent.keyDown(document.body, { key: "l" });
   expect(scroll).toHaveBeenCalledTimes(1);
+});
+
+it("uses the current contract's full book, clears on a gap, and remembers the Depth toggle", () => {
+  const desk = createDesk({contract_id:"CON.F.US.MES.H27", symbol:"MES", tick_size:.25,
+    timeframe_unit:"minute", timeframe_unit_number:1, lookback_bars:300}, "preview", true);
+  const change = vi.fn(), select = vi.fn();
+  const {getByRole, rerender, unmount} = render(<Chart desk={desk} layout={overview} change={change} select={select}/>);
+  const depth = getByRole("button", {name:"Resting orders"});
+  expect(depth.getAttribute("aria-pressed")).toBe("true");
+  const receive = (contractId: string) => desk.depth.set({...desk.depth.get(),status:"Live",book:{
+    contractId, generation:1, captureId:"test", timestampMs:Date.now(),
+    bids:Array.from({length:40}, (_, i) => [7300-i/4, i+1]), asks:[[7300.25,2]],
+  }});
+  const publish = vi.mocked(handles[2].setDepth);
+  act(() => receive("CON.F.US.MNQ.H27"));
+  expect(publish.mock.lastCall?.[0]).toBeNull();
+  act(() => receive(desk.id));
+  expect(publish.mock.lastCall?.[0]?.bids).toHaveLength(40);
+  act(() => desk.depth.set({...desk.depth.get(), book:null, status:"Stale"}));
+  expect(depth.textContent).toContain("Stale");
+  expect(publish.mock.lastCall?.[0]).toBeNull();
+  act(() => receive(desk.id));
+  fireEvent.click(depth);
+  const off = {...overview, ...change.mock.lastCall![0]};
+  expect(off.flags.resting).toBe(false);
+  const key = "preview.depth";
+  localStorage.setItem(key, JSON.stringify({mnq:{flags:{liquidity:false}}, mes:off}));
+  const saved = loadLayouts(key);
+  localStorage.removeItem(key);
+  expect(saved.mnq.flags.resting).toBe(true);
+  expect(saved.mes.flags.resting).toBe(false);
+  rerender(<Chart desk={desk} layout={saved.mes} change={change} select={select}/>);
+  expect(publish.mock.lastCall?.[0]).toBeNull();
+  fireEvent.keyDown(document.body,{key:"l"});
+  expect(scroll).toHaveBeenCalledExactlyOnceWith(20,true);
+  publish.mockClear();
+  act(() => receive(desk.id));
+  expect(publish).not.toHaveBeenCalled();
+  rerender(<Chart desk={desk} layout={overview} change={change} select={select}/>);
+  expect(publish.mock.lastCall?.[0]).toBe(desk.depth.get().book);
+  unmount();
+  publish.mockClear();
+  act(() => receive(desk.id));
+  expect(publish).not.toHaveBeenCalled();
 });
 
 it("ignores volume-pane clicks and cleans up an unfinished measurement on navigation", () => {
@@ -98,6 +143,67 @@ it("ignores volume-pane clicks and cleans up an unfinished measurement on naviga
   expect(removeLine).toHaveBeenCalledExactlyOnceWith(line);
   expect(unclick).toHaveBeenCalledExactlyOnceWith(select);
   expect(unmove).toHaveBeenCalledExactlyOnceWith(hover);
+});
+
+it("keeps the largest actual level inside each compressed pixel and ignores offscreen sizes", () => {
+  const result = projectDepth({timestampMs:Date.now(),bids:[[100,3],[99.75,17],[99.5,5],[2,5000]],
+    asks:[[101,9],[102,2],[200,900]]}, price => 110-price, 50);
+  expect(result.peak).toBe(17);
+  expect(result.bars.map(bar => [bar.price,bar.size])).toEqual([[99.75,17],[101,9],[102,2]]);
+});
+
+it("anchors the two sides to the price scale, inspects exact sizes and hides invalid or historical depth", () => {
+  const overlay = new QqqOverlay(() => 300 as UTCTimestamp);
+  const timeToCoordinate = vi.fn((): number | null => 600);
+  const chart = {timeScale: () => ({timeToCoordinate}), subscribeCrosshairMove:vi.fn(), subscribeClick:vi.fn()};
+  let zoom = 40;
+  const series = {priceToCoordinate:(p:number) => 150+(100-p)*zoom, priceLines:() => []};
+  const requestUpdate = vi.fn(), select = vi.fn();
+  overlay.attached({chart,series,requestUpdate} as unknown as SeriesAttachedParameter);
+  overlay.setSelect(select);
+  overlay.update([{price:100,label:"Wall",color:"blue",secondary:false,dashed:false,muted:false,
+    quoted:0,clockOffset:0,detail:[]}]);
+  const rects: [string,number,number,number,number][] = [];
+  const ctx = {fillStyle:"", save:vi.fn(), restore:vi.fn(), beginPath:vi.fn(), moveTo:vi.fn(), lineTo:vi.fn(),
+    stroke:vi.fn(), setLineDash:vi.fn(), roundRect:vi.fn(), fill:vi.fn(), fillText:vi.fn(), measureText:()=>({width:70}),
+    fillRect(x:number,y:number,w:number,h:number) { rects.push([this.fillStyle,x,y,w,h]); }};
+  const target = {
+    useMediaCoordinateSpace:(draw:(args:unknown)=>void)=>draw({context:ctx,mediaSize:{width:900,height:300}}),
+  } as unknown as Parameters<IPrimitivePaneRenderer["draw"]>[0];
+  function draw() {
+    rects.length = 0;
+    ctx.fillText.mockClear();
+    overlay.paneViews().forEach(view => view.renderer()?.draw(target));
+  }
+  const colors = {positive:"green", negative:"red"};
+  const book = {timestampMs:Date.now(),bids:[[100,20] as [number,number]],asks:[[100.25,4] as [number,number]]};
+  overlay.setDepth(book, .25, colors);
+  draw();
+  expect(rects).toEqual([["green",795,147,105,6],["red",879,137,21,6]]);
+  const point = {point:{x:888,y:150},paneIndex:0};
+  chart.subscribeCrosshairMove.mock.calls[0][0](point);
+  draw();
+  expect(ctx.fillText.mock.calls.at(-1)?.[0]).toBe("Bid  100.00  ·  20 contracts");
+  chart.subscribeClick.mock.calls[0][0](point);
+  expect(select).not.toHaveBeenCalled();
+  chart.subscribeClick.mock.calls[0][0]({point:{x:650,y:150},paneIndex:0});
+  expect(select).toHaveBeenCalledTimes(1);
+  zoom = 80;
+  chart.subscribeCrosshairMove.mock.calls[0][0]({point:point.point,paneIndex:1});
+  draw();
+  expect(rects[1][2]).toBe(127);
+  expect(ctx.fillText.mock.calls.some(([text])=>text.includes("contracts"))).toBe(false);
+  for (const x of [null,-10,888,920]) {
+    timeToCoordinate.mockReturnValue(x);
+    draw();
+    expect(rects).toEqual([]);
+  }
+  timeToCoordinate.mockReturnValue(600);
+  for (const invalid of [{...book, timestampMs:Date.now()-2100}, {...book,bids:book.asks}, {...book,asks:[]}, null]) {
+    overlay.setDepth(invalid,.25,colors);
+    draw();
+    expect(rects).toEqual([]);
+  }
 });
 
 it("projects walls, 5m VWAP and the live price from the newest candle and limits hit testing to that space", () => {
