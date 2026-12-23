@@ -206,7 +206,7 @@ it("anchors the two sides to the price scale, inspects exact sizes and hides inv
   }
 });
 
-it("projects walls, 5m VWAP and the live price from the newest candle and limits hit testing to that space", () => {
+it("draws walls and live price from mid-chart to the scale, keeping VWAP badge-only and candle clicks free", () => {
   let current = 300 as UTCTimestamp;
   const overlay = new QqqOverlay(() => current);
   const timeToCoordinate = vi.fn((): number | null => 600);
@@ -218,11 +218,11 @@ it("projects walls, 5m VWAP and the live price from the newest candle and limits
   overlay.setSelect(select);
   const wall = {label:"QQQ Put wall",price:100,zone:{low:70,high:120},color:"green",
     secondary:false,dashed:false,muted:false,clockOffset:0,quoted:0,detail:[]};
-  const vwap = {...wall,label:"5m VWAP",price:150,zone:undefined,dashed:true};
+  const vwap = {...wall,label:"5m VWAP",price:150,zone:undefined,dashed:true,badgeOnly:true};
   overlay.update([wall,vwap]);
   const ctx = {
     beginPath: vi.fn(), moveTo: vi.fn(), lineTo: vi.fn(), setLineDash: vi.fn(), stroke: vi.fn(),
-    fillRect: vi.fn(), strokeRect: vi.fn(), fill: vi.fn(), roundRect: vi.fn(),
+    fillRect: vi.fn(), strokeRect: vi.fn(), fill: vi.fn(), roundRect: vi.fn(), save:vi.fn(), restore:vi.fn(),
     measureText: () => ({width: 120}), fillText: vi.fn(),
   };
   const target = {
@@ -231,26 +231,48 @@ it("projects walls, 5m VWAP and the live price from the newest candle and limits
   const draw = () => overlay.paneViews().forEach(view => view.renderer()?.draw(target));
   draw();
   expect(timeToCoordinate).toHaveBeenCalledWith(current);
-  expect(ctx.fillRect).toHaveBeenCalledExactlyOnceWith(600,180,200,50);
-  expect(ctx.strokeRect).toHaveBeenCalledExactlyOnceWith(600,180,200,50);
-  expect(ctx.moveTo.mock.calls.slice(0,2)).toEqual([[600,150],[600,125]]);
-  expect(ctx.lineTo.mock.calls.slice(0,2)).toEqual([[800,150],[800,125]]);
+  expect(ctx.fillRect).toHaveBeenCalledExactlyOnceWith(400,180,400,50);
+  expect(ctx.strokeRect).toHaveBeenCalledExactlyOnceWith(400,180,400,50);
+  expect(ctx.moveTo.mock.calls[0]).toEqual([400,125]);
+  expect(ctx.lineTo.mock.calls[0]).toEqual([800,125]);
+  expect(ctx.setLineDash.mock.calls).toEqual([[[]],[[4,4]]]);
+  expect(ctx.fillText.mock.calls.some(([text]) => text.includes("5m VWAP"))).toBe(true);
   const pick = (x: number,y: number) => chart.subscribeClick.mock.calls[0][0]({point:{x,y},paneIndex:0});
   pick(599,200);
   pick(200,150);
+  pick(610,150);
   expect(select).not.toHaveBeenCalled();
   pick(610,224);
   expect(select).toHaveBeenCalledExactlyOnceWith(wall);
-  pick(610,150);
+  pick(710,150);
   expect(select).toHaveBeenLastCalledWith(vwap);
+
+  const call = {...wall,label:"QQQ Call wall",color:"red",price:240,zone:{low:220,high:250}};
+  overlay.update([call,wall]);
+  overlay.setDepth({timestampMs:Date.now(),bids:[[100,20]],asks:[[101,4]]},.25,{positive:"green",negative:"red"});
+  ctx.fillRect.mockClear();
+  ctx.lineTo.mockClear();
+  draw();
+  expect(ctx.fillRect.mock.calls.slice(0,2)).toEqual([[400,180,400,50],[400,50,400,30]]);
+  expect(ctx.lineTo.mock.calls[0]).toEqual([800,125]);
+  expect(ctx.fillRect.mock.calls[2]).toEqual([730,200,70,1]);
+  select.mockClear();
+  pick(780,200);
+  expect(select).not.toHaveBeenCalled();
+  overlay.setDepth(null,.25,{positive:"green",negative:"red"});
+  overlay.update([wall,vwap]);
 
   current = 600 as UTCTimestamp;
   timeToCoordinate.mockReturnValue(740);
   ctx.fillText.mockClear();
   draw();
   expect(timeToCoordinate).toHaveBeenLastCalledWith(current);
-  expect(ctx.fillRect).toHaveBeenLastCalledWith(740,180,60,50);
+  expect(ctx.fillRect).toHaveBeenLastCalledWith(400,180,400,50);
   expect(ctx.fillText).not.toHaveBeenCalled();
+  timeToCoordinate.mockReturnValue(320);
+  draw();
+  expect(ctx.fillRect).toHaveBeenLastCalledWith(320,180,480,50);
+  expect(ctx.moveTo).toHaveBeenCalledWith(320,125);
   for (const x of [810, null]) {
     timeToCoordinate.mockReturnValue(x);
     ctx.moveTo.mockClear();

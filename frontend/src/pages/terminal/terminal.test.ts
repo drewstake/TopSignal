@@ -94,6 +94,17 @@ describe("Terminal market context", () => {
     expect(summarize([bar("2026-12-16T14:30:00Z",190)],now).open).toBeNull();
     expect(summarize([],now).volume).toBeNull();
   });
+  it("keeps the 5m VWAP badge without changing other session guides", () => {
+    const desk = createDesk({contract_id:id, symbol:"MNQ", timeframe_unit:"minute",
+      timeframe_unit_number:5, lookback_bars:300}, "viewer");
+    desk.session.set(summarize([bar("2026-12-16T14:30:00Z",190)], now));
+    const hook = renderHook(() => useLevels(desk,overview));
+    const lines = desk.lines.get();
+    expect(lines.filter(l => l.badgeOnly).map(l => l.price)).toEqual([190]);
+    expect(lines.find(l => l.id?.startsWith("market:vwap:"))?.badgeOnly).toBe(true);
+    expect(lines.some(l => l.id?.startsWith("market:session:") && l.dashed && !l.badgeOnly)).toBe(true);
+    hook.unmount();
+  });
   it("does not interpret reconnect snapshots as new liquidity or serve stale books", () => {
     vi.useFakeTimers().setSystemTime(now);
     const store = new OrderBookStore(id);

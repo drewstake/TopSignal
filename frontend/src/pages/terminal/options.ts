@@ -206,7 +206,7 @@ export function useLevels(desk: Desk, layout: Layout) {
       const session = desk.session.get();
       const add = (id: string, name: string, price: number, color: string, stamp: number, detail: string, source = "ProjectX · 5m") => {
         lines.push({ id: "market:"+id+":"+name, label: name, price, color, detail: [detail], quoted: stamp/1000,
-          source, muted: false, clockOffset: 0, freshness: "as of ", dashed: true, secondary: true });
+          source, muted: false, clockOffset: 0, freshness: "as of ", badgeOnly: id === "vwap", dashed: true, secondary: true });
       };
       if (session) {
         const stamp = session.stamp;

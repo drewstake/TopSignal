@@ -79,6 +79,7 @@ export const age = (seconds: number) => {
 export interface QqqLine {
   id?: string;
   selected?: boolean;
+  badgeOnly?: boolean;
   width?: number;
   zone?: { low: number; high: number };
   band?: boolean;
@@ -176,8 +177,8 @@ export function layout(lines: QqqLine[], coordinate: (price: number) => number |
 // Price coordinates are obtained on each pane draw. No data series or autoscale
 // contribution, and the canvas never takes pointer capture from chart tools.
 export class QqqOverlay implements ISeriesPrimitive {
-  // Terminal projects current observations into the space after the last bar.
-  // The standalone Bot chart keeps its existing full-width reference levels.
+  // Terminal keeps labels and interaction after the latest bar, even when
+  // the wall shading and live guide extend behind candles and resting depth.
   private readonly currentBar?: () => Time | undefined;
   constructor(currentBar?: () => Time | undefined) { this.currentBar = currentBar; }
   onSelect?: (line: QqqLine) => void;
@@ -207,7 +208,7 @@ export class QqqOverlay implements ISeriesPrimitive {
   private hit = ({point, paneIndex}: MouseEventParams<Time>) => {
     const items = point && !paneIndex && point.x >= this.left && point.x <= this.right ? this.placements : [];
     const item = point && (items.find(p => p.labelY !== null && point.x > (this.labels.get(p.line) ?? this.width) &&
-      Math.abs(point.y-p.labelY) <= 10) ?? items.find(p => Math.abs(point.y-p.y) <= 5) ??
+      Math.abs(point.y-p.labelY) <= 10) ?? items.find(p => !p.line.badgeOnly && Math.abs(point.y-p.y) <= 5) ??
       items.find(p => p.zone && point.y >= p.zone.top && point.y <= p.zone.bottom));
     return item?.line;
   };
@@ -263,8 +264,9 @@ export class QqqOverlay implements ISeriesPrimitive {
         if (x == null || !Number.isFinite(x) || x < 0 || x >= width) return;
         this.left = x;
       }
-      // Both layers require fresh two-sided depth and room after the newest bar.
-      // Leave the price axis, candles and volume pane to the chart library.
+      // Reserve the depth strip for labels and hit testing. Paint the bars
+      // last so extended walls and the price guide don't obscure quantities.
+      let depthArgs: Parameters<typeof drawDepth> | undefined;
       if (this.currentBar && this.depth && width-this.left >= 48 && Date.now()-this.depth.book.timestampMs <= 2000) {
         const {book, colors, tick} = this.depth;
         const depth = projectDepth(book, y, height, v => series.coordinateToPrice?.(v) ?? null);
@@ -281,10 +283,11 @@ export class QqqOverlay implements ISeriesPrimitive {
               if (distance <= nearest) { this.depthHover = bar; nearest = distance; }
             }
           }
-          drawDepth(ctx, depth, colors, width, span, step, this.depthHover);
+          depthArgs = [ctx, depth, colors, width, span, step, this.depthHover];
         }
       }
       const span = this.right-this.left;
+      const guideLeft = Math.min(this.left, width / 2);
       const band = this.lines.filter(l => l.band).map(l => y(l.price));
       if (band.length === 2 && band[0] != null && band[1] != null) {
         ctx.fillStyle = "rgba(115,171,245,.085)";
@@ -298,6 +301,7 @@ export class QqqOverlay implements ISeriesPrimitive {
       this.placements = layout(this.lines, y, height, reserved);
       const painted = new Set<number>();
       for (const {line, y, zone} of [...this.placements].reverse()) {
+        if (line.badgeOnly) continue;
         ctx.beginPath();
         ctx.globalAlpha = line.selected ? 1 : (line.secondary ? .52 : .85) * (line.muted ? .55 : 1);
         ctx.strokeStyle = line.color;
@@ -314,10 +318,10 @@ export class QqqOverlay implements ISeriesPrimitive {
           const alpha = ctx.globalAlpha;
           ctx.fillStyle = line.color;
           ctx.globalAlpha = alpha * (line.selected ? .32 : .12 + .05 * (line.width ?? 1));
-          ctx.fillRect(this.left, zone.top, span, zone.bottom-zone.top);
+          ctx.fillRect(guideLeft, zone.top, width-guideLeft, zone.bottom-zone.top);
           ctx.globalAlpha = alpha;
           ctx.lineWidth = line.selected ? 2 : 1;
-          ctx.strokeRect(this.left, zone.top, span, zone.bottom-zone.top);
+          ctx.strokeRect(guideLeft, zone.top, width-guideLeft, zone.bottom-zone.top);
           continue;
         }
         ctx.moveTo(this.left, y);
@@ -325,19 +329,19 @@ export class QqqOverlay implements ISeriesPrimitive {
         ctx.stroke();
       }
       const live = this.currentBar && levels.find(l => l.id === "terminal-live");
-      if (live) {
-        const at = y(live.price);
-        if (at == null || at < 0 || at > height) return;
+      const at = live ? y(live.price) : null;
+      if (live && at != null && at >= 0 && at <= height) {
         ctx.beginPath();
         ctx.globalAlpha = 1;
         ctx.strokeStyle = live.color;
         ctx.lineWidth = live.lineWidth;
         ctx.setLineDash([4, 4]);
         ctx.lineDashOffset = 0;
-        ctx.moveTo(this.left, at);
-        ctx.lineTo(this.right, at);
+        ctx.moveTo(guideLeft, at);
+        ctx.lineTo(width, at);
         ctx.stroke();
       }
+      if (depthArgs) drawDepth(...depthArgs);
     }),
   };
 
