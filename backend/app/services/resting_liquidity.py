@@ -6,6 +6,7 @@ from math import isfinite
 from .trading_day import trading_day_bounds_utc, trading_day_date
 
 LIVE_LIMIT = 100
+TICK = .25  # MNQ, NQ and MES
 SIDE_LIMIT = 16_384
 
 
@@ -14,7 +15,7 @@ def micros(at: datetime) -> int:
 
 
 def valid_price(price):
-    return type(price) in (int, float) and 0 < price < 1e7 and price * 4 % 1 == 0
+    return type(price) in (int, float) and 0 < price < 1e7 and price % TICK == 0
 
 
 class Side:
@@ -27,7 +28,7 @@ class Side:
         self.levels = {}  # signed price -> immutable (quantity, provider microseconds)
         self.live = 0
         self.best = None
-        self.full = False
+        self.edge_seen = False
         self.incoming = set()
 
     def remove(self, index):
@@ -60,7 +61,10 @@ class Side:
                 self.remove(i)
             self.live += 1
             self.changed(key)
-        self.full |= self.live == LIVE_LIMIT
+        # ProjectX starts with deltas. The window can already span all 100
+        # ticks before quiet interior prices have sent their first update.
+        if not self.edge_seen and self.live > 1:
+            self.edge_seen = self.keys[self.live - 1] - self.keys[0] >= (LIVE_LIMIT - 1) * TICK
 
     def depth(self, price, size, at, *, best=False, prior_missing=False):
         key = self.sign * price
@@ -81,7 +85,7 @@ class Side:
             # ProjectX also sends zero for the outer price displaced by
             # another level. It can arrive just before or after the insertion.
             self.incoming.discard(key)
-            if not best and i == self.live - 1 and self.full:
+            if not best and i == self.live - 1 and i > 0 and self.edge_seen:
                 self.live -= 1
                 self.changed(key)
             elif i < self.live or best:
@@ -137,7 +141,7 @@ class Profile:
         self.bids.best = self.asks.best = None
         for levels in (self.bids, self.asks):
             levels.incoming.clear()
-            levels.full = False
+            levels.edge_seen = False
         self.revision += 1
         for reader in self.readers:
             reader.reset = True

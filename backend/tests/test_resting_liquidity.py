@@ -60,6 +60,40 @@ def test_moving_edge_zero_is_not_a_cancellation_and_reentry_is_authoritative(sid
     assert not p.readers
 
 
+@pytest.mark.parametrize("side,sign,count", [("bid", -1, 89), ("ask", 1, 94)])
+@pytest.mark.parametrize("zero_first", [True, False])
+def test_cold_start_edge_moves_before_every_price_has_reported(side, sign, count, zero_first):
+    p = Profile(MNQ, AT)
+    rows = side + "s"
+    touch = 27668.75 if side == "bid" else 27669.50
+    edge = touch + sign * 99 / 4
+    # The hub sends changes, so quiet interior prices may still be unknown.
+    for i in range(count - 2):
+        observe(p, side, touch + sign * i / 4)
+    observe(p, side, edge - sign / 4, 8)
+    observe(p, side, edge, 21)
+    reader = Changes(p)
+    assert len(reader.take()[rows]) == count
+    if zero_first:
+        observe(p, side, edge, 0, 1)
+    observe(p, side, touch - sign / 4, 5, 2)
+    if not zero_first:
+        observe(p, side, edge, 0, 2)
+    assert (edge, 21, micros(AT)//1000, False) in reader.take()[rows]
+    observe(p, side, touch + sign / 4, 0, 3)
+    assert reader.take()[rows] == [(touch + sign / 4, 0, 0, False)]
+    observe(p, side, edge, 13, 4)
+    assert reader.take()[rows] == [(edge, 13, micros(AT)//1000+4000, True)]
+
+
+def test_outer_zero_in_a_short_book_still_removes_the_level():
+    p = Profile(MNQ, AT)
+    observe(p, "bid", 100)
+    observe(p, "bid", 75.5)
+    observe(p, "bid", 75.5, 0, 1)
+    assert p.bids.keys == [-100]
+
+
 def test_outer_arrival_before_inner_deletion_and_batched_edge_evictions():
     p = Profile(MNQ, AT)
     for i in range(100):

@@ -108,9 +108,10 @@ the current session's saved deliveries. Each full contract ID has its own book.
 The recorder, trading worker, ladder, heatmap and liquidity signals never read
 the chart cache.
 
-The nearest 100 observed levels per side are live. A zero at the moving edge of a
-full side can be a feed eviction. Terminal retains the last size and its original
-provider timestamp as unconfirmed. Interior deletions, holes in renewed coverage
+Up to 100 observed levels per side are live. After a connection starts, the
+observed range can span 100 ticks before every interior price has reported.
+A zero at that moving edge can be a feed eviction. Terminal retains the last
+size and provider timestamp as unconfirmed. Interior deletions, holes in renewed coverage
 and prints strictly through a level remove old observations. A trade at the
 level can be a partial fill. The chart requires fresh two-sided depth and hides
 the overlay during interruptions. After a rebuild, only observed prices regain
