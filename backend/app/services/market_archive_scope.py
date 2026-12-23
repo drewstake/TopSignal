@@ -13,6 +13,25 @@ from .market_archive import enabled, stamp
 
 _lock = Lock()
 _health = {}
+PRIMARY = 'mnq-primary'
+_deliveries = {}
+
+
+def delivery_result(owner, account, seed, contract=None, *, error=None):
+    """Publish only committed deliveries to the worker, without archive I/O on its thread."""
+    key = (str(owner), account, seed)
+    with _lock:
+        previous, _ = _deliveries.get(key, (None, None))
+        _deliveries[key] = (contract or previous, error)
+
+
+def delivery(scope):
+    if scope['id'] != PRIMARY:
+        return scope['contracts'], None
+    key = (scope['owner'], scope['account'], scope['contracts'][0])
+    with _lock:
+        contract, error = _deliveries.get(key, (None, 'delivery_pending'))
+    return ((contract,) if contract else ()), error
 
 
 def collection_enabled():
@@ -55,12 +74,16 @@ def health(owner):
     try:
         scopes = [s for s in configured_scopes() if s['owner'] == str(owner)]
         error = None
+        if scopes and scopes[0]['id'] == PRIMARY:
+            scope = scopes[0]
+            contracts, error = delivery(scope)
+            scopes = [dict(scope, configured_contracts=scope['contracts'], contracts=contracts)]
     except Exception as exc:
         scopes, error = [], type(exc).__name__
     with _lock:
         runtime = dict(_health.get(str(owner), {}))
     age = (datetime.now(timezone.utc)-datetime.fromisoformat(runtime['heartbeat_at'])).total_seconds() if runtime.get('heartbeat_at') else None
     return dict(enabled=collection_enabled(), authorized=bool(scopes), scopes=scopes,
-                running=bool(scopes and age is not None and age < 90 and not runtime.get('error')),
-                error=error or runtime.get('error'), heartbeat_at=runtime.get('heartbeat_at'),
+                running=bool(scopes and age is not None and age < 90 and not error and not runtime.get('error')),
+                error=runtime.get('error') or error, heartbeat_at=runtime.get('heartbeat_at'),
                 scheduling='existing bot-worker lease; independent of BotRun status')

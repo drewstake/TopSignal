@@ -1295,7 +1295,7 @@ class BotWorkerRuntime:
             return self.client_factory(db, user_id=user_id)
 
     def _sync_archive_collection(self) -> None:
-        from .services.market_archive_scope import configured_scopes, heartbeat
+        from .services.market_archive_scope import configured_scopes, delivery, heartbeat
         from .services.market_archive_collector import request_collection
         from .services.market_archive_events import resume
         from .services.market_archive import failure
@@ -1319,7 +1319,8 @@ class BotWorkerRuntime:
                         valid.append(scope)
                 self._archive_scopes = valid
             for scope in self._archive_scopes:
-                heartbeat(scope['owner'], contracts=scope['contracts'])
+                contracts, error = delivery(scope)
+                heartbeat(scope['owner'], contracts=contracts, error=error)
                 resume(scope['owner'])
                 for contract in scope['contracts']:
                     request_collection(scope['owner'], scope['account'], 'scope:'+scope['id'], contract,
@@ -1333,6 +1334,7 @@ class BotWorkerRuntime:
 
     def _sync_account_streams(self, run_ids: list[int]) -> None:
         from .services.market_archive import enabled as archive_enabled
+        from .services.market_archive_scope import delivery
         with self.session_factory() as db:
             rows = (
                 db.query(BotRun, BotConfig)
@@ -1346,7 +1348,8 @@ class BotWorkerRuntime:
             if archive_enabled():
                 archive_owners = {str(run.user_id) for run, _config in rows}
                 for scope in self._archive_scopes:
-                    archive_contracts[(scope['owner'], scope['account'])] = set(scope['contracts'])
+                    contracts, _ = delivery(scope)
+                    archive_contracts[(scope['owner'], scope['account'])] = set(contracts)
             desired = {
                 (str(run.user_id), int(run.account_id))
                 for run, config in rows

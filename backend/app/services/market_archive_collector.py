@@ -14,6 +14,7 @@ import sqlite3
 from .market_archive import (Archive, MINUTE, apply_day, canonical, enabled, failure, get_state,
                              native_bar, plan_day, put_bars, refresh_day, revision_marker,
                              set_state, stamp, stream_key)
+from .market_archive_scope import PRIMARY, delivery_result
 from .trading_day import trading_day_bounds_utc, trading_day_date
 
 # This background thread is not an execution caller: like the quote consumer it
@@ -51,24 +52,61 @@ def _collect_safe(owner, account, config, contract, client, allowed):
         collect(owner, account, config, contract, client, allowed=allowed)
     except Exception as exc:
         failure(owner, 'collection', exc)
+        if config == 'scope:'+PRIMARY:
+            delivery_result(owner, account, contract, error=type(exc).__name__)
+        if not allowed():
+            return
         try:
             with Archive(owner, write_timeout=WRITE_TIMEOUT).transaction() as db:
+                if config == 'scope:'+PRIMARY:
+                    contract = get_state(db, 'config-contract:'+config, contract)
                 previous = get_state(db, 'collection:'+contract, {})
                 set_state(db, 'collection:'+contract, {**previous, 'error_type': type(exc).__name__, 'failed_at': stamp(datetime.now(timezone.utc))})
         except Exception:
             pass
 
 
+def _primary_delivery(archive, config, seed, client, allowed):
+    """Resolve the primary scope on the fetch thread, outside the SQLite writer lock."""
+    from .topbot_rollover import active_delivery, next_delivery
+    previous = None
+    if archive.path.exists():
+        with archive.reader() as db:
+            previous = get_state(db, 'config-contract:'+config)
+    current = previous or seed
+    candidate = active_delivery(client)
+    if not candidate:
+        raise ValueError('Unverified active MNQ delivery')
+    if candidate != current:
+        if candidate != next_delivery(current):
+            raise ValueError('Unexpected MNQ delivery transition')
+        if not allowed():
+            return previous, None
+        if active_delivery(client) != candidate:
+            raise ValueError('Active MNQ delivery changed during verification')
+    return previous, candidate
+
+
 def collect(owner, account, config, contract, client, *, now=None, root=None, allowed=lambda: True):
     if not allowed():
         return 0
+    archive = Archive(owner, root, write_timeout=WRITE_TIMEOUT)
+    primary = config == 'scope:'+PRIMARY
+    seed = contract
+    if primary:
+        previous, contract = _primary_delivery(archive, config, seed, client, allowed)
+        if not contract or not allowed():
+            return 0
     now = now or datetime.now(timezone.utc)
     # Give delayed delivery two minutes; overlap discovers subsequent corrections.
     cutoff = now.replace(second=0, microsecond=0) - 2*MINUTE
-    archive = Archive(owner, root, write_timeout=WRITE_TIMEOUT)
     stream = stream_key(contract)
     with archive.transaction() as db:
         prior_contract = get_state(db, 'config-contract:'+str(config))
+        if primary:
+            if prior_contract != previous or not allowed():
+                raise RuntimeError('Archive delivery or lease changed during verification')
+            prior_contract = prior_contract or seed
         if prior_contract and prior_contract != contract:
             event = dict(kind='contract_roll', contract=contract, previous_contract=prior_contract,
                          config=config, received_at=stamp(now), policy='separate_delivery_streams; no splicing')
@@ -86,6 +124,8 @@ def collect(owner, account, config, contract, client, *, now=None, root=None, al
             if row['missing'] and row.get('attempts', 0) < 3 and (not row.get('retry_at') or row['retry_at'] <= stamp(now)):
                 retry = (day, row)
                 break
+    if primary and allowed():
+        delivery_result(owner, account, seed, contract)
     # One recent overlap plus one chronological catch-up OR old-gap recovery.
     windows = [(max(cursor - 20*MINUTE, cutoff - 20*MINUTE), cutoff, 'recent')]
     if cursor < cutoff - 20*MINUTE:

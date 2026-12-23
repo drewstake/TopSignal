@@ -1,5 +1,28 @@
 # TopBot local market archive
 
+## Primary MNQ rollover
+
+The independent `mnq-primary` scope uses its configured delivery as a starting
+point. Each scheduled fetch checks the owner's ProjectX active MNQ contract
+with `live=False`. The result must be unique and match the MNQ symbol, tick
+size, tick value and quarterly delivery format. A move to the immediate next
+quarter requires two agreeing reads. The durable delivery survives restarts.
+Ambiguous, backward, changed or skipped deliveries stop that fetch and report
+an error. The last confirmed quote subscription can continue. Other scope IDs
+remain pinned to their configured contract.
+
+The fetch thread commits the roll event and delivery together. The worker
+uses that delivery for the archive quote subscription. History, recovery and
+derived candles keep separate keys per delivery. A new contract starts with
+the existing seven-day lookback, one daily catch-up window per minute plus
+the recent overlap. The process depends on the existing worker lease and
+validated account ownership. It never changes bot settings or places orders.
+
+Check `active_contract`, `collection` and `coverage` for the current delivery.
+The status report keeps prior delivery checks in `other_collection` and
+`other_coverage`. An empty expired contract stays in the historical record.
+Never copy bars between contracts or fill missing minutes with synthetic data.
+
 ## October 29 local reliability patch — not deployed
 
 Optional quotes now have a dedicated background consumer and an independent
@@ -69,7 +92,7 @@ or promote a model. `TOPSIGNAL_MARKET_ARCHIVE_ENABLED=true` enables decision
 recording. Independent collection additionally requires
 `TOPSIGNAL_MARKET_COLLECTION_ENABLED=true` and `TOPSIGNAL_MARKET_COLLECTION_SCOPES`,
 a JSON array of explicit `{id, owner, account, contracts}` scopes. Initially the
-single scope is `mnq-primary`, the existing credential owner/account, and delivery
+single scope was `mnq-primary`, the existing credential owner/account, and delivery
 `CON.F.US.MNQ.Z26`. Each owner has one account and one MNQ delivery contract.
 Account ownership is rechecked against the existing account store; credentials
 come only from the existing user-scoped ProjectX client factory. Invalid scopes
@@ -82,8 +105,8 @@ reused hub. No second trading worker is started. Turning off the independent
 collection flag removes archive-only subscriptions, but does not disable ordinary
 live-account subscriptions or exact decision recording. The collection scope
 cannot arm runs or authorize an order. A stable scope ID with a changed delivery
-contract records an explicit roll and keeps separate histories; it never rolls
-automatically. Verify provider entitlement for the chosen account/contract.
+contract records an explicit roll and keeps separate histories. See the primary
+scope policy above. Verify provider entitlement for the chosen account/contract.
 
 ## Files and evidence
 
@@ -142,7 +165,7 @@ bucket has three hours). Every derived bar carries its minute-input IDs and is
 marked `derived_1m`; it never substitutes for provider-native decision candles.
 No delivery contracts or subscription environments are spliced. A configuration
 delivery change records a roll event and starts a separate stream; existing
-TopBot run-disarm rules still govern trading. The collector does not choose rolls.
+TopBot run-disarm rules still govern trading. Archive rolls affect collection only.
 
 Coverage distinguishes scheduled closed minutes, observed minutes, unexpected
 minutes and missing expected ranges. Empty provider responses are not closures.

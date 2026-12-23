@@ -617,7 +617,7 @@ def status(owner, *, root=None, days=7):
         ancestor = ancestor.parent
     usage = shutil.disk_usage(ancestor)
     result.update(disk_free_bytes=usage.free, disk_total_bytes=usage.total)
-    from .market_archive_scope import health as collection_health
+    from .market_archive_scope import PRIMARY, health as collection_health
     from .market_archive_events import health as event_health
     from .market_archive_decisions import health as decision_health
     result['decision_writer'] = decision_health()
@@ -630,7 +630,22 @@ def status(owner, *, root=None, days=7):
     with archive.reader() as db:
         result['last_write'] = get_state(db, 'last_write')
         result['collection'] = {k: json.loads(v) for k, v in db.execute('SELECT key,value FROM state WHERE key LIKE ?', ('collection:%',))}
-        result['coverage'] = [json.loads(r[0]) for r in db.execute('SELECT payload FROM coverage ORDER BY day DESC LIMIT ?', (min(30, max(1, days)),))]
+        limit = min(30, max(1, days))
+        primary = get_state(db, 'config-contract:scope:'+PRIMARY)
+        scopes = result['collector']['scopes']
+        if primary and (not scopes or scopes[0]['id'] == PRIMARY):
+            # Don't add an expired delivery's empty minutes to the current session.
+            stream = stream_key(primary)
+            result['active_contract'] = primary
+            result['other_collection'] = {k: v for k, v in result['collection'].items() if k != 'collection:'+primary}
+            result['collection'] = {k: v for k, v in result['collection'].items() if k == 'collection:'+primary}
+            result['coverage'] = [json.loads(r[0]) for r in db.execute(
+                'SELECT payload FROM coverage WHERE stream=? ORDER BY day DESC LIMIT ?', (stream, limit))]
+            result['other_coverage'] = [json.loads(r[0]) for r in db.execute(
+                'SELECT payload FROM coverage WHERE stream<>? ORDER BY day DESC LIMIT ?', (stream, limit))]
+        else:
+            result['coverage'] = [json.loads(r[0]) for r in db.execute(
+                'SELECT payload FROM coverage ORDER BY day DESC LIMIT ?', (limit,))]
         result['counts'] = {table: db.execute('SELECT count(*) FROM '+table).fetchone()[0] for table in ('bars', 'decisions', 'decision_commits', 'events', 'revisions')}
         result['unconfirmed_decisions'] = result['counts']['decisions'] - result['counts']['decision_commits']
         result['broker_recovery'] = {k: json.loads(v) for k, v in db.execute('SELECT key,value FROM state WHERE key LIKE ? OR key LIKE ?', ('broker:%', 'broker_error:%'))}
