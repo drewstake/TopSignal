@@ -37,7 +37,9 @@ interface OptionFlow {
 }
 export interface Model {
   status:"live"|"stale"|"closed"|"unavailable"; quoted?:number|null; contracts?:number;
-  spot?:number|null; spot_source?:"cash"|"parity"|null; basis?:number|null;
+  sources?:{public:number; webull:number};
+  spot?:number|null; spot_source?:"cash"|"parity"|null; spot_at?:number|null;
+  basis?:number|null; basis_at?:number|null;
   expires?:number|null; basis_expires?:number|null;
   walls?:Wall[]; flip?:MappedLevel|null; net?:number|null; net_change?:number|null;
   oi_peaks?:{side:Side; strike:number; oi:number}[];
@@ -66,6 +68,11 @@ export interface Health {
   stream:string; storage:string; dropped:number; gaps:number; saved:number; premium:boolean;
   heartbeat?:number; failed?:number; omitted?:number; absent?:string[]; cuts?:number; rejected?:number;
   connections?:{qqq:ConnectionHealth; basket:ConnectionHealth};
+  public_index?:{
+    state:string; requests:number; errors:number; throttles:number; yielded:number; dropped:number;
+    cash:Record<string,number>;
+    chains:Record<string,{listed:number; visited:number; at:number; rows:number}>;
+  };
   workers?:Record<string,string>;
   endpoints:Record<string,{rpm:number; target:number; limit:number; errors:number; throttles:number; retry:number; status:string; last_ok?:number}>;
 }
@@ -92,6 +99,9 @@ function ndxLines(model:Model, clockOffset:number, overlaps:boolean):QqqLine[] {
   const lines:QqqLine[] = [];
   if (model.status !== "live" || !model.quoted || model.basis == null || !Number.isFinite(model.basis)) return lines;
   const estimate = model.spot_source === "parity";
+  const providers = model.sources?.public ? (model.sources.webull ? "Public + Webull" : "Public") : "Webull";
+  const reference = estimate ? "Same-day options parity estimate" :
+    model.spot_source === "cash" ? "Public NDX cash" : "Index quote";
   function add(level:MappedLevel, side:Side|"flip", detail:string) {
     const {strike, price} = level;
     if (price == null || !Number.isFinite(price) || price <= 0 || !(strike > 0)) return;
@@ -101,9 +111,9 @@ function ndxLines(model:Model, clockOffset:number, overlaps:boolean):QqqLine[] {
       id:"ndx:"+side+":"+strike, price, quoted:model.quoted!, clockOffset,
       label:(estimate ? "NDX est. " : "NDX ")+type+(overlap ? " ◆" : ""),
       color:overlap ? "#efbf69" : side === "C" ? "#ff9997" : side === "P" ? "#62dac6" : "#be94ff",
-      source:"Webull options", freshness:"Latest quote ", dashed:true, secondary:false, muted:false,
+      source:providers+" options", freshness:"Latest quote ", dashed:true, secondary:false, muted:false,
       detail:["NDX "+px(strike)+" · MNQ basis "+signed(model.basis!)+" pts",
-        estimate ? "Index estimated from same-day options parity" : "Synchronized index and futures quotes",
+        reference+" paired with MNQ"+(model.basis_at ? " · "+etClock.format(model.basis_at*1000)+" ET" : ""),
         detail, ...(overlap ? ["Within 5 pts of "+overlap] : [])],
     });
   }
@@ -139,14 +149,25 @@ export function contextView(feed:ContextFeed, contract:string, start:number, ove
     if (active) {
       deadline = Math.min(deadline,expires);
       const live = {...model,flow};
+      // Index quotes can age out before the chain or a verified MNQ basis.
+      if ((symbol === "NDX" || symbol === "SPX") && model.spot != null && model.spot_at !== undefined) {
+        if (model.spot_at && model.spot_at <= server && model.spot_at+4 > now) {
+          deadline = Math.min(deadline,model.spot_at+4);
+        } else {
+          live.spot = live.net = live.net_change = live.flip = null;
+          live.walls = model.walls?.map(w => ({...w,exposure:null}));
+          live.expirations = model.expirations?.map(x => ({...x,net:null}));
+          live.concentrations = model.concentrations?.map(c => ({...c,exposure:null}));
+        }
+      }
       if (symbol === "NDX") {
         if (model.basis_expires && model.basis_expires > now) {
           deadline = Math.min(deadline,model.basis_expires);
-          lines.push(...ndxLines(model,clockOffset,overlaps));
+          lines.push(...ndxLines(live,clockOffset,overlaps));
         } else {
           live.basis = null;
-          live.walls = model.walls?.map(w => ({...w,price:null,overlap:[]}));
-          if (model.flip) live.flip = {...model.flip,price:null,overlap:[]};
+          live.walls = live.walls?.map(w => ({...w,price:null,overlap:[]}));
+          if (live.flip) live.flip = {...live.flip,price:null,overlap:[]};
         }
       }
       options[symbol] = live;
@@ -156,7 +177,7 @@ export function contextView(feed:ContextFeed, contract:string, start:number, ove
   }
   const comparison = feed.options?.comparison;
   if (comparison) options.comparison = {
-    spx:options.SPX?.status === "live" ? comparison.spx : null,
+    spx:options.SPX?.status === "live" && options.SPX.spot != null ? comparison.spx : null,
     spy:options.SPY?.status === "live" ? comparison.spy : null,
     vix:options.VIX?.status === "live" ? comparison.vix : null,
   };

@@ -12,7 +12,7 @@ import pytest
 from app.nasdaq_gex_routes import terminal_context
 from app.services import context_feed, webull_context as study, webull_tape as tape
 from app.services.probabilistic_shadow import scope_hash
-from app.services.qqq_levels import TRADING_TZ, Quote
+from app.services.qqq_levels import TRADING_TZ, Option, Quote
 from tools import context_report
 
 OWNER = scope_hash("viewer")
@@ -137,6 +137,52 @@ def test_archive_and_authenticated_read_are_independent_of_user_activity(tmp_pat
     finally:
         pool.shutdown()
         archive.close()
+
+
+def test_public_receipts_cash_mapping_and_webull_tape_are_recorded_separately(tmp_path, monkeypatch):
+    at = NOW-8*3600
+    day = datetime.fromtimestamp(at, TRADING_TZ).date()
+    monkeypatch.setattr(study, "time", SimpleNamespace(time=lambda: at+.2))
+    monkeypatch.setattr(study, "recorder", lambda *_a, **_k: (CONTRACT, Quote(26100, at, at), 26099.75, 26100.25))
+    monkeypatch.setattr(study, "FLOOR", 0)
+    folder = tmp_path/study.STORE/OWNER
+    folder.mkdir(parents=True)
+    receipt = tmp_path/"depth-recordings-v1"/"recording-health.json"
+    receipt.parent.mkdir()
+    receipt.write_text(json.dumps(dict(owner_hash=OWNER)))
+    archive = study.Archive(folder)
+    inbox = context_feed.Inbox(OWNER)
+    scanner = study.Scanner(Event(), tmp_path, tmp_path/"unused", inbox)
+    feed = study.IndexFeed(OWNER)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        observer = study.Observer(tmp_path, tmp_path/"status", scanner, archive, pool, feed)
+        try:
+            for _ in range(3):
+                at += 5
+                rows = {f"NDXP{day:%y%m%d}{side}{strike*1000:08d}":
+                        Option(side, day, strike, 10, .01, .22, at, bid=1, ask=2, bid_at=at, ask_at=at)
+                        for strike in (25995, 26000, 26005) for side in "CP"}
+                feed.cash = {"NDX": Quote(26000, at, at+.1), "SPX": Quote(6000, at-4, at)}
+                feed.pending.put_nowait(("NDX", day, at+.1, rows))
+                frame = observer.sample()
+                assert frame["public_chains"] == [("NDX", day.isoformat(), at+.1, 6)]
+                assert frame["inputs"] == [] and list(frame["index_cash"]) == ["NDX"]
+                assert frame["index_cash"]["NDX"]["at"] == at
+                assert not frame["options"]["NDX"]["flow"]
+            model = frame["options"]["NDX"]
+            assert model["sources"] == {"public": 6, "webull": 0}
+            assert model["spot_source"] == "cash" and model["basis"] == 100
+            assert model["walls"][0]["price"] == model["walls"][0]["strike"]+100
+            assert archive.db.execute("SELECT count(*) FROM prints").fetchone()[0] == 0
+            assert archive.saved == 3
+            at += 5
+            assert not observer.sample()["index_cash"]
+            saved = list(context_report.frames(tmp_path, at-25, at+1))
+            assert saved[-2]["options"]["NDX"] == model
+            assert saved[-2]["public_chains"][0][-1] == 6
+            assert all(code not in json.dumps(saved) for code in rows)
+        finally:
+            archive.close()
 
 
 def test_slow_native_read_never_blocks_recorder_or_crosses_deliveries(tmp_path, monkeypatch):

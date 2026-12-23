@@ -10,18 +10,21 @@ const clock = (at?:number|null) => at ? etClock.format(at*1000) : "—";
 const bp = (value?:number|null) => value == null ? "—" : signed(value)+" bp";
 const points = (value?:number|null) => value == null ? "—" : signed(value*100)+" pp";
 const basis = (model?:Model) => model?.basis == null ? "No MNQ basis" : "MNQ "+signed(model.basis)+" pts";
-const spot = (model?:Model) => model?.spot_source === "parity" ? "Parity est." : "Index";
+const spot = (model:Model) => model.spot_source === "parity" ? "Parity est." : model.spot_source === "cash" ? "Public cash" : "Index";
 const ivHint = "Median implied volatility of fresh option quotes. Change is the median one-minute difference on matched contracts, in percentage points.";
 const comparisonHint = "One-minute direction versus MNQ. SPX may use a same-expiry options parity estimate. VIX uses inverse matched option IV.";
 const gammaHint = "Modeled USD delta notional per 1% move. Assumes long calls and short puts. Daily open interest does not reveal dealer positions.";
 const perPointHint = "Signed gamma × OI × 100, per point. Uses matched call and put contracts and requires no index price.";
+const vixHint = "VIX gamma proxy per point by expiry. Matched calls minus puts, weighted by gamma × open interest × 100.";
+const sourcesHint = "Fresh contracts by source. Each contract counts once across both feeds.";
 const units = (value?:number|null) => value == null ? "—" : count(Math.round(value));
-const flowHint = "Gross sampled option premium in the last 60 seconds. Trades can be spread legs. Calls and puts alone do not identify sentiment.";
+const flowHint = "Gross option premium from Webull trade prints sampled over 60 seconds. Trades can be spread legs. Calls and puts alone do not identify sentiment.";
 const eventHint = "Sampled MNQ midpoint beyond the prior five-minute range. A reclaim returns at least one tick inside within 30 seconds. Holds compare each equity with its own range.";
 const sweepHint = "A majority held their own high or low with full coverage. No prediction of a reversal.";
 const vwapHint = "Provider VWAP when available, otherwise the past minute of sampled executions with volume and turnover.";
 
 const headings = Object.keys(contextSections) as ContextSection[];
+const indices = ["NDX","SPX","VIX"];
 const pages = ["Overview","Stocks","Sweeps","Positioning","Flow","Health"] as const;
 type Page = typeof pages[number];
 type Root = typeof symbols[number];
@@ -71,6 +74,7 @@ function EventSummary({event:e}:{event?:Sweep|null}) {
 function GammaSummary({model:m}:{model?:Model}) {
   if (m?.status !== "live") return <span>Options {m?.status ?? "unavailable"}</span>;
   const mapped = m.basis != null;
+  const scale = mapped ? (m.spot_source === "cash" ? "Public cash" : "MNQ scale") : "Index strikes";
   return <>
     <strong>{m.spot_source === "parity" && mapped ? "Est. · " : ""}{basis(m)}</strong>
     {m.walls?.map(w => <span key={w.side}>
@@ -78,7 +82,7 @@ function GammaSummary({model:m}:{model?:Model}) {
       {!!w.overlap?.length && <b className="tm-warn"> ◆ {w.overlap.join(" + ")}</b>}
     </span>)}
     <span>Flip · {px(mapped ? m.flip?.price : m.flip?.strike)}</span>
-    <span>{mapped ? "MNQ scale" : "Index strikes"} · {clock(m.quoted)}</span>
+    <span>{scale} · {clock(mapped ? m.basis_at ?? m.quoted : m.quoted)}</span>
   </>;
 }
 
@@ -103,15 +107,15 @@ function Summary({view,layout,open}:{view:ContextView; layout:Layout; open:(page
     {block("gamma","Positioning",gammaHint+" Parity estimates use same-day options. ◆ denotes overlap within five futures points.",<GammaSummary model={o?.NDX}/>,"NDX")}
     {block("confirmation","Positioning",comparisonHint,<>
       {(["SPX","SPY"] as const).map(s => <span key={s}>
-        <strong>{s}{o?.[s]?.spot_source === "parity" && " est."} · {o?.comparison?.[s === "SPX" ? "spx" : "spy"] ?? (o?.[s]?.status === "live" ? "—" : o?.[s]?.status ?? "unavailable")}</strong>
+        <strong>{s}{o?.[s]?.spot_source === "parity" && o[s]?.spot != null && " est."} · {o?.comparison?.[s === "SPX" ? "spx" : "spy"] ?? (o?.[s]?.status === "live" ? "—" : o?.[s]?.status ?? "unavailable")}</strong>
         <span>{reaction(o?.[s]) ?? (o?.[s]?.status === "live" ? "No reaction" : null)}</span>
       </span>)}
     </>,"SPX")}
-    {block("volatility","Positioning",ivHint+" "+comparisonHint,vix?.status === "live" ? <>
+    {block("volatility","Positioning",ivHint+" "+comparisonHint+" "+vixHint,vix?.status === "live" ? <>
       <strong>IV {pct(vix.iv)}</strong>
       <span>Δ {points(vix.iv_change)} · 1m</span>
       <span>vs MNQ · {o?.comparison?.vix ?? "—"}</span>
-      <span>Options IV only</span>
+      <span>{vix.expirations?.some(x => x.gamma_oi != null) ? "γ proxy by expiry" : "Options IV only"}</span>
     </> : <span>Options {vix?.status ?? "unavailable"}</span>,"VIX")}
     {block("premium","Flow",flowHint,flow.length ? <>
       <strong>{money(flow.reduce((sum,f) => sum+f.calls+f.puts,0))} · 1m</strong>
@@ -180,13 +184,16 @@ function EventReview({event:e}:{event?:Sweep|null}) {
 function Positioning({models,symbol,choose}:{models?:Models; symbol:Root; choose:(next:Root)=>void}) {
   const m = models?.[symbol];
   const live = m?.status === "live";
+  const index = indices.includes(symbol);
   return <>
     <div className="tm-row">
       <div className="tm-segment">{symbols.map(s => <button key={s} aria-pressed={symbol === s} onClick={() => choose(s)}>{s}</button>)}</div>
       {!live ? <span>{symbol} options {m?.status ?? "unavailable"}</span> : <>
-        <span>{m.contracts} series{symbol !== "VIX" && m.paired != null && " · "+m.paired+" paired"} · latest {clock(m.quoted)} ET</span>
-        {m.spot != null && <span>{["NDX","SPX"].includes(symbol) ? spot(m) : "Spot"} {px(m.spot)}</span>}
-        {symbol === "NDX" && <span>{basis(m)}</span>}
+        <span>{count(m.contracts)} series{m.paired != null && " · "+count(m.paired)+" paired"} · latest {clock(m.quoted)} ET</span>
+        {index && m.sources && <span title={sourcesHint}>Public {count(m.sources.public)} · Webull {count(m.sources.webull)}</span>}
+        {m.spot != null && symbol !== "VIX" && <span>{index ? spot(m) : "Spot"} {px(m.spot)}
+          {index && m.spot_at ? " · "+clock(m.spot_at)+" ET" : ""}</span>}
+        {symbol === "NDX" && <span>{basis(m)}{m.basis != null && m.spot == null && " · "+spot(m)+" "+clock(m.basis_at)+" ET"}</span>}
         <span title={ivHint}>IV {pct(m.iv)} · Δ {points(m.iv_change)}</span>
         {reaction(m) && <strong>{reaction(m)} · {clock(m.reaction?.at)}</strong>}
       </>}
@@ -214,14 +221,15 @@ function Positioning({models,symbol,choose}:{models?:Models; symbol:Root; choose
         {!!m.concentrations?.length && <span title={perPointHint}>Concentrations · {m.concentrations.map(c => c.strike+" ("+units(c.gamma_oi)+")").join(" · ")}</span>}
       </div>
       <table><thead><tr><th>Expiry</th><th>DTE</th><th>Call OI</th><th>Put OI</th>
-        {symbol !== "VIX" && <><th title={perPointHint}>Net γ / pt</th><th title={gammaHint}>Net GEX</th></>}</tr></thead>
+        {symbol === "VIX" ? <th title={vixHint}>γ proxy / pt</th> :
+          <><th title={perPointHint}>Net γ / pt</th><th title={gammaHint}>Net GEX</th></>}</tr></thead>
         <tbody>{m.expirations?.map(x => <tr key={x.day}>
           <td>{x.day}</td><td>{x.dte}</td><td>{count(x.calls)}</td><td>{count(x.puts)}</td>
-          {symbol !== "VIX" && <><td>{units(x.gamma_oi)}</td><td>{money(x.net)}</td></>}
+          <td>{units(x.gamma_oi)}</td>{symbol !== "VIX" && <td>{money(x.net)}</td>}
         </tr>)}</tbody></table>
-      <p>{symbol === "VIX" ? "VIX options only. Index and futures prices are excluded." : gammaHint+" Wall shifts compare strikes one minute apart."}
+      <p>{symbol === "VIX" ? vixHint+" Index and futures prices are excluded." : gammaHint+" Wall shifts compare strikes one minute apart."}
         {symbol === "NDX" && " Arrows use the matching MNQ delivery. ◆ marks overlap with QQQ or NQ within five points."}
-        {m.spot_source === "parity" && " Index estimated from same-expiry options parity."}</p>
+        {symbol !== "VIX" && m.spot_source === "parity" && (m.spot != null || m.basis != null) && " Index estimated from same-expiry options parity."}</p>
     </>}
   </>;
 }
@@ -273,9 +281,35 @@ function Connection({name,feed,http=false}:{name:string; feed:ConnectionHealth; 
   </tr>;
 }
 
-function Provider({health:h}:{health?:Health}) {
+function PublicIndex({feed}:{feed:NonNullable<Health["public_index"]>}) {
+  return <>
+    <div className="tm-row">
+      <strong>Public · {feed.state}</strong>
+      <span>{count(feed.requests)} requests · {count(feed.errors)} errors · {count(feed.throttles)} throttles</span>
+      <span title="Index polling yields to the primary ETF collectors">{count(feed.yielded)} yielded · {count(feed.dropped)} dropped</span>
+    </div>
+    <table aria-label="Public index coverage"><thead><tr>
+      <th>Index</th><th title="Provider timestamp of the last cash quote">Cash · ET</th>
+      <th title="Distinct expirations fetched this session out of those listed. Fresh series counts appear in Positioning.">Visited / listed</th>
+      <th title="Host receipt of the latest chain">Last chain · ET</th>
+      <th title="Accepted contracts in that response">Latest rows</th>
+    </tr></thead><tbody>
+      {indices.map(symbol => {
+        const chain = feed.chains?.[symbol];
+        return <tr key={symbol}>
+          <td><b>{symbol}</b></td><td>{clock(feed.cash?.[symbol])}</td>
+          <td>{chain ? count(chain.visited)+" / "+count(chain.listed) : "—"}</td>
+          <td>{clock(chain?.at)}</td><td>{count(chain?.rows)}</td>
+        </tr>;
+      })}
+    </tbody></table>
+  </>;
+}
+
+function Provider({health:h,active}:{health?:Health; active:boolean}) {
   if (!h) return <div className="tm-empty">No provider telemetry</div>;
   return <>
+    {!active && <div className="tm-row"><strong className="tm-warn">Last reported health · context unavailable</strong></div>}
     <div className="tm-row"><strong>Webull{h.connections && h.premium && " · Dedicated QQQ stream"}</strong>
       <span>Stream · {h.stream}</span>{!h.connections && <span>Heartbeat · {clock(h.heartbeat)} ET</span>}
       <span>Recorder · {h.storage}</span><span>{count(h.saved)} saved · {count(h.failed)} failed</span>
@@ -302,6 +336,7 @@ function Provider({health:h}:{health?:Health}) {
       <tbody>{Object.entries(h.endpoints).map(([name,e]) => <tr key={name}><td>{name.replaceAll("_"," ")}</td><td>{e.status}</td>
         <td>{clock(e.last_ok)}</td><td>{count(e.rpm)}</td><td>{count(e.target)}</td><td>{count(e.limit)}</td><td>{count(e.errors)}</td><td>{count(e.throttles)}</td><td>{count(e.retry)}</td>
       </tr>)}</tbody></table>
+    {h.public_index && <PublicIndex feed={h.public_index}/>}
   </>;
 }
 
@@ -314,9 +349,13 @@ export function ContextPanel(props:Props) {
   return <div className="tm-column tm-context">
     <div className="tm-row">
       <div className="tm-segment">{pages.map(name => <button key={name} aria-pressed={name === page} onClick={() => open(name)}>{name}</button>)}</div>
-      <button title="View Webull connection and recorder health" onClick={() => open("Health")}>
+      <button title="View provider and recorder health" onClick={() => open("Health")}>
         <i className={"tm-dot "+(active && h?.storage === "recording" && h.stream === "subscribed" ? "tm-up" : "tm-warn")}/>
         Webull · {active ? h?.stream ?? "active" : status}
+        {active && h?.public_index && <>
+          <i className={"tm-dot "+(h.public_index.state === "polling" ? "tm-up" : "tm-warn")}/>
+          Public · {h.public_index.state}
+        </>}
       </button>
       {at && <span>As of {clock(at)} ET</span>}
       {active && p && <span>Equities · {p.session}</span>}
@@ -324,7 +363,7 @@ export function ContextPanel(props:Props) {
       <Controls {...props}/>
     </div>
     <div className="tm-scroll" key={page}>
-      {page === "Health" ? <Provider health={h}/> : !active ? <div className="tm-empty">
+      {page === "Health" ? <Provider health={h} active={active}/> : !active ? <div className="tm-empty">
         {status === "Connecting" ? "Connecting to the recorder…" : "No fresh context for this delivery. Retrying automatically."}
       </div> : page === "Overview" ? <Summary view={view} layout={props.layout} open={(next,s) => { if (s) choose(s); open(next); }}/> :
         page === "Stocks" ? <Stocks p={p}/> : page === "Sweeps" ? <EventReview event={p?.event}/> :

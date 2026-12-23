@@ -1,4 +1,4 @@
-"""Bounded point-in-time estimates from sampled Webull options. No trading callbacks.
+"""Bounded point-in-time estimates from Webull and Public options. No trading callbacks.
 
 The observer owns one instance and supplies already authorized, standard 100x series.
 Clocks are epoch seconds outside Webull's millisecond messages. See docs/context-options.md.
@@ -19,14 +19,20 @@ from .wall_reaction import reaction
 
 
 SYMBOLS = ("NDX", "SPX", "SPY", "VIX", "QQQ")
+INDEXES = ("NDX", "SPX", "VIX")
 OSI = re.compile(r"(NDXP?|SPXW?|VIXW?|SPY|QQQ)([0-9]{6})([CP])([0-9]{8})")
 AGE = 30
+# A large rolling chain will almost always have a quote about to expire.
+# Leave enough time for a frame to reach the UI without extending any quote.
+INDEX_AGE = AGE-4
+MAX_PUBLIC_CONTRACTS = 32_768
+BASIS_HOLD_SECONDS = 12
 FLOW_SECONDS = 60
 LARGE_PREMIUM = 100_000
 MAX_PRINT_KEYS = 32_768
 
 
-@lru_cache(maxsize=4096)
+@lru_cache(maxsize=65_536)
 def parse_code(code):
     match = OSI.fullmatch(code) if isinstance(code, str) else None
     if not match or not int(match[4]):
@@ -103,9 +109,12 @@ def _parity(symbol, rows, day, now):
         c, p = pair["C"], pair["P"]
         low, high = strike+c.bid-p.ask, strike+c.ask-p.bid
         price = (low+high)/2
-        if (abs(c.quoted-p.quoted) <= 1 and high-low <= 2*tolerance
+        oldest = min(c.quoted, p.quoted)
+        newest = max(c.bid_at or c.quoted, c.ask_at or c.quoted,
+                     p.bid_at or p.quoted, p.ask_at or p.quoted)
+        if (newest-oldest <= 1 and high-low <= 2*tolerance
                 and abs(price-strike) <= .005*strike):
-            estimates.append((price, min(c.quoted, p.quoted), max(c.quoted, p.quoted)))
+            estimates.append((price, oldest, newest))
     if estimates:
         newest = max(x[2] for x in estimates)
         aligned = [(price, at) for price, at, _ in estimates if newest-at <= 1.5]
@@ -116,14 +125,22 @@ def _parity(symbol, rows, day, now):
 
 class _Basis:
     def __init__(self):
-        self.key = self.source = self.verified = None
+        self.key = self.source = self.verified = self.cash_at = None
         self.pairs = deque(maxlen=7)
+
+    def recent_cash(self, contract, day, now):
+        # Don't discard a developing cash basis during a single missed poll.
+        # A hold is still limited by the original synchronized observation.
+        return (self.key == (contract, day) and self.cash_at is not None
+                and 0 <= now-self.cash_at < BASIS_HOLD_SECONDS)
 
     def update(self, contract, future, index, newest, source, day, now):
         key = (contract, day)
         if key != self.key or (source and self.source != source):
-            self.key, self.source, self.verified = key, source, None
+            self.key, self.source, self.verified, self.cash_at = key, source, None, None
             self.pairs.clear()
+        if source == "cash":
+            self.cash_at = index.at
         opened, close = session(day)
         close -= EQUITY_CLOSE_LEAD
         if (not future or not opened <= future.at <= now < close
@@ -132,7 +149,7 @@ class _Basis:
         # Recorder marks arrive about every five seconds. Never recalculate on
         # an asynchronous pair or advance its expiry without a new validation.
         if not index or max(newest, future.at)-min(index.at, future.at) > 1.5:
-            if self.verified and 0 <= now-self.verified[1] < 12:
+            if self.verified and 0 <= now-self.verified[1] < BASIS_HOLD_SECONDS:
                 return self.verified
             return None
         self.verified = None
@@ -207,24 +224,39 @@ def _positions(symbol, current, prior, today, basis, comparisons):
             info["iv_change"] = median(shifts)
     oi = {s: Counter() for s in "CP"}
     days = defaultdict(lambda: defaultdict(int))
+    public = 0
     for r in rows.values():
+        public += r.source == "public"
         daily = days[r.day]
         if r.oi is not None:
             oi[r.side][r.strike] += r.oi
             daily[r.side] += r.oi
+    info["sources"] = dict(public=public, webull=len(rows)-public)
     for side, counts in oi.items():
         if counts and max(counts.values()):
             k, count = counts.most_common(1)[0]
             info["oi_peaks"].append(dict(side=side, strike=k, oi=count))
-    valid = {} if symbol == "VIX" else _eligible(rows)
+    valid = _eligible(rows)
     info["paired"] = len(valid)
+    vix_strikes = defaultdict(set)
     for r in valid.values():
-        days[r.day]["signed"] += (1 if r.side == "C" else -1)*r.gamma*r.oi*MULTIPLIER
+        weight = r.gamma*r.oi*MULTIPLIER
+        days[r.day]["signed"] += weight if r.side == "C" else -weight
+        if symbol == "VIX" and weight:
+            vix_strikes[r.day].add(r.strike)
+            days[r.day]["weight_"+r.side] += weight
     for day, counts in sorted(days.items()):
+        if symbol == "VIX" and (len(vix_strikes[day]) < 3 or
+                                not counts["weight_C"] or not counts["weight_P"]):
+            counts.pop("signed", None)
         net = counts["signed"]*scale if scale and "signed" in counts else None
         info["expirations"].append(dict(day=day.isoformat(), dte=(day-today).days,
                                         calls=counts.get("C"), puts=counts.get("P"), net=net,
                                         gamma_oi=counts.get("signed")))
+    if symbol == "VIX":
+        # Different expirations reference different forwards. Never pool them,
+        # scale by the cash index, or infer a futures level from these weights.
+        return info
     totals = _rank(valid)
     if not totals:
         return info
@@ -343,6 +375,10 @@ class _Series:
     """One underlying's point-in-time inputs. Drop old rows in memory only."""
     def __init__(self):
         self.quotes = defaultdict(lambda: deque(maxlen=32))
+        # Only Webull quote history may classify Webull executions. The Public
+        # chain needs one immutable observation per code; samples retain past
+        # selections by reference for matched 60-second comparisons.
+        self.public = {}
         self.executions = {}
         self.overflow_until = 0
         self.samples = deque(maxlen=160)
@@ -419,16 +455,30 @@ class _Series:
                     by_strike=[dict(strike=k, premium=v) for k, v in strikes.most_common()],
                     by_expiry=[dict(day=d.isoformat(), premium=v) for d, v in days.most_common()])
 
-    def current(self, now, window):
+    def current(self, now, window, max_age):
         rows = {}
         for code, history in list(self.quotes.items()):
             if now-history[-1][0] > 90:
                 del self.quotes[code]
                 continue
             r = next((r for at, r in reversed(history) if at <= now), None)
-            if (r and window and window[1] <= r.quoted <= now and now-r.quoted < AGE
+            if (r and window and window[1] <= r.quoted <= now and now-r.quoted < max_age
                     and _active(code[:-15], r.day, window[0], now)):
                 rows[code] = r
+        expired = []
+        for code, (seen, r) in self.public.items():
+            if now-seen > 90:
+                expired.append(code)
+            if (not window or seen > now or r.quoted < window[1] or now-r.quoted >= max_age
+                    or not _active(code[:-15], r.day, window[0], now)):
+                continue
+            # Public rows always contain both gamma and OI. Prefer a complete
+            # row, then the newest quote, retaining Webull on an exact tie.
+            w = rows.get(code)
+            if not w or w.gamma is None or w.oi is None or w.quoted < r.quoted:
+                rows[code] = r
+        for code in expired:
+            del self.public[code]
         return rows
 
 
@@ -458,6 +508,44 @@ class ContextOptions:
                 continue
         return added
 
+    def public_chain(self, symbol, rows, received_s):
+        """Accept parsed index rows only, independently of the Webull tape."""
+        if symbol not in INDEXES or not isinstance(rows, dict):
+            return 0
+        today = datetime.fromtimestamp(received_s, TRADING_TZ).date()
+        hours = session(today)
+        if not hours or not hours[0] <= received_s < hours[1]:
+            return 0
+        chain = self.series[symbol].public
+        added = 0
+        for code, row in rows.items():
+            try:
+                root, day, side, strike = parse_code(code)
+                if (root[:3] != symbol or not isinstance(row, Option)
+                        or (row.day, row.side, row.strike, row.source) != (day, side, strike, "public")
+                        or not session(day) or not _active(root, day, today, received_s)
+                        or not 0 < row.bid <= row.ask <= 1e5
+                        or row.quoted != min(row.bid_at, row.ask_at) or row.quoted < hours[0]
+                        or not row.quoted <= row.ask_at <= received_s
+                        or not row.quoted <= row.bid_at <= received_s
+                        or not 0 <= received_s-row.quoted < INDEX_AGE
+                        or not 0 <= row.gamma <= 10 or isinstance(row.gamma, bool)
+                        or row.oi is None or size(row.oi) != row.oi
+                        or (row.iv is not None and optional(row.iv, 6) != row.iv)
+                        or (row.volume is not None and size(row.volume) != row.volume)):
+                    continue
+                previous = chain.get(code)
+                if previous:
+                    if received_s < previous[0] or row.quoted < previous[1].quoted:
+                        continue
+                elif len(chain) >= MAX_PUBLIC_CONTRACTS:
+                    continue
+                chain[code] = (received_s, row)
+                added += 1
+            except (TypeError, ValueError, OverflowError):
+                continue
+        return added
+
     def prints(self, code, raw_rows, received_s):
         """Accept only zero-delay, exact-code tick result lists as verified by the caller."""
         root = parse_code(code)[0]
@@ -471,7 +559,7 @@ class ContextOptions:
             future = None
         for symbol, series in self.series.items():
             window = option_window(symbol, now)
-            rows = series.current(now, window)
+            rows = series.current(now, window, INDEX_AGE if symbol in INDEXES else AGE)
             flow = series.flow(now, window)
             if not window:
                 series.samples.clear()
@@ -483,14 +571,17 @@ class ContextOptions:
                 direct = spots.get(symbol)
                 if _fresh(direct, now) and direct.at >= opened:
                     spot, newest, source = direct, direct.at, "cash"
-            if not spot and symbol in ("NDX", "SPX") and (estimate := _parity(symbol, rows, day, now)):
+            if (not spot and symbol in ("NDX", "SPX")
+                    and not (symbol == "NDX" and self.basis.recent_cash(contract, day, now))
+                    and (estimate := _parity(symbol, rows, day, now))):
                 spot, newest = estimate
                 source = "parity"
             if symbol == "NDX":
                 validated = self.basis.update(contract, future, spot, newest, source, day, now)
                 if validated:
                     basis, basis_at = validated
-                    basis_expires = min(basis_at+12, future.at+7, session(day)[1]-EQUITY_CLOSE_LEAD)
+                    basis_expires = min(basis_at+BASIS_HOLD_SECONDS, future.at+7,
+                                        session(day)[1]-EQUITY_CLOSE_LEAD)
                     source = self.basis.source
             samples = series.samples
             while samples and (samples[0].at < now-65 or samples[0].window != window):
@@ -510,7 +601,7 @@ class ContextOptions:
                 result["comparison"][symbol.lower()] = _comparison(current, prior, iv)
             overflow = now < series.overflow_until
             if not rows:
-                result[symbol] = dict(status="stale" if series.quotes else "unavailable", flow=flow,
+                result[symbol] = dict(status="stale" if series.quotes or series.public else "unavailable", flow=flow,
                                       flow_overflow=overflow)
                 continue
             quoted = max(r.quoted for r in rows.values())
@@ -518,7 +609,8 @@ class ContextOptions:
                 closed = min(closed, session(day)[1]-EQUITY_CLOSE_LEAD)
             result[symbol] = dict(status="live", quoted=quoted, contracts=len(rows), **info,
                                   expires=min(closed, min(r.quoted for r in rows.values())+AGE),
-                                  spot=spot.price if spot else None, flow_overflow=overflow,
+                                  spot=spot.price if spot else None, spot_at=spot.at if spot else None,
+                                  flow_overflow=overflow,
                                   spot_source=source, basis=basis, basis_at=basis_at, basis_expires=basis_expires,
                                   reaction=(_index_reaction(samples, now) if symbol == "SPX" else
                                             _reaction(samples, now) if spot else None), flow=flow)

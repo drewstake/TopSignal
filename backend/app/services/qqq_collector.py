@@ -250,6 +250,7 @@ class Collector:
         self.archiving = None
         self.problem = "QQQ feeds unavailable"
         self.public_retry = 0.
+        self.next_public_cycle = 0.
         self.spot_source = "public"
         self.chain_warning = False
         self.storage_warning = False
@@ -770,6 +771,7 @@ class Collector:
                 await asyncio.sleep(5)
                 continue
             start, retry = time.monotonic(), 0
+            self.next_public_cycle = 0.  # Optional index polling yields for the entire sweep.
             adjustment = self.phase_adjustment = 0.
             try:
                 self.attempts += 1
@@ -810,6 +812,7 @@ class Collector:
             delay = INTERVAL + adjustment - (time.monotonic()-start)
             if failures:
                 delay = max(delay, retry, min(120, 5*2**min(failures-1, 5)))
+            self.next_public_cycle = time.monotonic()+max(.1, delay)
             await asyncio.sleep(max(.1, delay))
 
 

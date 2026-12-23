@@ -1,4 +1,4 @@
-# Webull market context
+# Webull and Public market context
 
 Use **Terminal → Context** or press **8** while viewing MNQ or NQ. Overview
 shows the basket, most recent break or reclaim, options positioning,
@@ -126,6 +126,33 @@ freshness filter excludes stale basket data before those measurements. Confirm a
 archive commits on both paths. Host configuration follows the separate
 reviewed procedure.
 
+## Public index collection
+
+The production observer shares the existing owner's Public session with
+the QQQ and SPY studies. It never opens a new session or requests a Webull
+socket. Index work waits through QQQ's primary and broad sweeps and reserves
+300 ms before the next QQQ cycle or eligible SPY request. A busy Public
+pacer skips the attempt. All routes retain the existing 150 ms account
+spacing. Index work allows at most 120 starts per rolling minute and yields
+at 360 total account starts in that period. These are local budgets.
+The account still honors a provider throttle. After one, optional index
+reads wait at least two minutes and respect any longer provider delay.
+
+During the regular options session, refresh each active calendar every
+five minutes. Request a combined cash quote when due during equity hours.
+Prioritize the nearest NDX, SPX and VIX expiries after seven, nine and
+twelve seconds respectively. Rotate through other active dates, oldest
+attempt first. Actual intervals depend on ETF work and response times.
+Public stops at the regular options close, including short sessions.
+Webull retains its existing extended-hours windows and all print collection.
+
+**Health** reports index request, error, throttle, yield and queue drop
+counts. Yields include checks that found the ETF collectors busy. The
+last Public cash and chain timestamps describe valid cash observations
+and successful chain receipts. A visited date may have no usable rows.
+Compare active source counts, paired contracts and wall timestamps in
+**Positioning**. Check QQQ's own archive and SPY wall cadence separately.
+
 ## Recording and operations
 
 The production API lifespan runs the observer even with no connected
@@ -142,7 +169,13 @@ Under `TOPSIGNAL_DATABENTO_CACHE_DIR/webull-context-v1/<owner-hash>/`,
 `status.json` records progress approximately every five seconds.
 `context.sqlite3` uses WAL and full synchronous commits. Frames hold
 compressed, normalized observations at roughly one-second intervals, plus
-non-QQQ option inputs when received. The separate prints table preserves
+non-QQQ Webull option inputs when received. Public frames add fresh cash
+marks with both clocks, accepted contract counts by chain receipt, source
+counts and the modeled results. Full Public index responses stay out of the
+archive. Exact per-contract Public replay requires separate evidence. In
+memory the observer retains at most 32,768 current Public series per index,
+a short comparison history and a separate queue of at most 12 responses.
+The separate prints table preserves
 first-observed recent executions for sampled non-QQQ contracts. Existing
 QQQ archives remain independent. No raw response, credential, PostgreSQL
 migration or cloud copy is involved.
@@ -153,6 +186,8 @@ per frame including indexes and page slack on 22 active days, smaller
 weekend rows and 100,000–500,000 new 100-byte prints per active day, budget
 approximately 6–14 GiB per month under ordinary sampling. Allow another
 0.85 GiB per 30 days for 350 extra compressed bytes of telemetry per frame.
+For Public index summaries, budget an additional 0.5–1 GiB per 22 regular
+sessions at 1–2 KiB extra per second. Recheck actual growth after rollout.
 At 14 full 1,200-print and ten full 200-print windows per minute with no
 overlap, 390 regular minutes could add 699 MiB at 100 bytes per print.
 Extended sessions and any higher route limits add to this. Actual compressed

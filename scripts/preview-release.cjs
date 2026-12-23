@@ -79,21 +79,27 @@ function contextFeed(status) {
     expirations:[{day,dte:0,calls:1500,puts:1400,net:29000000}],
     flow:{at:now-1,calls:155000,puts:13000,buy:0,sell:0,unknown:168000,large:1,repeated:0,near_wall:0,contracts:64,
       by_strike:[{strike:26125,premium:155000}],by_expiry:[{day,premium:168000}]}};
+  const index = {...model,sources:{public:62,webull:28},paired:78};
+  const cash = {spot_source:"cash",spot_at:now-.5};
   return {status:status === "live" ? "active" : "stale", server_time:now,at:now-.2, contract:id,
     participation:{session:"regular",covered:8,total:8,momentum:2.5,mnq_momentum:-3,up:6,down:1,flat:1,
       above_vwap:5,vwap_count:8,divergent:6,qqq:stock("QQQ",2),
       stocks:["NVDA","AAPL","MSFT","AMZN","GOOGL","META","AVGO","TSLA"].map(stock),
       event:{at:now-18,break_at:now-23,kind:"reclaim",side:"low",level:26131,extreme:26129.75,held:7,observed:8,
         qqq_held:true,divergent:true,absorption:false,before:{...moment,at:now-38,up:5,down:3},during:moment,after:{...moment,at:now-3,up:7}}},
-    options:{NDX:{...model,spot_source:"parity",spot:26113,basis:30,basis_expires:now+3.5,net:29000000,
+    options:{NDX:{...index,...cash,spot:26113,basis:30,basis_at:now-.5,basis_expires:now+3.5,net:29000000,
         walls:[{strike:26125,price:26155,side:"C",gamma_oi:52,exposure:350000000,oi:1100,overlap:["QQQ"]},
           {strike:26100,price:26130,side:"P",gamma_oi:32,exposure:212000000,oi:900,overlap:[]}],
         flip:{strike:26110,price:26140,overlap:[]}},
-      SPX:{...model,flow:null,reaction:{side:"C",direction:"reject",strike:7300,at:now-3}},
+      SPX:{...index,...cash,spot:7298,flow:null,reaction:{side:"C",direction:"reject",strike:7300,at:now-3}},
       SPY:{...model,flow:null},QQQ:{...model,flow:{...model.flow,by_strike:[{strike:630,premium:168000}]}},
-      VIX:{...model,flow:null,iv:.61,iv_change:-.008},
+      VIX:{...index,flow:null,iv:.61,iv_change:-.008,expirations:[{day,dte:0,calls:8500,puts:9120,net:null,gamma_oi:-1642}]},
       comparison:{spx:"confirms",spy:"confirms",vix:"diverges"}},
     health:{stream:"subscribed",storage:"recording",premium:true,dropped:0,saved:811,gaps:1,
+      public_index:{state:"polling",requests:420,errors:0,throttles:0,yielded:4,dropped:0,
+        cash:{NDX:now-.5,SPX:now-.5},chains:{
+          NDX:{visited:29,listed:29,at:now-1,rows:320},SPX:{visited:43,listed:54,at:now-2,rows:560},
+          VIX:{visited:9,listed:9,at:now-3,rows:90}}},
       heartbeat:now-2,failed:0,rejected:0,cuts:0,omitted:2,workers:{listings:"ok",options:"ok",equities:"ok"},
       connections:{
         qqq:{state:"subscribed",since:now-900,heartbeat:now-2,quote:now-.4,tick:now-.6,dropped:0,failures:0,rejected:0,
@@ -354,7 +360,7 @@ async function preview() {
     await page.getByRole("tab", {name:"Context",exact:true}).click();
     const contextPanel = page.locator(".tm-context");
     await contextPanel.getByText("Breadth divergence",{exact:true}).waitFor();
-    const ndx = page.locator(".tm-level").filter({hasText:"NDX est. Call"});
+    const ndx = page.locator(".tm-level").filter({hasText:"NDX Call"});
     const event = page.locator(".tm-level").filter({hasText:"Low reclaim"});
     const overlays = async () => {
       await page.getByRole("button",{name:"Context visibility"}).click();
@@ -383,6 +389,22 @@ async function preview() {
         await contextPanel.getByRole("table",{name:"Webull endpoints"}).waitFor();
       }
       await capture("context-"+section.toLowerCase());
+      if (section === "Positioning") {
+        await contextPanel.getByText("Public 62 · Webull 28").waitFor();
+        await contextPanel.getByText(/Public cash 26,113/).waitFor();
+        await contextPanel.getByRole("button",{name:"SPX",exact:true}).click();
+        await contextPanel.getByText(/Public cash 7,298/).waitFor();
+        await contextPanel.getByRole("button",{name:"VIX",exact:true}).click();
+        await contextPanel.getByText("-1,642",{exact:true}).waitFor();
+        assert.equal(await contextPanel.getByText("Net GEX").count(),0);
+        await capture("context-vix");
+      }
+      if (section === "Health") {
+        const coverage = contextPanel.getByRole("table",{name:"Public index coverage"});
+        assert.equal(await coverage.locator("tbody tr").count(),3);
+        await coverage.scrollIntoViewIfNeeded();
+        await capture("context-public");
+      }
     }
     status = "stale";
     await ndx.waitFor({state:"detached"});

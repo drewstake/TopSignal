@@ -18,6 +18,7 @@ from .context_participation import Participation, equity_session
 from .context_scanner import Scanner
 from .nasdaq_gex_store import DailyWalls, MARK_TTL, store_path
 from .probabilistic_shadow import cache_root
+from .public_indices import IndexFeed
 from .qqq_collector import collector, recorder
 from .qqq_levels import CONTRACT, Quote, TRADING_TZ, number
 from .webull_tape import PURPOSE, Latency, owner_hash, report
@@ -265,10 +266,11 @@ class NativeComparison:
 
 
 class Observer:
-    def __init__(self, root, status, scanner, archive, pool):
+    def __init__(self, root, status, scanner, archive, pool, indices=None):
         self.root, self.status, self.scanner, self.archive = root, status, scanner, archive
         self.inbox = scanner.inbox
         self.owner = self.inbox.owner
+        self.indices = indices or IndexFeed(self.owner)
         self.equities = Equities()
         self.options = ContextOptions()
         self.participation = Participation()
@@ -320,6 +322,10 @@ class Observer:
             self.participation = Participation()
         self.connection = connection
         inputs, prints = self.drain()
+        chains = []
+        for symbol, day, received, rows in self.indices.drain():
+            count = self.options.public_chain(symbol, rows, received)
+            chains.append((symbol, day.isoformat(), received, count))
         book = future = None
         try:
             contract, future, bid, ask = recorder(self.status, self.root, self.owner, include_book=True)
@@ -338,11 +344,14 @@ class Observer:
         self.missing = missing
         spots = {k: Quote(v["price"], v["at"], v["received"]) for k, v in equities.items()
                  if k in ("SPY", "QQQ")}
+        cash = {s: q for s, q in self.indices.cash.items() if q.at <= q.received <= now < q.at+4}
+        spots.update(cash)
         qqq, native = self.comparisons(now)
         options = self.options.view(now, spots=spots, contract=self.contract, future=future,
                                     qqq_levels=qqq, nq_levels=native)
         participation = self.participation.update(now, book, equities, options)
         frame = dict(at=time.time(), sampled=now, contract=self.contract, future=book,
+                     index_cash={s: vars(q) for s, q in cash.items()}, public_chains=chains,
                      participation=participation, equities=equities, options=options, inputs=inputs,
                      qqq_levels=qqq, nq_levels=native, gaps=self.gaps, dropped=self.inbox.dropped,
                      cuts=self.scanner.rotation.cuts, omitted=self.scanner.rotation.missing,
@@ -380,6 +389,7 @@ class Observer:
         rotation = self.scanner.rotation
         cuts = rotation.cuts+self.scanner.stock_tick_cuts
         return dict(stream=state, heartbeat=stream.get("heartbeat"), storage=self.archive.status,
+                    public_index=self.indices.status,
                     connections=feeds, premium=stream["state"] == "subscribed" and feeds["basket"]["state"] == "polling",
                     expanded=rotation.expanded, beyond_200=rotation.beyond_200,
                     stock_expanded=self.scanner.stock_expanded, stock_beyond_200=self.scanner.stock_beyond_200,
@@ -390,11 +400,11 @@ class Observer:
                     omitted=rotation.missing, workers=self.scanner.states.copy(), failures=dict(self.scanner.errors))
 
 
-def observe(stop, root, status, scanner, pool):
+def observe(stop, root, status, scanner, pool, indices):
     global latest
     folder = root/STORE/scanner.inbox.owner
     archive = Archive(folder)
-    observer = Observer(root, status, scanner, archive, pool)
+    observer = Observer(root, status, scanner, archive, pool, indices)
     receipt = 0
     try:
         while not stop.is_set():
@@ -445,13 +455,17 @@ async def supervise():
     scanner = Scanner(stop, root, path, context_feed.Inbox(owner))
     context_feed.active = scanner.inbox
     loop = asyncio.get_running_loop()
-    with ThreadPoolExecutor(max_workers=6, thread_name_prefix="webull-context") as pool:
+    indices = IndexFeed(owner)
+    with ThreadPoolExecutor(max_workers=7, thread_name_prefix="webull-context") as pool:
         tasks = [loop.run_in_executor(pool, scanner.run, role)
                  for role in ("listings", "options", "equities", "stock_trades")]
-        worker = asyncio.gather(loop.run_in_executor(pool, observe, stop, root, status, scanner, pool), *tasks)
+        index_task = asyncio.create_task(indices.run(collector, stop, pool), name="public-indices")
+        worker = asyncio.gather(loop.run_in_executor(pool, observe, stop, root, status, scanner, pool, indices), *tasks)
         try:
             await asyncio.shield(worker)
         finally:
             context_feed.active = None
             stop.set()
+            index_task.cancel()
+            await asyncio.gather(index_task, return_exceptions=True)
             await worker

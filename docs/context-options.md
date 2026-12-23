@@ -1,4 +1,4 @@
-# Reading sampled Webull options in Terminal
+# Reading Webull and Public options in Terminal
 
 Use **Terminal → Context → Positioning** to select NDX, QQQ, SPX, SPY or VIX.
 **Flow** shows the last minute of observed premium. **Customize** controls the
@@ -16,6 +16,24 @@ The QQQ portion reuses the current recorder's Webull observations. The dedicated
 continue separately. In particular, the Context tab's smaller QQQ sample can
 differ from the full QQQ study. The overlap check uses the full model's eligible
 publication.
+
+During regular hours, Public supplies [index cash quotes](https://public.com/api/docs/resources/market-data/get-quotes)
+and [chains](https://public.com/api/docs/resources/market-data/get-option-chain) for NDX, SPX and VIX.
+Request all strikes for each active [listed date](https://public.com/api/docs/resources/market-data/get-option-expirations)
+in rotation. A listing can omit roots. The December 23 check returned NDXP
+and SPXW for those two indices, so Webull's AM coverage still matters.
+**Health** shows the number of dates visited and the last response's valid
+rows, which can be zero even on a successful visit. **Positioning** counts
+the contracts currently selected from each provider. A complete pass does
+not imply simultaneous fresh quotes at every strike.
+
+Within an index, match contracts by standard root, expiration, right and
+strike. Keep one whole row per contract, preferring a row with gamma and OI,
+then the newer quote. Webull wins a tie. Public must supply a positive,
+uncrossed two-sided market and a timestamp for each side. The older side
+sets its age. Select index quotes under 26 seconds old, leaving four seconds
+for delivery inside the 30-second expiry. An option trade cannot refresh a
+quote. Only Webull executions and Webull quote history enter trade classification.
 
 Treat every value as a **sample**. The scanner prioritizes nearby pairs and
 rotates through wings and additional expirations. A contract that has no recent
@@ -48,7 +66,7 @@ an afternoon timestamp.
 ## Positioning and changes
 
 The dealer convention assumes long calls and short puts. For each strike,
-sum Webull gamma × OI × 100 separately by side. The call and put walls are
+sum provider gamma × OI × 100 separately by side. The call and put walls are
 the largest respective sums in the fresh sample. Use only matched call and
 put pairs sharing root, expiry and strike with reported gamma and OI.
 Require at least three distinct paired strikes and nonzero exposure on each
@@ -76,7 +94,13 @@ settlement prices and changing volatility can all move the actual exposure.
 
 ## NDX mapping and independent comparisons
 
-An eligible cash quote takes priority. Without one, use
+NDX and SPX use Public's direct INDEX last price during cash hours. Verify
+the instrument, trading date, price scale, receipt and provider clocks. A
+price expires four seconds after its provider timestamp. A missed NDX poll
+keeps the cash basis history for up to 12 seconds from the last cash quote.
+That wait never extends a mapped level's own deadline. A held cash basis can
+still map strikes when dollar GEX and the flip have expired. After the cash
+window lapses, the separately labeled estimate can qualify again using
 [put-call parity](https://www.optionseducation.org/advancedconcepts/put-call-parity)
 on actual NDXP or SPXW pairs expiring that trading day. The median of strike
 plus call midpoint minus put midpoint approximates a near-expiry forward under
@@ -123,8 +147,13 @@ rule with a three-second maximum gap. For SPX, require three distinct sampled
 references from one source at the same wall with no more than 15 seconds
 between observations. Sparse snapshots can miss reactions entirely.
 
-VIX context uses **options only**. It reports sampled OI, volume, premium and
-option IV. It makes no claim about live VIX index or VIX futures prices.
+VIX positioning uses **options only**. For each expiry, subtract put gamma ×
+OI × 100 from the corresponding call sum. Show this per-point proxy only
+with at least three matched strikes carrying weight and positive total
+weight on both sides. Treat each maturity separately because its forward
+can differ. VIX cash timestamps are diagnostic only. There is no pooled
+VIX wall, dollar conversion, implied futures price or MNQ projection.
+VIX also reports sampled OI, volume, premium and option IV.
 Displayed IV is the median reported IV in the fresh sample. IV change is the
 median of changes for at least two matched series over the sampled minute.
 Positive and negative changes indicate expansion and contraction in those

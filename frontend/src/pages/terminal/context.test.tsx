@@ -36,6 +36,8 @@ describe("Terminal market context",() => {
     const view = read(feed);
     expect(view.lines.map(l => l.price)).toEqual([26037,26042,26047]);
     expect(view.lines[0].label).toBe("NDX est. Put ◆");
+    expect(view.lines[0].source).toBe("Webull options");
+    expect(view.lines[0].detail.join(" ")).toContain("parity estimate");
     expect(view.lines[0].detail.join(" ")).toContain("Within 5 pts of NQ");
     expect(contextView(feed,id,now,false).lines[0].label).toBe("NDX est. Put");
     expect(view.options?.VIX?.iv).toBeUndefined();
@@ -51,6 +53,55 @@ describe("Terminal market context",() => {
     expect(read({...feed,at:now-10}).participation).toBeUndefined();
     expect(read({...feed,status:"stale"}).lines).toEqual([]);
     expect(contextView(feed,id,now-9,true).status).toBe("Stale");
+  });
+
+  it("distinguishes option sources from cash and expires the index separately from a held MNQ basis",() => {
+    const cash:Model = {...ndx,sources:{public:80,webull:38},spot_source:"cash",spot_at:now-3,
+      basis_at:now-3,basis_expires:now+3,net:40000,net_gamma_oi:370,
+      expirations:[{day:"2026-12-16",dte:0,calls:380,puts:590,net:40000,gamma_oi:370}]};
+    const read = () => contextView({...feed,options:{...feed.options,NDX:cash,SPX:cash}},id,now,true);
+    const view = read();
+    expect(view.lines[0]).toMatchObject({source:"Public + Webull options",label:"NDX Put ◆"});
+    expect(view.lines[0].detail.join(" ")).toContain("Public NDX cash paired with MNQ · 10:00:57 ET");
+    expect(view.expires).toBe(now+1);
+    const single = (webull:number) => contextView({...feed,options:{NDX:{...cash,sources:{public:118-webull,webull}}}},id,now,true);
+    expect(single(0).lines[0].source).toBe("Public options");
+    expect(single(118).lines[0].source).toBe("Webull options");
+    expect(single(118).lines[0].detail.join(" ")).toContain("Public NDX cash");
+    const desk = makeDesk();
+    desk.context.set(view);
+    const {getByRole,getByText,queryByText} = render(<ContextPanel desk={desk} layout={layout} change={vi.fn()}/>);
+    fireEvent.click(getByRole("button",{name:"Positioning"}));
+    expect(getByText("Public 80 · Webull 38")).toBeTruthy();
+    expect(getByText("Public cash 26,020.00 · 10:00:57 ET")).toBeTruthy();
+    vi.advanceTimersByTime(1001);
+    const held = read();
+    expect(held.options?.NDX).toMatchObject({spot:null,net:null,basis:37,flip:null,walls:[{price:26037,exposure:null}],
+      expirations:[{net:null,gamma_oi:370}]});
+    expect(held.options?.comparison?.spx).toBeNull();
+    expect(held.lines.map(l => l.price)).toEqual([26037,26047]);
+    act(() => desk.context.set(held));
+    expect(queryByText(/Public cash 26,020/)).toBeNull();
+    expect(getByText(/MNQ .*Public cash 10:00:57 ET/)).toBeTruthy();
+    vi.advanceTimersByTime(2000);
+    expect(read().lines.map(l => l.price)).toEqual([26047]);
+    expect(read().options?.NDX?.walls?.[0]).toMatchObject({price:null,exposure:null});
+  });
+
+  it("shows only native VIX gamma by expiry and keeps Webull prints distinct",() => {
+    const desk = makeDesk();
+    const VIX:Model = {...ndx,sources:{public:118,webull:0},iv:.61,
+      expirations:[{day:"2026-12-16",dte:0,calls:812,puts:830,net:null,gamma_oi:-1642},
+        {day:"2026-12-23",dte:7,calls:16,puts:null,net:null,gamma_oi:null}]};
+    desk.context.set(contextView({...feed,options:{VIX}},id,now,true));
+    const {getByRole,getByText,container} = render(<ContextPanel desk={desk} layout={layout} change={vi.fn()}/>);
+    fireEvent.click(getByText("γ proxy by expiry"));
+    expect(getByText("γ proxy / pt").title).toContain("Matched calls minus puts");
+    expect(getByRole("table").textContent).toContain("-1,642");
+    expect(getByRole("table").textContent).toMatch(/16——$/);
+    expect(getByRole("table").parentElement!.textContent).not.toMatch(/Net GEX|\$|26,037|MNQ|Flip|parity/);
+    fireEvent.click(getByRole("button",{name:"Flow"}));
+    expect(container.textContent).toContain("Webull trade prints");
   });
 
   it("drops selected lines at basis expiry and stale snapshots even with a stalled poll",async () => {
@@ -112,6 +163,7 @@ describe("Terminal market context",() => {
     const {getByRole,getByText,queryByRole} = render(<ContextPanel desk={desk} layout={layout} change={vi.fn()}/>);
     fireEvent.click(getByRole("button",{name:"Health"}));
     expect(queryByRole("table",{name:"Webull connections"})).toBeNull();
+    expect(queryByRole("table",{name:"Public index coverage"})).toBeNull();
     expect(getByText("Heartbeat · 10:00:59 ET")).toBeTruthy();
     const connections = {
       qqq:{state:"subscribed",heartbeat:now-12,quote:now-2,tick:now-1,dropped:0,
@@ -132,6 +184,17 @@ describe("Terminal market context",() => {
     expect(getByText("5,025 ms").title).toContain("42 messages, 2 late");
     expect(getByText("20 saved · — failed")).toBeTruthy();
     expect(getByRole("table",{name:"Webull endpoints"}).textContent).toContain("snapshots");
+    const public_index = {state:"backoff",requests:48,errors:2,throttles:1,yielded:4,dropped:0,
+      cash:{NDX:now-2},chains:{NDX:{listed:18,visited:14,at:now-4,rows:92},SPX:{listed:12,visited:1,at:now-1,rows:0}}};
+    const snapshot = {...feed,health:{...health,connections,public_index}};
+    act(() => desk.context.set(contextView(snapshot,id,now,true)));
+    expect(getByText("4 yielded · 0 dropped")).toBeTruthy();
+    expect(cells("NDX")).toEqual(["NDX","10:00:58","14 / 18","10:00:56","92"]);
+    expect(cells("SPX")).toEqual(["SPX","—","1 / 12","10:00:59","0"]);
+    expect(cells("VIX")).toEqual(["VIX","—","—","—","—"]);
+    expect(cells("QQQ")[1]).toBe("subscribed");
+    act(() => desk.context.set(contextView({...snapshot,status:"stale"},id,now,true)));
+    expect(getByText(/Last reported health/)).toBeTruthy();
   });
 
   it("distinguishes sampled events from trading advice and removes data on failure",() => {

@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import date, datetime
 import json
 from math import exp, log, pi, sqrt
@@ -5,7 +6,7 @@ from math import exp, log, pi, sqrt
 import pytest
 
 from app.services.context_options import ContextOptions, option_window, parse_code
-from app.services.qqq_levels import Quote, TRADING_TZ, YEAR
+from app.services.qqq_levels import Option, Quote, TRADING_TZ, YEAR
 
 
 DAY = date(2026, 12, 22)
@@ -37,6 +38,18 @@ def view(model, at=AT, price=26600, **kwargs):
     args = dict(spots={}, future=Quote(price, at), contract=CONTRACT)
     result = model.view(at, **{**args, **kwargs})
     json.dumps(result, allow_nan=False)
+    return result
+
+
+def public(rows):
+    result = {}
+    for raw in rows:
+        code = raw["symbol"]
+        _, day, side, strike = parse_code(code)
+        quoted = raw["quote_time"]/1000
+        result[code] = Option(side, day, strike, raw["open_interest"], float(raw["gamma"]),
+                              float(raw["imp_vol"]), quoted, bid=raw["bid"], ask=raw["ask"],
+                              bid_at=quoted, ask_at=quoted, source="public")
     return result
 
 
@@ -319,3 +332,137 @@ def test_excess_traffic_suppresses_partial_minute_and_recovers(monkeypatch):
     assert not view(model, AT+63)["NDX"]["flow_overflow"]
     model.prints(code, [dict(ticks[0], time=int((AT+64)*1000))], AT+64)
     assert view(model, AT+64)["NDX"]["flow"]["contracts"] == 1
+
+
+def test_public_chain_is_index_only_and_rechecks_contract_and_both_clocks():
+    model = ContextOptions()
+    for symbol in ("QQQ", "SPY"):
+        raw = chain(symbol, center=650, interval=1)
+        model.snapshots(symbol, raw, AT)
+        previous = view(model)[symbol]
+        assert not model.public_chain(symbol, public(raw), AT)
+        assert view(model)[symbol] == previous
+    for root in ("NDX", "SPX", "VIX", "VIXW"):
+        assert not model.public_chain(root[:3], public(chain(root)), AT)  # same-day AM
+    overnight = clock("20:30")
+    extended = chain("SPXW", at=overnight, center=6000, expiry="261223")
+    assert not model.public_chain("SPX", public(extended), overnight)
+    assert model.snapshots("SPX", extended, overnight)
+    code, row = next(iter(public(chain()).items()))
+    assert not model.public_chain("SPX", {code: row}, AT)
+    assert not model.snapshots("NDX", {code: row}, AT)
+    for change in (dict(source="webull"), dict(day=date(2026, 12, 23)), dict(side="P"),
+                   dict(strike=row.strike+5), dict(gamma=None), dict(oi=None),
+                   dict(ask_at=AT+1), dict(bid_at=AT-1), dict(quoted=AT-1),
+                   dict(iv=float("nan")), dict(volume="12")):
+        assert not model.public_chain("NDX", {code: replace(row, **change)}, AT)
+    assert model.public_chain("NDX", {"bad": row, code: row}, AT+1) == 1
+    assert view(model)["NDX"]["status"] != "live"  # not yet received
+    assert view(model, AT+1)["NDX"]["contracts"] == 1
+    assert not model.public_chain("NDX", {code: row}, AT)
+    older = replace(row, quoted=AT-1, bid_at=AT-1)
+    assert not model.public_chain("NDX", {code: older}, AT+2)
+
+
+def test_rollup_selects_a_whole_row_per_code_and_never_counts_both_providers():
+    model = ContextOptions()
+    raw = chain()
+    assert model.public_chain("NDX", public(raw), AT) == 10
+    tick = int((AT+1)*1000)
+    # Tie goes to Webull. A newer incomplete row must not replace, or supply
+    # volume to, a complete Public quote. The third Webull row wins on time.
+    model.snapshots("NDX", [dict(raw[0], open_interest=30),
+                            dict(raw[1], quote_time=tick, gamma=None, volume=9999),
+                            dict(raw[2], quote_time=tick, open_interest=50)], AT+1)
+    value = view(model, AT+1)["NDX"]
+    assert value["sources"] == {"webull": 2, "public": 8}
+    assert value["paired"] == value["contracts"] == 10
+    assert value["expirations"][0]["calls"] == 190 and value["expirations"][0]["puts"] == 130
+    assert value["net_gamma_oi"] == pytest.approx(6)
+    assert all(r["volume"] < 9999 for r in value["unusual"])
+    assert view(model, AT+25)["NDX"]["expires"] == AT+30
+    assert view(model, AT+26)["NDX"]["sources"] == {"webull": 2, "public": 0}
+    model.public_chain("NDX", public(chain(at=AT+61, iv=.29)), AT+61)
+    latest = view(model, AT+61)["NDX"]
+    assert latest["sources"] == {"public": 10, "webull": 0}
+    assert latest["gamma_oi_change"] == pytest.approx(-6)
+    assert latest["iv_change"] == pytest.approx(.04)
+
+
+def test_public_quotes_never_classify_webull_prints():
+    model = ContextOptions()
+    raw = chain()
+    model.snapshots("NDX", [raw[0]], AT)
+    rows = public(chain(at=AT+1, shift=3))
+    model.public_chain("NDX", rows, AT+1)
+    for i in (0, 1):
+        code = raw[i]["symbol"]
+        price = raw[i]["ask"] if i == 0 else rows[code].ask
+        model.prints(code, [dict(time=round((AT+1.2+i*.1)*1000), price=price, volume=1)], AT+2)
+    result = view(model, AT+2)["NDX"]
+    assert result["sources"]["public"] == 10
+    assert result["flow"]["buy"] == raw[0]["ask"]*100
+    assert result["flow"]["unknown"] == rows[raw[1]["symbol"]].ask*100
+
+
+def test_ndx_direct_cash_survives_short_misses_then_parity_must_revalidate():
+    model = ContextOptions()
+    for i in (0, 5, 10):
+        at = AT+i
+        model.public_chain("NDX", public(chain(at=at)), at)
+        result = view(model, at, spots={"NDX": Quote(26502, at)})["NDX"]
+        assert result["spot_at"] == at and result["spot_source"] == "cash"
+        assert result["basis"] == (98 if i == 10 else None)
+        if i < 10:
+            assert view(model, at+1)["NDX"]["spot"] is None
+    assert result["walls"][0]["price"] == 26603
+    model.public_chain("NDX", public(chain(at=at+8)), at+8)
+    held = view(model, at+8, spots={"NDX": Quote(26502, at)})["NDX"]
+    assert held["spot"] is held["spot_at"] is held["net"] is None
+    assert held["basis"] == 98 and held["basis_at"] == at and held["basis_expires"] == at+12
+    for delay in (12, 13, 14):
+        model.public_chain("NDX", public(chain(at=at+delay)), at+delay)
+        result = view(model, at+delay)["NDX"]
+        assert result["spot_source"] == "parity" and result["spot_at"] == at+delay
+        assert result["basis"] == (100 if delay == 14 else None)
+
+
+def test_public_parity_must_synchronize_all_four_quote_sides():
+    model = ContextOptions()
+    rows = {k: replace(r, ask_at=AT+2) for k, r in public(chain("SPXW", center=6000)).items()}
+    assert model.public_chain("SPX", rows, AT+2) == 10
+    assert view(model, AT+2)["SPX"]["spot"] is None
+    result = view(model, AT+2, spots={"SPX": Quote(6002, AT+1)})["SPX"]
+    assert result["spot"] == 6002 and result["spot_at"] == AT+1 and result["spot_source"] == "cash"
+
+
+def test_vix_gamma_is_two_sided_per_expiry_without_cash_scaling_or_projection():
+    model = ContextOptions()
+    full = chain("VIXW", center=20, interval=1, expiry="261230")
+    full[0]["open_interest"] += 50
+    sparse = chain("VIXW", center=20, interval=1, expiry="270106")[:4]
+    one_sided = chain("VIX", center=20, interval=1, expiry="270120")
+    for raw in one_sided[::2]:
+        raw["gamma"] = "0"
+    model.snapshots("VIX", full[::2], AT)
+    assert model.public_chain("VIX", public(full+sparse+one_sided), AT) == 24
+    result = view(model, spots={"VIX": Quote(20, AT)})["VIX"]
+    assert result["sources"] == {"public": 19, "webull": 5}
+    assert result["paired"] == 24
+    assert [x["gamma_oi"] for x in result["expirations"]] == [pytest.approx(5), None, None]
+    assert all(x["net"] is None for x in result["expirations"])
+    assert result["spot"] is result["net"] is result["net_gamma_oi"] is result["flip"] is None
+    assert not result["walls"] and not result["concentrations"] and result["basis"] is None
+
+
+def test_public_storage_is_bounded_and_releases_expired_history(monkeypatch):
+    monkeypatch.setattr("app.services.context_options.MAX_PUBLIC_CONTRACTS", 6)
+    model = ContextOptions()
+    for i in range(100):
+        at = AT+i
+        assert model.public_chain("NDX", public(chain(at=at)), at) == 6
+        assert view(model, at)["NDX"]["contracts"] == 6
+    series = model.series["NDX"]
+    assert not series.quotes and len(series.public) == 6 and len(series.samples) <= 66
+    assert view(model, at+91)["NDX"]["status"] == "unavailable"
+    assert not series.public and not any(s.rows for s in series.samples)

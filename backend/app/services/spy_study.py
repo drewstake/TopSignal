@@ -95,6 +95,7 @@ class Study:
         self.stop = threading.Event()
         self.depth = stock_depth
         self.public = Endpoint(600, 6)
+        self.next_chain = 0.
         self.wall = self.spot = None
         self.samples = ()
 
@@ -160,6 +161,7 @@ class Study:
                 self.wall = None
                 self.stats["chain_errors"] += 1
                 delay = max(10, getattr(exc, "retry", 0))
+            self.next_chain = time.monotonic()+delay
             await asyncio.sleep(delay)
 
     def record(self, root, owner, path):
