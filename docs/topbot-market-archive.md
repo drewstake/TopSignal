@@ -358,10 +358,10 @@ WHERE enabled=1 ORDER BY owner,account`. Keep the identifiers private.
 An enrollment change requires review. Preserve the same protected scratch
 directory, lock, inventory, baseline and checkpoint settings across upgrades.
 
-Only the sender's recorder deferral (exit 75 with an interrupted stream or
-an empty inventory response) enters recovery. The receiver keeps its lock,
-stops bulk work and polls the protected sender with `--probe-recorders`
-every 15 seconds. It requires three consecutive healthy samples from the
+Recorder recovery requires an explicit sender deferral (exit 75 with an
+interrupted stream or an empty inventory response). The receiver keeps
+its lock, stops bulk work and polls the protected sender with
+`--probe-recorders` every 15 seconds. It requires three consecutive healthy samples from the
 same recorder sessions, then the sender checks again at admission. Depth
 status, frames and storage must be healthy. All pinned trade recorders need
 fresh heartbeats, successful writes, recent position snapshots, coverage
@@ -370,11 +370,25 @@ Each retry repeats the normal capacity, overlap, inventory and integrity
 checks. Only an unfinished inventory can be generated again. A database
 snapshot interrupted before sealing must be built again.
 
-The limit is eight recoveries and four cumulative hours of waiting per run.
+To recover transfers from temporary network outages, also enable
+`auto_resume_network` (JSON `true`) on the receiver. Recovery requires an
+existing frozen inventory, an unfinished member and SSH exit 255 with a
+recognized connection reset, timeout, lost connection, broken pipe or
+unreachable network diagnostic. Exit 255 alone is insufficient. The receiver
+pins the inventory, baseline, completed ledger and next file's prefix across
+the wait. Allow 15 seconds before the first probe. Consecutive network
+failures back off up to two minutes between probes. A lost probe resets
+the healthy streak. Every reconnect requires the same three stable checks,
+host key verification, sender admission, idle check and byte validation.
+Inspect failures during initial inventory creation or final publication
+manually. Never recreate a frozen inventory or publish a partial result.
+
+Both types share eight recoveries and four cumulative hours of waiting per run.
 After either limit, inspect the failure before a new manual resume. Stop
 the specific receiver process to cancel a recovery wait. During transfer,
 stopping its SSH child ends the attempt. Verify both ends have exited.
-No separate watchdog or scheduled task restarts a stopped receiver. SSH,
+No separate watchdog or scheduled task restarts a stopped receiver. Unknown
+SSH errors, host key or authentication problems, conflicting transfers,
 protocol, checksum, capacity and restore failures require operator review.
 
 After a successful restore and publication, the receiver pins the verified

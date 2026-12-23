@@ -26,7 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import backup_market_cache as cache
 from backup_io import BackupIO
 from check_market_archive_restore import verify_restored_content, verify_streamed_tree
-from run_market_archive_backup import atomic_json, publish, remote, ssh_options, utc
+from run_market_archive_backup import SSHDisconnected, atomic_json, publish, remote, ssh_options, transient_ssh, utc
 
 MIB = 1024**2
 LIMIT = 250_000_000_000
@@ -44,6 +44,16 @@ class RecorderDeferred(RuntimeError):
 
 class StreamEnded(EOFError):
     """Sender closed stdout while the receiver was waiting for data."""
+
+
+class CutFrame(ValueError):
+    """A bounded frame ended before its newline. Require network evidence to retry."""
+
+
+class NetworkDeferred(RuntimeError):
+    def __init__(self, key):
+        super().__init__('SSH transfer interrupted')
+        self.key = key
 
 
 class SenderDeferred(RuntimeError):
@@ -314,8 +324,26 @@ def read_frame(stream, limit):
     if not raw:
         raise StreamEnded('Missing sender frame')
     if not raw.endswith(b'\n'):
+        if len(raw) < limit:
+            raise CutFrame('Interrupted sender frame')
         raise ValueError('Invalid sender frame')
     return json.loads(raw)
+
+
+def send_control(stream, message, selection=None):
+    try:
+        stream.write(message)
+        if selection:
+            stream.write(selection)
+        stream.flush()
+    except BrokenPipeError as exc:
+        # Closing buffered stdin in Popen.__exit__ would otherwise try to
+        # flush the same failed write again and mask the SSH exit status.
+        try:
+            stream.close()
+        except BrokenPipeError:
+            pass
+        raise StreamEnded('Sender closed the control pipe') from exc
 
 
 def transfer_key(identity, plan_hash, index, name):
@@ -573,6 +601,8 @@ def receive(stream, root, files, plan, budget, ledger=None, *, identity=None, pl
             while remaining:
                 block = stream.read(min(remaining, MIB))
                 if not block:
+                    output.flush()
+                    os.fsync(output.fileno())
                     raise StreamEnded('Incomplete transfer')
                 output.write(block)
                 digest.update(block)
@@ -593,8 +623,7 @@ def receive(stream, root, files, plan, budget, ledger=None, *, identity=None, pl
             ledger.flush()
             if acknowledgements is not None and files[name]['sqlite']:
                 os.fsync(ledger.fileno())
-                acknowledgements.write((key+' '+actual+'\n').encode())
-                acknowledgements.flush()
+                send_control(acknowledgements, (key+' '+actual+'\n').encode())
         seen.add(name.casefold())
         used += size
         if ledger is not None and time.monotonic() >= report:
@@ -826,8 +855,7 @@ def receiver_bytes(root):
     return used
 
 
-def progress(config, identity):
-    """Local read only. Report saved bytes separately from completed members."""
+def local_transfer(config, identity):
     if not re.fullmatch('[0-9a-f]{32}', identity):
         raise ValueError('Invalid snapshot identity')
     root = Path(config['destination']).resolve(strict=True)
@@ -842,6 +870,12 @@ def progress(config, identity):
     plan = [entry for entry in plan if entry[0] not in reused]
     dest = cache.filesystem_path(root/'backups'/identity)
     files = completed(stage/'completed.ndjson', plan, dest)
+    return plan_hash, plan, reused, dest, files
+
+
+def progress(config, identity):
+    """Local read only. Report saved bytes separately from completed members."""
+    plan_hash, plan, reused, dest, files = local_transfer(config, identity)
     done = sum(record['bytes'] for record in files.values())
     partial = 0
     if len(files) < len(plan):
@@ -862,13 +896,42 @@ def ssh_helper(config, arguments):
             config['ssh_host'], '"C:/Program Files/TopSignalPython312/python.exe" -I -B '+helper+' '+arguments]
 
 
+def network_enabled(config):
+    return config.get('auto_resume_network') is True and config.get('auto_resume_recorders') is True
+
+
+def recovery_checkpoint(config, identity, key):
+    """Pin the exact resume inputs across a network wait under the receiver lock."""
+    root = Path(config['destination']).resolve(strict=True)
+    stage = root/'transfers'/identity
+    if (root/'backup-receipts'/(identity+'.json')).exists():
+        raise ValueError('Snapshot already verified')
+    hashes = tuple(cache.checksum(stage/name) for name in
+                   ('inventory.json', 'inventory.sha256', 'base.json', 'completed.ndjson'))
+    if hashes[0] != (stage/'inventory.sha256').read_text():
+        raise ValueError('Invalid frozen inventory')
+    target = cache.filesystem_path(root/'backups'/identity)
+    if key is None:
+        # Connection failed at the first idle check of an existing resume.
+        pin, plan, _, target, files = local_transfer(config, identity)
+        if len(files) >= len(plan):
+            raise ValueError('No unfinished member to resume')
+        key = transfer_key(identity, pin, len(files), plan[len(files)][0])
+    return hashes, key, checkpoint(target, key, config.get('resume_seed'))
+
+
 def wait_recorders(config, deadline):
-    previous, consecutive = None, 0
+    previous, consecutive, delay = None, 0, 15
     while time.monotonic() < deadline:
         result = subprocess.run(ssh_helper(config, '--probe-recorders'), stdin=subprocess.DEVNULL,
-                                stdout=subprocess.PIPE, timeout=20,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20,
                                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
-        if result.returncode == DEFERRED and not result.stdout:
+        retry = network_enabled(config) and transient_ssh(result.returncode, result.stderr)
+        if retry and not result.stdout:
+            previous, consecutive = None, 0
+        elif result.stderr:
+            raise RuntimeError('Unexpected recorder probe diagnostic')
+        elif result.returncode == DEFERRED and not result.stdout:
             previous, consecutive = None, 0
         elif not result.returncode and re.fullmatch(rb'[0-9a-f]{64}\r?\n', result.stdout):
             epoch = result.stdout.strip().decode('ascii')
@@ -878,13 +941,17 @@ def wait_recorders(config, deadline):
                 return epoch
         else:
             raise RuntimeError('Recorder probe failed')
-        time.sleep(min(15, max(0, deadline-time.monotonic())))
+        if not retry:
+            delay = 15
+        time.sleep(min(delay, max(0, deadline-time.monotonic())))
+        if retry:
+            delay = min(120, delay*2)
     raise TimeoutError('Recorder recovery wait exhausted')
 
 
 def pull(config, identity, resume=False):
     # The receiver keeps its original exclusive lock. No task or detached
-    # watcher survives a manual stop. Only an explicit sender deferral retries.
+    # watcher survives a manual stop. Recovery types share the same limits.
     remaining, recovered = WAIT_BUDGET, None
     for attempt in range(MAX_RECOVERIES+1):
         try:
@@ -892,11 +959,24 @@ def pull(config, identity, resume=False):
         except SenderDeferred as exc:
             if config.get('auto_resume_recorders') is not True or attempt >= MAX_RECOVERIES:
                 raise
-            resume = exc.frozen
-        print(utc(), 'Recorder health deferred transfer. Waiting for recovery', attempt+1, flush=True)
+            resume, saved = exc.frozen, None
+            reason = 'Recorder health deferred transfer.'
+        except NetworkDeferred as exc:
+            if not network_enabled(config) or attempt >= MAX_RECOVERIES:
+                raise
+            resume = True
+            saved = recovery_checkpoint(config, identity, exc.key)
+            reason = 'SSH network interruption.'
+        print(utc(), reason, 'Waiting for recovery', attempt+1, flush=True)
         started = time.monotonic()
+        if saved:
+            time.sleep(min(15, max(0, remaining)))
         recovered = wait_recorders(config, started+remaining)
+        if saved and saved != recovery_checkpoint(config, identity, saved[1]):
+            raise ValueError('Backup checkpoint changed during network recovery')
         remaining -= time.monotonic()-started
+        if remaining <= 0:
+            raise TimeoutError('Backup recovery wait exhausted')
         print(utc(), 'Three healthy probes. Rechecking backup admission', identity, flush=True)
 
 
@@ -906,21 +986,27 @@ def pull_once(config, identity, resume, recovered):
         raise OSError('Authorized backup destination unavailable')
     if not re.fullmatch('[0-9a-f]{32}', identity):
         raise ValueError('Invalid snapshot identity')
-    require_idle(config)
+    try:
+        require_idle(config)
+    except SSHDisconnected as exc:
+        if not resume:
+            raise
+        raise NetworkDeferred(None) from exc
     stage = root/'transfers'/identity
     latest = stage/'base.json' if resume else root/'latest-verified.json'
     pointer = json.loads(latest.read_bytes()) if latest.exists() else None
     previous = prior_snapshot(root, pointer, config)
     selection = None
 
-    def invoke(offset=None):
+    def invoke(offset=None, errors=None):
         suffix = (' --compare' if previous else '') if offset is None else ' --offset '+str(offset)
         if selection:
             suffix += ' --select'
         if recovered:
             suffix += ' --recovered '+recovered
         args = ssh_helper(config, '--send '+identity+suffix)
-        return subprocess.Popen(args, stdin=subprocess.PIPE if offset is not None else subprocess.DEVNULL, stdout=subprocess.PIPE,
+        return subprocess.Popen(args, stdin=subprocess.PIPE if offset is not None else subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=errors,
                                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
     used = receiver_bytes(root)
     capacity = min(LIMIT-used, shutil.disk_usage(root).free-FLOOR)
@@ -978,34 +1064,47 @@ def pull_once(config, identity, resume, recovered):
             partial = checkpoint(target, key, seed)
             print(utc(), 'Receiving', len(files), 'of', count, 'saved bytes in next file',
                   partial['offset'] if partial else 0, flush=True)
-            require_idle(config)
-            with invoke(len(files)) as proc:
+            try:
+                require_idle(config)
+            except SSHDisconnected as exc:
+                raise NetworkDeferred(key) from exc
+            # A private file avoids filling a stderr pipe while the binary
+            # stream is flowing. Only inspect a bounded, complete diagnostic.
+            with tempfile.TemporaryFile(dir=stage) as errors, invoke(len(files), errors) as proc:
                 timer = threading.Timer(7200, proc.kill)
                 timer.start()
                 try:
                     if read_frame(proc.stdout, 128) != ['stream-v2', plan_hash]:
                         raise ValueError('Inventory or sender protocol changed')
-                    line(proc.stdin, partial)
-                    if selection:
-                        proc.stdin.write(selection)
-                    proc.stdin.flush()
+                    send_control(proc.stdin, json.dumps(partial, separators=(',', ':')).encode()+b'\n', selection)
                     receive(proc.stdout, target, files, plan, budget, progress, identity=identity,
                             plan_hash=plan_hash, resume=partial, seed=seed, acknowledgements=proc.stdin)
-                    if proc.wait(timeout=15):
+                    status = proc.wait(timeout=15)
+                    if status == 255:
+                        raise StreamEnded('SSH failed after stream boundary')
+                    if status:
                         raise RuntimeError('Sender failed')
                     recovered = None
                     progress.flush()
                     os.fsync(progress.fileno())
-                except StreamEnded as exc:
+                except (StreamEnded, CutFrame) as exc:
                     try:
                         status = proc.wait(timeout=15)
                     except BaseException:
                         proc.kill()
                         raise
-                    if status == DEFERRED:
+                    errors.seek(0)
+                    diagnostic = errors.read(4097)
+                    if status == DEFERRED and not diagnostic and isinstance(exc, StreamEnded):
                         progress.flush()
                         os.fsync(progress.fileno())
                         raise SenderDeferred(frozen=True) from exc
+                    if len(files) < count and network_enabled(config) and transient_ssh(status, diagnostic):
+                        progress.flush()
+                        os.fsync(progress.fileno())
+                        next_key = transfer_key(identity, plan_hash, len(files), plan[len(files)][0])
+                        raise NetworkDeferred(next_key) from exc
+                    print(utc(), 'Sender stopped with exit status', status, file=sys.stderr, flush=True)
                     raise
                 except BaseException:
                     proc.kill()

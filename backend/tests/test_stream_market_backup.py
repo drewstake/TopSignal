@@ -6,6 +6,7 @@ import math
 from pathlib import Path
 import json
 import sqlite3
+import sys
 import threading
 import zlib
 
@@ -316,8 +317,54 @@ def test_deferrals_do_not_recreate_frozen_inventory_or_reset_retry_budget(monkey
         ('1'*32, True, 'f'*64)]*(tool.MAX_RECOVERIES-1)
 
 
-@pytest.mark.parametrize('failure', ['deferred', 'ssh', 'manual', 'disabled', 'corrupt', 'malformed'])
-def test_only_explicit_deferral_reopens_frozen_transfer_at_saved_byte(tmp_path, monkeypatch, failure):
+RESET = b'client_loop: send disconnect: Connection reset\r\n'
+
+
+@pytest.mark.parametrize('message', [
+    RESET, b'client_loop: send disconnect: Broken pipe\n',
+    b'ssh: connect to host archive port 22: Connection timed out',
+    b'Timeout, server archive not responding.', b'Connection reset by 10.0.0.2 port 22',
+])
+def test_only_allowlisted_network_diagnostics_qualify(message):
+    assert tool.transient_ssh(255, message)
+    for code in (0, 1, tool.DEFERRED, -1):
+        assert not tool.transient_ssh(code, message)
+    for bad in [b'', b'Permission denied (publickey).', b'Host key verification failed.',
+                b'unknown\n'+message, message+b'protocol failure', b'x'*4097]:
+        assert not tool.transient_ssh(255, bad)
+
+
+def test_network_probe_backoff_and_three_fresh_samples(monkeypatch):
+    config = dict(stream_helper='C:/helper.py', ssh_key='key', ssh_host='test',
+                  auto_resume_recorders=True, auto_resume_network=True)
+    times, delays = [0], []
+    def delay(seconds):
+        times[0] += seconds
+        delays.append(seconds)
+    token = b'b'*64+b'\n'
+    replies = iter([token, token, RESET, RESET, RESET, RESET, RESET, token, token, token,
+                    b'Host key verification failed.'])
+    def probe(args, **kwargs):
+        reply = next(replies, RESET)
+        ok = reply == token
+        return tool.subprocess.CompletedProcess(args, 0 if ok else 255,
+                                                stdout=token if ok else b'', stderr=b'' if ok else reply)
+    monkeypatch.setattr(tool.time, 'monotonic', lambda: times[0])
+    monkeypatch.setattr(tool.time, 'sleep', delay)
+    monkeypatch.setattr(tool.subprocess, 'run', probe)
+    assert tool.wait_recorders(config, 600) == 'b'*64
+    assert delays == [15, 15, 15, 30, 60, 120, 120, 15, 15]
+    with pytest.raises(RuntimeError, match='diagnostic'):
+        tool.wait_recorders(config, 600)
+    with pytest.raises(TimeoutError):
+        tool.wait_recorders(config, 600)
+    assert times == [600]
+
+
+@pytest.mark.parametrize('failure', ['deferred', 'ssh', 'manual', 'disabled', 'corrupt', 'malformed',
+                                     'reset', 'tampered', 'removed', 'changed_ledger', 'network_disabled',
+                                     'denied', 'warning', 'corrupt_reset', 'bad_frame_reset'])
+def test_only_confirmed_interruptions_reopen_frozen_transfer_at_saved_byte(tmp_path, monkeypatch, failure):
     identity, token = '1'*32, 'f'*64
     root = tmp_path/'receiver'
     root.mkdir()
@@ -336,12 +383,19 @@ def test_only_explicit_deferral_reopens_frozen_transfer_at_saved_byte(tmp_path, 
             tool.line(self.stdout, ['stream-v2', pin])
             if len(calls) == 2:
                 self.returncode = {'manual': -1, 'ssh': 255}.get(failure, tool.DEFERRED)
-                if failure == 'malformed':
+                if failure not in ('ssh', 'deferred', 'disabled', 'malformed', 'corrupt'):
+                    if failure != 'manual':
+                        self.returncode = 255
+                    diagnostic = {'denied': b'Permission denied (publickey).',
+                                  'warning': b'Host key verification failed.\n'+RESET}.get(failure, RESET)
+                    kwargs['stderr'].write(diagnostic)
+                if failure in ('malformed', 'bad_frame_reset'):
                     self.stdout.write(b'bad\n')
                 else:
                     tool.line(self.stdout, [0, 'a', 9, 0])
-                    self.stdout.write(b'recording' if failure == 'corrupt' else b'rec')
-                    if failure == 'corrupt':
+                    corrupt = failure in ('corrupt', 'corrupt_reset')
+                    self.stdout.write(b'recording' if corrupt else b'rec')
+                    if corrupt:
                         tool.line(self.stdout, ['0'*64, None])
             else:
                 assert len(calls) == 3 and args[-1].endswith('--offset 0 --recovered '+token)
@@ -372,17 +426,87 @@ def test_only_explicit_deferral_reopens_frozen_transfer_at_saved_byte(tmp_path, 
     monkeypatch.setattr(tool, 'coverage', lambda files: None)
     monkeypatch.setattr(tool, 'finish', lambda *a: 'finished')
     monkeypatch.setattr(tool.subprocess, 'Popen', Channel)
-    monkeypatch.setattr(tool, 'wait_recorders', lambda cfg, end: probes.append(end) or token)
+    def recover(cfg, end):
+        probes.append(end)
+        if failure == 'changed_ledger':
+            put(root/'transfers'/identity/'completed.ndjson', b'changed')
+        if failure in ('tampered', 'removed'):
+            path = next((root/'backups').glob('*.partial'))
+            if failure == 'tampered':
+                put(path, b'xyz')
+            else:
+                path.rename(path.with_suffix('.moved'))
+        return token
+    monkeypatch.setattr(tool, 'wait_recorders', recover)
+    monkeypatch.setattr(tool.time, 'sleep', lambda seconds: None)
     config = dict(destination=root, stream_helper='C:/helper.py', ssh_key='key', ssh_host='test',
-                  auto_resume_recorders=failure != 'disabled')
-    if failure == 'deferred':
+                  auto_resume_recorders=failure != 'disabled', auto_resume_network=failure != 'network_disabled')
+    if failure in ('deferred', 'reset'):
         assert tool.pull(config, identity) == 'finished'
         assert len(probes) == 1 and (root/'backups'/identity/'a').read_bytes() == b'recording'
+    elif failure in ('tampered', 'removed', 'changed_ledger'):
+        with pytest.raises(ValueError, match='checkpoint changed'):
+            tool.pull(config, identity)
+        assert len(calls) == 2 and len(probes) == 1
     else:
-        error = {'disabled': tool.SenderDeferred, 'corrupt': ValueError, 'malformed': ValueError}
+        error = {'disabled': tool.SenderDeferred, 'corrupt': ValueError, 'malformed': ValueError,
+                 'bad_frame_reset': ValueError, 'corrupt_reset': ValueError}
         with pytest.raises(error.get(failure, tool.StreamEnded)):
             tool.pull(config, identity)
         assert len(calls) == 2 and not probes
+
+
+def test_reset_on_real_child_pipes_keeps_ledger_and_partial(tmp_path, monkeypatch):
+    # An isolated child emits the observed Windows OpenSSH reset and exit
+    # status on real handles. No live network or recorder is involved.
+    root, identity = tmp_path/'receiver', 'b'*32
+    stage = root/'transfers'/identity
+    raw = json.dumps([['a', [3, None, 'live']], ['b', [9, None, 'live']]]).encode()
+    pin = sha256(raw).hexdigest()
+    put(stage/'inventory.json', raw)
+    put(stage/'inventory.sha256', pin.encode())
+    put(stage/'base.json', b'null')
+    put(stage/'completed.ndjson', b'["a", {"bytes":3}]\n')
+    put(root/'backups'/identity/'a', b'abc')
+    token, commands, probes = 'c'*64, [], []
+    script = r"""
+import hashlib,json,sys
+attempt,pin=sys.argv[1:]
+print(json.dumps(['stream-v2',pin]),flush=True)
+resume=json.loads(sys.stdin.buffer.readline())
+offset=0 if resume is None else resume['offset']
+print(json.dumps([1,'b',9,offset]),flush=True)
+if attempt=='1':
+    assert resume is None
+    sys.stdout.buffer.write(b'rec')
+    sys.stdout.buffer.flush()
+    sys.stderr.write('client_loop: send disconnect: Connection reset\n')
+    sys.exit(255)
+assert offset==3 and resume['prefix']==hashlib.sha256(b'rec').hexdigest()
+sys.stdout.buffer.write(b'ording')
+sys.stdout.buffer.write(json.dumps([hashlib.sha256(b'recording').hexdigest(),None]).encode()+b'\nnull\n')
+"""
+    def child(config, args):
+        commands.append(args)
+        return [sys.executable, '-I', '-B', '-c', script, str(len(commands)), pin]
+    def idle(config):
+        # Lose the link again at readmission. The original checkpoint and
+        # health checks must still be required on the next attempt.
+        if len(commands) == 1 and len(probes) == 1:
+            raise tool.SSHDisconnected()
+    monkeypatch.setattr(tool, 'ssh_helper', child)
+    monkeypatch.setattr(tool, 'require_idle', idle)
+    monkeypatch.setattr(tool, 'wait_recorders', lambda cfg, end: probes.append(end) or token)
+    monkeypatch.setattr(tool.time, 'sleep', lambda seconds: None)
+    monkeypatch.setattr(tool, 'coverage', lambda files: None)
+    monkeypatch.setattr(tool, 'finish', lambda config, identity, files, previous: files)
+    config = dict(destination=root, auto_resume_recorders=True, auto_resume_network=True)
+    result = tool.pull(config, identity, resume=True)
+    assert len(commands) == len(probes) == 2
+    assert commands[-1].endswith('--offset 1 --recovered '+token)
+    assert list(result) == ['a', 'b']
+    assert (root/'backups'/identity/'b').read_bytes() == b'recording'
+    assert len((stage/'completed.ndjson').read_bytes().splitlines()) == 2
 
 
 def test_bounded_ssh_chunks_resume_then_reject_failed_restore(tmp_path, monkeypatch):

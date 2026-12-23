@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tarfile
@@ -38,6 +39,25 @@ def quote(value):
     return "'"+str(value).replace("'", "''")+"'"
 
 
+class SSHDisconnected(RuntimeError):
+    """Transient transport failure from the local OpenSSH client."""
+
+
+def transient_ssh(status, diagnostic):
+    # Exit 255 also covers host key mismatches, denied credentials and bad
+    # config. Require one recognized diagnostic, never a substring of stderr.
+    if status != 255 or not diagnostic or len(diagnostic) > 4096:
+        return False
+    if isinstance(diagnostic, bytes):
+        diagnostic = diagnostic.decode('ascii', errors='replace')
+    return bool(re.fullmatch(
+        r'(?:client_loop: send disconnect: (?:Connection reset(?: by peer)?|Broken pipe|Connection timed out)'
+        r'|ssh: connect to host [\w.:%-]+ port \d+: (?:Connection timed out|Network is unreachable|No route to host)'
+        r'|Connection reset by [\w.:%-]+ port \d+'
+        r'|Timeout, server [\w.:%-]+ not responding\.'
+        r'|Connection to [\w.:%-]+ lost\.)', diagnostic.rstrip('\r\n'), flags=re.ASCII))
+
+
 def run(args, *, timeout=1200):
     # pythonw hides this launcher, but console children (SSH/SCP) need their
     # own flag to avoid opening a terminal during scheduled backups.
@@ -46,6 +66,8 @@ def run(args, *, timeout=1200):
                             creationflags=creationflags)
     if result.returncode:
         # Do not persist arbitrary command output or credential-bearing paths.
+        if args[0] == 'ssh' and transient_ssh(result.returncode, result.stderr):
+            raise SSHDisconnected('SSH connection interrupted')
         raise RuntimeError('Backup subprocess failed: '+Path(args[0]).name)
     return result.stdout
 
