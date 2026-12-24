@@ -5,6 +5,7 @@ from queue import Empty, Full, Queue
 import time
 
 from . import public_index_data as data, qqq_health
+from .collection_diagnostics import diagnostics
 from .context_options import INDEXES
 from .qqq_levels import EQUITY_CLOSE_LEAD, TRADING_TZ, session, trading
 
@@ -16,12 +17,35 @@ def room(collector, owner, now, clock):
     if (collector.next_public_cycle <= clock+RESERVE
             or (collector.wide_task and not collector.wide_task.done())):
         return False
+    # Production sets next_public_cycle only after an ETF cycle. Recheck
+    # both durable QQQ publications, including failed and overdue wide work.
     spy = collector.spy_study
-    if spy and spy[0] == owner:
+    hours = session(datetime.fromtimestamp(now, TRADING_TZ).date())
+    if (not hours or not hours[0] <= now < hours[1] or clock < diagnostics.pressure_until
+            or collector.problem or collector.wide_problem or collector.storage_warning
+            or collector.wide_storage_warning or collector.chain_warning
+            or collector.public_writes or collector.public_retry > clock):
+        return False
+    for key in ("today", "all"):
+        if key == "today" and not collector.latest.get("all", {}).get("has_today", True):
+            continue
+        if (key not in collector.fresh_scopes
+                or not 0 <= now-collector.latest.get(key, {}).get("available", 0) <= 15):
+            return False
+    if now < hours[1]-EQUITY_CLOSE_LEAD:
+        stream = qqq_health.health.stream
+        if (not spy or spy[0] != owner or stream.get("state") != "subscribed"
+                or not 0 <= now-(stream.get("quote") or 0) <= 8):
+            return False
         study = spy[1]
         spot = study.spot
-        if spot and 0 <= now-spot[0] <= 2 and study.next_chain <= clock+RESERVE:
+        if (study.chain_streak or study.quote_failed or not spot or not 0 <= now-spot[0] <= 2
+                or not study.wall or not study.wall[0] <= now < study.wall[5]
+                or study.next_chain <= clock+RESERVE):
             return False
+    if any(gate.status != "ok" or not 0 <= now-(gate.success or 0) <= 5
+           for gate in (qqq_health.snapshots, qqq_health.ticks)):
+        return False
     return qqq_health.public_account.snapshot(clock)["rpm"] < 360
 
 
@@ -92,7 +116,7 @@ class IndexFeed:
     """One async writer. Publish immutable snapshots and a bounded queue to the observer."""
     def __init__(self, owner):
         self.owner = owner
-        self.meter = qqq_health.Endpoint(600, 120)
+        self.meter = qqq_health.Endpoint(600, 120, label="index_public")
         self.pending = Queue(maxsize=12)
         self.rotation = None
         self.cash = {}
@@ -155,7 +179,14 @@ class IndexFeed:
             payload["expirationDate"] = day.isoformat()
         path, token = client.path, client.token
         try:
-            answer = await client.request(path+route, payload, timed=True, research=self.meter)
+            def available():
+                return (collector.owner == self.owner and client is collector.public_client
+                        and client.token == token and client.path == path
+                        and time.monotonic() < client.renew
+                        and room(collector, self.owner, time.time(), time.monotonic()))
+
+            answer = await client.request(path+route, payload, timed=True, research=self.meter,
+                                          available=available)
             if answer is None:
                 self.yielded += 1
                 self.publish(state)

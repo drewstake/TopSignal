@@ -18,6 +18,7 @@ from cryptography.fernet import Fernet
 from ..bot_diagnostics import event as diagnostic
 from .nasdaq_gex_import import timestamp
 from .probabilistic_shadow import cache_root
+from .collection_diagnostics import diagnostics
 from .public_qqq import SPACING, ChainBatch, FeedError, PublicQQQ
 from .qqq_health import RELEASE, health, row_health, status_json
 from .qqq_intelligence import Intelligence
@@ -555,6 +556,7 @@ class Collector:
                 await asyncio.to_thread(archive, path, data)
                 self.wide_storage_warning = False
                 health.publications["wide"] += 1
+                diagnostics.publication("qqq_wide", data["available"])
             except (OSError, sqlite3.Error, ValueError):
                 self.wide_storage_warning = True
                 self.archive_failures += 1
@@ -564,6 +566,7 @@ class Collector:
                 self.fresh_scopes.difference_update({"week", "all"})
                 self.wide_problem = "Waiting for a complete, synchronized full sweep"
             health.publications["wide_failed"] += 1
+            diagnostics.event("qqq_wide", "rejected")
 
     async def split_cycle(self, client, status, root, path, start, state, days):
         # Reserve the fourth chain slot for 0DTE. No second broad sweep may
@@ -703,6 +706,7 @@ class Collector:
                 if not health.publications["today"]:
                     health.startup["first_commit"] = health.last_commit
                 health.publications["today"] += 1
+                diagnostics.publication("qqq_today", data["available"])
         except (OSError, sqlite3.Error, ValueError):
             self.committed = None
             self.storage_warning = True
@@ -810,6 +814,11 @@ class Collector:
                 health.fault = "processing"
                 failures += 1
             delay = INTERVAL + adjustment - (time.monotonic()-start)
+            if health.fault:
+                reason = health.fault if health.fault in {
+                    "provider", "coverage", "processing", "wall_archive", "delivery", "session_boundary"
+                } else "synchronization"
+                diagnostics.event("qqq_today", reason)
             if failures:
                 delay = max(delay, retry, min(120, 5*2**min(failures-1, 5)))
             self.next_public_cycle = time.monotonic()+max(.1, delay)

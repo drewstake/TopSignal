@@ -8,12 +8,14 @@ import time
 import requests
 
 from . import context_feed, context_stock_ticks, qqq_health
+from .collection_diagnostics import diagnostics
 from .context_options import option_window, parse_code
 from .context_participation import equity_session
 from .qqq_levels import number, optional, session
 from .webull_chain import LIST, PATH, get
 from .webull_options import LIMIT as PRINT_LIMIT, TICKS
-from .webull_tape import FeedFailure, load_config, owner_hash
+from .webull_http import market_config as load_config
+from .webull_tape import FeedFailure, owner_hash
 
 STOCKS_PATH = "/market-data/stocks/snapshots/list"
 ORDER = ("NDX", "SPX", "NDX", "SPY", "VIX", "NDX", "SPX", "NDX", "SPY", "NDX", "SPX", "VIX")
@@ -165,6 +167,7 @@ class Rotation:
         cutoff = max((received-60)*1000, self.newest.get(code, 0))
         if len(rows) == limit and times[-1] >= cutoff:
             self.cuts += 1
+            diagnostics.event("context_trades", "window_cut", limit=limit, span_ms=times[0]-times[-1])
         if limit > 200:
             self.expanded += 1
             self.beyond_200 += sum(cutoff < t <= received*1000 for t in times[200:])
@@ -197,7 +200,8 @@ class Scanner:
         self.rotation = Rotation()
         self.errors = Counter()
         self.states = {}
-        self.stock_ticks = qqq_health.Endpoint(300, 270, precise=True)
+        self.stock_ticks = qqq_health.Endpoint(300, 270, precise=True, label="stock_ticks")
+        self.stock_busy = {}
         self.stock_tick_watermarks = {}
         self.stock_tick_cuts = 0
         self.stock_expanded = self.stock_beyond_200 = 0
@@ -239,8 +243,10 @@ class Scanner:
                     streak = min(streak+1, 6)
                     # Market GET has already fenced a throttled endpoint. Give
                     # the other options route a chance on the next iteration.
-                    retry = 0 if role == "options" else getattr(exc, "retry", 0)
-                    self.stop.wait(max(2**streak, retry))
+                    if role == "options" and isinstance(exc, FeedFailure) and str(exc).startswith("http_"):
+                        self.stop.wait(.25)
+                    else:
+                        self.stop.wait(max(2**streak, getattr(exc, "retry", 0)))
 
     def listings(self, http, cfg):
         due = self.due

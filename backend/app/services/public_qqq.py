@@ -9,6 +9,7 @@ import time
 
 import requests
 
+from .collection_diagnostics import error_fields
 from .qqq_health import public, public_account
 from .qqq_levels import expirations, parse_chain, spot_quote, trading
 
@@ -20,9 +21,11 @@ SPACING = .15  # at most seven starts in a rolling second
 
 
 class FeedError(Exception):
-    def __init__(self, reason, retry=0):
+    def __init__(self, reason, retry=0, *, status=None, fields=None):
         super().__init__(reason)
         self.retry = retry
+        self.status = status
+        self.fields = fields or {}
 
 
 class AccessError(FeedError):
@@ -66,14 +69,16 @@ def _fetch(path, payload, token):
         with _local.http.request("GET" if payload is None else "POST", API+path,
                                  headers=headers, json=payload, allow_redirects=False,
                                  timeout=(3, 4)) as response:
-            if response.status_code == 429:
-                raise FeedError("Public rate limit", retry_delay(response.headers.get("Retry-After")))
-            if response.status_code in (401, 403):
-                raise AccessError("Public access unavailable")
-            if response.status_code >= 500:
-                raise TransportError("Public data unavailable")
             if response.status_code != 200:
-                raise FeedError("Public data unavailable")
+                status = response.status_code
+                fields = error_fields(response)
+                if status == 429:
+                    raise FeedError("Public rate limit", retry_delay(response.headers.get("Retry-After")),
+                                    status=status, fields=fields)
+                if status in (401, 403):
+                    raise AccessError("Public access unavailable", status=status, fields=fields)
+                error = TransportError if status >= 500 else FeedError
+                raise error("Public data unavailable", status=status, fields=fields)
             return response.json()
     except (ValueError, requests.RequestException):
         raise TransportError("Public connection interrupted") from None
@@ -93,7 +98,8 @@ class PublicQQQ:
         self.front_ms = None
         self.repairs = 0
 
-    async def request(self, path, payload=None, *, front=False, timed=False, batch=None, research=None):
+    async def request(self, path, payload=None, *, front=False, timed=False, batch=None, research=None,
+                      available=None):
         route = {TOKEN: "token", ACCOUNTS: "accounts"}.get(path) or {
             "option-expirations": "expirations", "quotes": "quotes", "option-chain": "chains",
         }[path.rsplit("/", 1)[-1]]
@@ -120,6 +126,8 @@ class PublicQQQ:
                     raise TransportError("Public sweep interrupted")
                 if not trading(time.time()):
                     raise FeedError("Options session ended")
+                if available and not available():
+                    return None
                 stamp = time.monotonic()
                 meter.start(stamp)
                 public_account.start(stamp)
@@ -150,13 +158,14 @@ class PublicQQQ:
                 self.front_ms = round(1000*(time.monotonic()-started))
             return (response, received) if timed else response
         except FeedError as exc:
+            label = "http_"+str(exc.status) if exc.status else "http_429" if exc.retry else "unavailable"
             if research is not None and not exc.retry:
-                meter.finish(started, "unavailable")
+                meter.finish(started, label, **exc.fields)
                 raise
             if exc.retry:
                 self.throttles = min(7, self.throttles+1)
                 exc.retry = max(exc.retry, 2**self.throttles)
-            meter.finish(started, "http_429" if exc.retry else "unavailable", exc.retry)
+            meter.finish(started, label, exc.retry, **exc.fields)
             self.retry_at = max(self.retry_at, time.monotonic()+exc.retry)
             if isinstance(exc, AccessError):
                 self.renew = 0

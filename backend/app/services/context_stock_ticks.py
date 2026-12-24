@@ -4,7 +4,8 @@ import time
 
 from . import context_feed
 from .context_participation import equity_session
-from .qqq_levels import TRADING_TZ, number, session
+from .collection_diagnostics import diagnostics
+from .qqq_levels import EQUITY_CLOSE_LEAD, TRADING_TZ, number, session
 from .webull_chain import get
 from .webull_tape import FeedFailure
 
@@ -56,7 +57,7 @@ def depth(now, busy_until):
     # A quiet print stream need not transfer yesterday's history on each poll.
     hours = session(datetime.fromtimestamp(now, TRADING_TZ).date())
     if hours and hours[0] <= now < hours[1]:
-        if now-hours[0] < 900 or hours[1]-now <= 600 or now < busy_until:
+        if now-hours[0] < 900 or hours[1]-EQUITY_CLOSE_LEAD-now <= 600 or now < busy_until:
             return DEEP
         return 500
     return COUNT
@@ -66,7 +67,7 @@ def collect(scanner, http, cfg):
     """Keep the millisecond watermark across retries. Never expand by making extra calls."""
     gate = scanner.stock_ticks
     marks = scanner.stock_tick_watermarks
-    busy = {}
+    busy = getattr(scanner, "stock_busy", {})
     while True:
         now = time.time()
         if equity_session(now) == "closed":
@@ -88,6 +89,8 @@ def collect(scanner, http, cfg):
                 busy[symbol] = received+90
             if len(trades) == limit:
                 scanner.stock_tick_cuts += 1
+                diagnostics.event("stock_ticks", "window_cut", symbol_index=context_feed.BASKET.index(symbol),
+                                  limit=limit, span_ms=newest-round(trades[0][0]*1000))
             marks[symbol] = newest
             scanner.inbox.push(("stock_ticks", symbol, received, trades), auxiliary=True)
         yield max(0., gate.next-gate.clock())

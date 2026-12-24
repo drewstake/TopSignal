@@ -55,6 +55,53 @@ def test_expiration_and_stale_inputs():
         study.rank(chain(), NOW+20, 731)
 
 
+@pytest.mark.parametrize("defect,reason", [("gamma", "missing_gamma"), ("oi", "missing_oi"),
+                                           ("stale", "stale"), ("future", "future")])
+def test_near_coverage_reasons_do_not_relax_either_side(defect, reason):
+    data = chain()
+    for row in data["puts"][:2]:
+        if defect == "gamma":
+            row["optionDetails"]["greeks"] = {}
+        elif defect == "oi":
+            row["openInterest"] = None
+        elif defect == "stale":
+            row["askTimestamp"] = "2026-12-21T15:59:44Z"
+        else:
+            row["askTimestamp"] = "2026-12-21T16:00:01Z"
+    with pytest.raises(study.Rejection, match="coverage_P") as error:
+        study.rank(data, NOW, 731)
+    assert error.value.fields[reason] == 2
+    assert error.value.fields["near"] == 13 and error.value.fields["used"] == 11
+
+
+def test_failures_keep_original_expiry_and_bound_repairs():
+    s = study.Study()
+    s.wall = wall = (NOW-18, NOW-19, 731, 733, 729, NOW+1, 20, 25)
+    s.spot = NOW, 731
+    s.samples = ((NOW, NOW, 731, wall),)
+    problem = study.Rejection("coverage_C", missing_gamma=3)
+    assert [s.failed_refresh(problem) for _ in range(4)] == [1, 3, 10, 10]
+    assert s.wall is wall and s.stats["chain_errors"] == 4
+    assert s.chart("CON.F.US.MES.H27", NOW+.5)["expires"] == NOW+1
+    assert s.chart("CON.F.US.MES.H27", NOW+1)["status"] == "unavailable"
+    assert s.failed_refresh(public_qqq.FeedError("limit", 93)) == 93
+    assert s.failed_refresh(public_qqq.AccessError("denied")) == 60
+
+
+def test_spy_rejection_codes_for_invalid_quotes_and_chain():
+    for bad, code in [(dict(quote(), bids=[]), "malformed_book"),
+                      (dict(quote(), asks=[dict(price=731.1)]), "wide_book"),
+                      (dict(quote(), quote_time=(NOW-2.01)*1000), "stale_quote"),
+                      (dict(quote(), delay_minutes=1), "delayed")]:
+        with pytest.raises(study.Rejection, match=code):
+            study.midpoint(bad, NOW)
+    data = chain()
+    data["calls"][0].update(bid=3, bidTimestamp="2026-12-21T15:59:59Z")
+    with pytest.raises(study.Rejection, match="invalid_series") as error:
+        study.rank(data, NOW, 731)
+    assert error.value.fields == {"crossed": 1}
+
+
 def test_shared_public_queue_and_isolated_access_error(monkeypatch):
     monkeypatch.setattr(public_qqq, 'trading', lambda _: True)
     calls = []

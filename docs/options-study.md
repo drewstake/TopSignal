@@ -83,6 +83,54 @@ Under `TOPSIGNAL_DATABENTO_CACHE_DIR/webull-qqq-options-v1/<owner-hash>/`, inspe
 
 At 500,000 prints and 100,000 polls per day, budget roughly 60 MiB per day at 100 bytes per row. Check actual growth before the 24 GiB SQLite cap or 10 GiB free-space floor. No automatic deletion. The full-cache SQLite backup scope applies. Keep data private within the owner's subscription terms.
 
+### Print reconciliation and recovery
+
+The [Webull tick endpoint](https://developer.webull.com/apis/docs/reference/option-tick/)
+returns up to 1,200 recent prints and documents no historical paging cursor.
+Store actual [premarket QQQ executions](https://www.webull.com/help/faq/11127-Extended-Hours-Options-Trading)
+seen in overlapping responses from 07:30 inclusive through 09:25 exclusive
+Eastern in `premarket_prints`. The opening break, previous dates and
+other sessions stay excluded. These rows never enter the regular-session
+`prints` table, live flow, wall calculations or trading inputs. This
+captures available overlap only. Earlier prints can already be out of range.
+
+`poll_gaps` records consecutive in-session receipts more than five seconds
+apart. For up to 15 minutes after a gap, prioritize deep reads of contracts
+with observed Webull activity since the gap began. Up to six non-core
+contracts per cycle get this priority. Up to four more slots can repair
+known deficits. Both come from the ten activity slots. The core, fair
+rotation, route budgets and original receipt times stay protected.
+
+`reconciliation` keeps one checkpoint per session and contract. Compare
+Webull cumulative volume with the sum of unique observed quantities through
+the snapshot's own last-trade millisecond. Include the separate premarket
+rows. An increased quantity, a missing print or a window cut can require
+another overlap. A positive deficit or a cut queues up to two full-depth
+repairs, first eligible after two seconds and then after 15. New snapshots
+can resolve a pending difference before retry. A restart restores pending
+work and recent gap endpoints without restoring stale valuations. The
+post-grace pass waits for closing snapshots or the end of the snapshot pass.
+
+Review `status.json` and group checkpoints by status. A match means the
+observed quantity agrees through that timestamp. Identical executions,
+provider corrections and unavailable older rows still limit completeness.
+Excess, missing closing evidence and unresolved differences remain explicit.
+No synthetic executions, inferred prices or changed first receipts are used.
+Budget about 3 MiB per day at 20,000 premarket prints and 6,000 checkpoints
+of roughly 120 bytes each, plus index and WAL overhead within the existing
+options cap. Verify actual growth and the next full-cache backup.
+
+### SPY wall availability
+
+An unsuccessful refresh retains the last validated wall until its original
+deadline. All existing quote, coverage, session, delivery and as-of checks
+still apply. A failed validation or transient transport error gets early
+rechecks after one and three seconds, followed by the regular ten-second
+cadence. Limit SPY to eight starts per rolling minute, sharing Public's
+existing account pacer. An access failure waits a minute and throttles
+respect the account cooldown. The QQQ collector remains the sole owner
+of Public session renewal. See [collection diagnostics](webull-context.md#diagnosing-interruptions).
+
 ## Webull and Public agreement
 
 The live check uses the already normalized Webull and Public inputs available at the same valuation. It samples up to 20 nearby same-day series and makes no extra provider request. Standalone verification using the separately sealed comparison credential remains isolated. Never put credentials or provider bodies in logs, Git or the frontend.

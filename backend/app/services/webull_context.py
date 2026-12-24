@@ -13,6 +13,7 @@ import time
 import zlib
 
 from . import context_feed, qqq_health
+from .collection_diagnostics import diagnostics
 from .context_options import ContextOptions
 from .context_participation import Participation, equity_session
 from .context_scanner import Scanner
@@ -271,6 +272,7 @@ class Observer:
         self.inbox = scanner.inbox
         self.owner = self.inbox.owner
         self.indices = indices or IndexFeed(self.owner)
+        self.next_rates = 0.
         self.equities = Equities()
         self.options = ContextOptions()
         self.participation = Participation()
@@ -362,7 +364,23 @@ class Observer:
                      absent=sorted(missing), failed=self.archive.failed, native_ms=self.native.latency_ms)
         if frame["at"] < now:
             raise ValueError("Clock regression")
+        events, lost = diagnostics.read()
+        if events:
+            frame["collection_events"] = events
+        if now >= self.next_rates:
+            rates = self.scanner.endpoints()
+            meters = dict(qqq_health.public, account=qqq_health.public_account, indices=self.indices.meter)
+            spy = collector.spy_study
+            if spy and spy[0] == self.owner:
+                meters["spy"] = spy[1].public
+            rates.update({"public_"+key: gate.snapshot(gate.clock()) for key, gate in meters.items()})
+            frame["collection_rates"] = rates
+            frame["diagnostic_drops"] = lost
+            self.next_rates = now+10
+        saved = self.archive.saved
         self.archive.save(frame, prints)
+        if events and self.archive.saved > saved:
+            diagnostics.committed(events[-1]["id"])
         return frame
 
     def connections(self, now):

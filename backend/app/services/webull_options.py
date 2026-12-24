@@ -12,13 +12,15 @@ import time
 
 import requests
 
-from . import context_feed
+from . import context_feed, qqq_reconciliation
+from .collection_diagnostics import diagnostics
 from .probabilistic_shadow import cache_root
 from .qqq_chain import book
 from .qqq_health import Endpoint, directory, health as telemetry, ticks
 from .webull_chain import LIST as CONTRACTS, get as market_get, listed, scan
 from .qqq_levels import TRADING_TZ, session
-from .webull_tape import PURPOSE, FeedFailure, capacity, load_config, numeric, owner_hash, report
+from .webull_http import market_config as load_config
+from .webull_tape import PURPOSE, FeedFailure, capacity, numeric, owner_hash, report
 
 TICKS = "/market-data/options/ticks/list"
 STORE = "webull-qqq-options-v1"
@@ -114,6 +116,7 @@ def prepare(db, folder):
         id INTEGER PRIMARY KEY, symbol TEXT NOT NULL, received_ns INTEGER NOT NULL,
         mode TEXT NOT NULL, returned INTEGER, inserted INTEGER, oldest_ms INTEGER,
         newest_ms INTEGER, window_cut INTEGER NOT NULL)""")
+    qqq_reconciliation.prepare(db)
 
 
 def normalize(rows, hours, received_ns):
@@ -136,30 +139,47 @@ def normalize(rows, hours, received_ns):
     return counts
 
 
-def poll(db, client, cfg, code, hours, mode, *, owner=None):
+def poll(db, client, cfg, code, hours, mode, *, owner=None, schedule=None, target=None):
     last = db.execute("SELECT max(trade_ms) FROM prints WHERE symbol=? AND trade_ms>=?",
                       (code, int(hours[0]*1000))).fetchone()[0]
-    limit = 100 if last and mode == "session" else LIMIT
+    repair = schedule is not None and code in schedule.repairing
+    gap = schedule and schedule.last_poll and time.time()-schedule.last_poll > 5
+    deep = repair or gap or (schedule and code in schedule.catchup)
+    limit = 100 if last and mode == "session" and not deep else LIMIT
     rows = client.prints(cfg, code, limit)
     if limit < LIMIT and len(rows) == limit and int(rows[-1]["time"]) >= last:
         limit = LIMIT
         rows = client.prints(cfg, code, limit)
     received = time.time_ns()
     counts = normalize(rows, hours, received)
+    # A current-day premarket execution can be returned in the first regular
+    # window. Preserve it separately, excluding the 09:25–09:30 break.
+    early = {}
+    if rows and int(rows[-1]["time"]) < hours[0]*1000:
+        try:
+            early = normalize(rows, (hours[0]-7200, hours[0]-300.001), received)
+        except (KeyError, TypeError, ValueError, InvalidOperation):
+            diagnostics.event("trades", "invalid_premarket")
     oldest = min((key[0] for key in counts), default=None)
     newest = max((key[0] for key in counts), default=None)
     cut = len(rows) == limit and oldest is not None and int(rows[-1]["time"]) >= (last or hours[0]*1000)
     with db:
-        before = db.total_changes
-        db.executemany("""INSERT INTO prints VALUES(?,?,?,?,?,?,?,?)
-            ON CONFLICT DO NOTHING""", (
-            (code, *key, occurrence, received, mode)
-            for key, n in counts.items() for occurrence in range(1, n+1)))
-        added = db.total_changes-before
+        added = qqq_reconciliation.insert(db, code, mode, received, counts)
+        early_added = qqq_reconciliation.insert(db, code, mode, received, early, early=True)
         db.execute("""INSERT INTO polls(symbol,received_ns,mode,returned,inserted,oldest_ms,newest_ms,window_cut)
             VALUES(?,?,?,?,?,?,?,?)""", (code, received, mode, len(rows), added, oldest, newest, int(cut)))
+        due, event = qqq_reconciliation.reconcile(db, code, hours, received, target, counts, early_added, cut,
+                                                  repair=repair, final=mode == "backfill")
+        if mode == "session" and schedule and schedule.last_poll and received/1e9-schedule.last_poll > 5:
+            db.execute("INSERT INTO poll_gaps VALUES(?,?,?)",
+                       (int(hours[0]*1000), schedule.last_ns, received))
+    if event:
+        diagnostics.event("qqq_reconciliation", inserted=added, **event)
+    if schedule is not None:
+        schedule.committed(code, received, due, early_added, added, repair, mode)
     if added and owner and mode == "session":
-        context_feed.offer(owner, "prints", code, received/1e9, rows)
+        current = [r for r in rows if hours[0]*1000 <= int(r["time"]) <= hours[1]*1000]
+        context_feed.offer(owner, "prints", code, received/1e9, current)
     return added, int(cut), newest
 
 
@@ -171,6 +191,53 @@ class Schedule:
         self.completed = set()
         self.retries = Counter()
         self.unique = set()
+        self.repairs = {}
+        self.repairing = set()
+        self.catchup = set()
+        self.last_ns = 0
+        self.gap_start = self.gap_end = 0.
+        self.gaps = self.repaired = self.attempts = self.early = 0
+
+    @property
+    def last_poll(self):
+        return self.last_ns/1e9
+
+    def restore(self, path, start):
+        if not path.is_file():
+            return
+        with closing(sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=1)) as db:
+            tables = {x[0] for x in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "reconciliation" in tables:
+                self.repairs = qqq_reconciliation.restore(db, start)
+            if "poll_gaps" in tables:
+                gap = db.execute("""SELECT prior_ns,resumed_ns FROM poll_gaps WHERE open_ms=?
+                        ORDER BY resumed_ns DESC LIMIT 1""", (int(start*1000),)).fetchone()
+                if gap:
+                    self.gap_start, self.gap_end = (t/1e9 for t in gap)
+                    self.gaps = db.execute("SELECT count(*) FROM poll_gaps WHERE open_ms=?",
+                                           (int(start*1000),)).fetchone()[0]
+            if "polls" in tables:
+                row = db.execute("SELECT received_ns FROM polls ORDER BY id DESC LIMIT 1").fetchone()
+                if row and row[0] >= start*1e9:
+                    self.last_ns = row[0]
+
+    def committed(self, code, received, due, early, added, repair, mode):
+        self.early += early
+        if due:
+            self.repairs[code] = due
+        else:
+            self.repairs.pop(code, None)
+        if repair:
+            self.attempts += 1
+            self.repaired += added
+        if mode == "session":
+            now = received/1e9
+            if self.last_poll and now-self.last_poll > 5:
+                self.gap_start, self.gap_end = self.last_poll, now
+                self.gaps += 1
+                diagnostics.event("trades", "poll_gap", gap_ms=round((now-self.last_poll)*1000))
+                diagnostics.pressure()
+            self.last_ns = received
 
     def resume(self, path, close):
         """Resume only successful post-grace reads from this session, newest IDs first."""
@@ -188,16 +255,36 @@ class Schedule:
                     self.completed.add(code)
 
     def batch(self, state, core, now, mode):
+        self.repairing.clear()
+        self.catchup.clear()
         if mode == "backfill":
             excluded = self.completed | {c for c, n in self.retries.items() if n >= 3}
             queued = [code for code in core if code not in excluded]
+            queued.extend([c for c in self.repairs if c not in excluded and c not in queued][:48-len(queued)])
             queued.extend(state.select(48-len(queued), excluded | set(queued), now))
             return queued
 
         # Protected requests for the core. Split spare capacity between bursts,
         # oldest uncollected activity and a fair rotation over all listed series.
+        # Use existing activity slots for full-window reads. Never displace
+        # the core, consume the fair rotation or increase the route budget.
+        due = sorted((at, code) for code, at in self.repairs.items() if at <= now)
         used = set(core)
-        burst = state.select(10, used, now, burst=True)
+        repairs = [code for _, code in due if code not in used][:4]
+        self.repairing = set(repairs) | {code for _, code in due if code in used}
+        used.update(repairs)
+        recovery = []
+        if self.gap_end and 0 <= now-self.gap_end < 900:
+            with state.lock:
+                targets = [(target[1], code) for code, target in state.targets.items()
+                           if target[1] >= self.gap_start*1000 and state.polled.get(code, 0) < self.gap_end]
+            active = [code for _, code in sorted(targets)]
+            recovery = [code for code in active if code not in used][:6]
+            self.catchup.update(recovery)
+            self.catchup.update(set(core).intersection(active))
+            used.update(recovery)
+        urgent = repairs+recovery
+        burst = urgent+state.select(10-len(urgent), used, now, burst=True)
         used.update(burst)
         active = state.select(16-len(burst), used, now)
         used.update(active)
@@ -242,6 +329,7 @@ def record(stop, path, root, *, scanning=False):
     bound = finished = folder = None
     refresh = 0
     schedule = Schedule()
+    failures = 0
     with requests.Session() as http:
         client = Client(http, stop, ticks)
         while not stop.is_set():
@@ -263,11 +351,14 @@ def record(stop, path, root, *, scanning=False):
                 shared = book(owner, day)
                 if health.get("day") != day.isoformat():
                     schedule = Schedule()
+                    schedule.restore(folder/"options.sqlite3", hours[0])
                     if scanning and mode == "backfill":
                         schedule.resume(folder/"options.sqlite3", hours[1])
-                    health.update(resumed=len(schedule.completed), unique_contracts=0)
+                    health.clear()
+                    health.update(resumed=len(schedule.completed), unique_contracts=0,
+                                  poll_gaps=schedule.gaps, repair_pending=len(schedule.repairs))
                     health.update(day=day.isoformat(), inserted=0, polls=0, failures=0, window_cuts=0, sweeps=0)
-                    health.pop("latest_trade_ms", None)
+                    failures = 0
                     refresh = 0
                 if now >= refresh or health.get("mode") != mode:
                     universe = shared.universe()
@@ -287,6 +378,11 @@ def record(stop, path, root, *, scanning=False):
                     refresh = now+60
                     health.update(mode=mode, contracts=len(core), anchor=spot)
                 codes = schedule.batch(shared, core, now, mode)
+                if mode == "backfill" and scanning and not shared.closed:
+                    # The final volume benchmark must precede the final deep read.
+                    with shared.lock:
+                        codes = [c for c in codes if shared.receipts["webull"].get(c, 0) >= hours[1]+90
+                                 or shared.targets.get(c, (0,))[0] >= (hours[1]+90)*1e9]
                 with shared.lock:
                     if mode == "backfill":
                         for code in schedule.completed.intersection(shared.pending):
@@ -294,10 +390,16 @@ def record(stop, path, root, *, scanning=False):
                     health.update(universe=len(shared.directory), pending=len(shared.pending), core=len(core))
                 if not codes:
                     if mode == "backfill" and (not scanning or shared.closed):
-                        if shared.select(1, schedule.completed | {k for k,v in schedule.retries.items() if v >= 3}, now):
+                        if schedule.batch(shared, core, now, mode):
                             continue
+                        path_db = folder/"options.sqlite3"
+                        if path_db.is_file():
+                            with closing(sqlite3.connect(path_db.as_uri()+"?mode=ro", uri=True, timeout=1)) as db:
+                                if db.execute("SELECT 1 FROM sqlite_master WHERE name='reconciliation'").fetchone():
+                                    health["reconciliation"] = qqq_reconciliation.summary(db, hours[0])
+                        partial = schedule.retries or (scanning and set(health.get("reconciliation", {}))-{"matched"})
+                        report(folder, health, "partial" if partial else "closed")
                         finished = day
-                        report(folder, health, "partial" if schedule.retries else "closed")
                     else:
                         report(folder, health, "waiting_for_snapshots")
                         stop.wait(2)
@@ -313,7 +415,11 @@ def record(stop, path, root, *, scanning=False):
                             telemetry.trades = dict(pending=len(shared.pending), failures=health["failures"],
                                                     polls=health["polls"], cuts=health["window_cuts"])
                         try:
-                            added, cut, latest = poll(db, client, cfg, code, hours, mode, owner=owner)
+                            requested = time.time()
+                            with shared.lock:
+                                target = shared.targets.get(code)
+                            added, cut, latest = poll(db, client, cfg, code, hours, mode, owner=owner,
+                                                      schedule=schedule, target=target)
                         except (FeedFailure, KeyError, ValueError, TypeError, InvalidOperation) as exc:
                             if isinstance(exc, FeedFailure) and str(exc) not in {
                                 "http_400", "http_404", "http_417", "invalid_window", "unverified_feed"
@@ -324,7 +430,8 @@ def record(stop, path, root, *, scanning=False):
                             failed.append(code)
                             health["failures"] += 1
                             continue
-                        shared.consumed(code, time.time())
+                        shared.consumed(code, time.time(), requested=requested)
+                        failures = 0
                         schedule.unique.add(code)
                         health["unique_contracts"] = len(schedule.unique)
                         if mode == "backfill":
@@ -336,6 +443,9 @@ def record(stop, path, root, *, scanning=False):
                         if latest:
                             health["latest_trade_ms"] = max(latest, health.get("latest_trade_ms", 0))
                 health.update(failed_contracts=list(schedule.retries)[:50] or failed,
+                              poll_gaps=schedule.gaps, repair_pending=len(schedule.repairs),
+                              repair_attempts=schedule.attempts, repair_inserted=schedule.repaired,
+                              premarket_inserted=schedule.early,
                               sweeps=health["sweeps"]+1, pending=len(shared.pending))
                 report(folder, health, "partial" if failed else "recording")
                 if failed:
@@ -350,7 +460,11 @@ def record(stop, path, root, *, scanning=False):
                         report(folder, health, state)
                     except OSError:
                         pass
-                stop.wait(60 if state.startswith("http_") or state in {"storage_error", "low_disk"} else 10)
+                failures = min(failures+1, 7)
+                delay = min(30, .5*2**(failures-1))
+                if state in {"storage_error", "low_disk"}:
+                    delay = 60
+                stop.wait(max(delay, getattr(exc, "retry", 0)))
 
 
 async def supervise():

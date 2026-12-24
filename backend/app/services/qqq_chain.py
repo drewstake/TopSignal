@@ -12,6 +12,7 @@ import time
 import zlib
 
 from .qqq_levels import Option, Quote, TRADING_TZ, session
+from .qqq_reconciliation import benchmark
 from .webull_tape import PURPOSE, capacity, quotes
 
 STORE = "qqq-chain-v1"
@@ -76,7 +77,7 @@ def save(folder, source, mode, received_ns, codes, rows, receipts=None):
         persist(db, folder, [batch])
 
 
-def closing_progress(path, state, codes, now):
+def closing_progress(path, state, codes, now, targets=None):
     """Recover post-grace work only. Never restore a quote into a valuation cache."""
     seen, active = set(), {}
     if now < state.end+90 or not path.is_file():
@@ -101,6 +102,10 @@ def closing_progress(path, state, codes, now):
                 seen.add(code)
                 if row[volume] or (row[traded] and row[traded] >= state.start):
                     active.setdefault(code, (stamp/1e9, 1))
+                    if targets is not None:
+                        target = benchmark(row[volume], row[traded], stamp/1e9, state.start, state.end)
+                        if target:
+                            targets.setdefault(code, target)
             if seen == expected:
                 break
     return seen, active
@@ -122,6 +127,7 @@ class Book:
         self.pending = {}
         self.volume_base = {"public": {}, "webull": {}}
         self.unread_volume = {}
+        self.targets = {}
         self.polled = {}
         self.core = ()
         self.anchor = None
@@ -145,6 +151,10 @@ class Book:
                     self.front.add(code)
                 old = cache.get(code)
                 cache[code] = row
+                if source == "webull":
+                    target = benchmark(row.volume, row.traded, at, self.start, self.end)
+                    if target:
+                        self.targets[code] = target
                 if not row.volume and not (row.traded and row.traded >= self.start):
                     continue
                 if at >= self.end+90:
@@ -167,9 +177,11 @@ class Book:
                     self.unread_volume[code] = max(self.unread_volume.get(code, 0), row.volume-first)
                 self.pending[code] = (since, max(score, change, 1))
 
-    def consumed(self, code, at):
+    def consumed(self, code, at, *, requested=None):
         with self.lock:
             self.polled[code] = at
+            if requested and any(clocks.get(code, 0) > requested for clocks in self.receipts.values()):
+                return  # An observation raced the poll. Preserve its pending work.
             self.pending.pop(code, None)
             self.unread_volume.pop(code, None)
             for values in self.volume_base.values():

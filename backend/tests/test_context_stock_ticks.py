@@ -122,6 +122,13 @@ def test_adaptive_window_only_changes_the_next_request_for_the_busy_symbol(worke
     assert ticks.depth(early_close, 0) == 200
 
 
+@pytest.mark.parametrize("day", [date(2026, 12, 23), date(2026, 12, 24)])
+def test_deep_window_starts_ten_minutes_before_equity_auction(day):
+    close = session(day)[1]-900
+    assert ticks.depth(close-601, 0) == 500
+    assert ticks.depth(close-600, 0) == ticks.depth(close-1, 0) == 1000
+
+
 @pytest.mark.parametrize("response", [None, {}, dict(symbol="QQQ", result=[]),
                                      dict(symbol="SPY", delay_minutes=15, result=[]),
                                      dict(symbol="SPY", result=[trade(symbol="MSFT")]),

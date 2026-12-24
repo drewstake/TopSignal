@@ -29,6 +29,19 @@ def setup(monkeypatch):
     monkeypatch.setattr(public_qqq, "public_account", account)
     collector = Collector()
     collector.owner = OWNER
+    collector.problem = None
+    collector.fresh_scopes = {"today", "all"}
+    collector.latest = {s: dict(available=NOW) for s in collector.fresh_scopes}
+    spy = Study()
+    spy.spot = NOW, 600
+    spy.next_chain = time.monotonic()+10
+    spy.wall = (NOW, NOW, 600, 601, 599, NOW+20)
+    collector.spy_study = OWNER, spy
+    monkeypatch.setattr(indices.diagnostics, "pressure_until", 0.)
+    monkeypatch.setattr(indices.qqq_health.health, "stream", dict(state="subscribed", quote=NOW))
+    for gate in (indices.qqq_health.snapshots, indices.qqq_health.ticks):
+        monkeypatch.setattr(gate, "status", "ok")
+        monkeypatch.setattr(gate, "success", NOW)
     collector.next_public_cycle = time.monotonic()+60
     client = collector.public_client = public_qqq.PublicQQQ("private")
     client.path, client.token, client.renew = "private/", "secret", time.monotonic()+3600
@@ -74,9 +87,8 @@ def test_failed_date_does_not_starve_others_and_pm_expiration_rolls_off_on_short
 
 def test_qqq_spy_and_account_limits_have_priority(setup):
     collector, client, feed = setup
-    study = Study()
-    collector.spy_study = OWNER, study
-    study.spot = NOW, 600
+    study = collector.spy_study[1]
+    study.next_chain = 0
     clock = time.monotonic()
     asyncio.run(feed.poll(collector, None))
     study.next_chain = clock+30
@@ -97,11 +109,47 @@ def test_qqq_spy_and_account_limits_have_priority(setup):
     assert feed.yielded == 6 and feed.meter.total == 0 and feed.rotation.cash_due == 0
     assert indices.room(collector, OWNER, NOW+65, clock+65) is False
     collector.next_public_cycle = clock+80
-    assert indices.room(collector, OWNER, NOW+65, clock+65)
+    assert not indices.room(collector, OWNER, NOW+65, clock+65)  # ETF inputs went stale.
+    study.next_chain = clock+75
+    assert indices.room(collector, OWNER, NOW, clock+65)
     for _ in range(feed.meter.target):
         feed.meter.start()
     asyncio.run(feed.poll(collector, None))
     assert feed.yielded == 7
+
+
+@pytest.mark.parametrize("fault", ["pending", "spy_stale", "spy_failed", "wide", "quote", "trades", "backlog"])
+def test_index_yields_during_etf_recovery(setup, monkeypatch, fault):
+    collector, client, feed = setup
+    spy = collector.spy_study[1]
+    if fault == "pending":
+        collector.public_writes.add(object())
+    elif fault == "spy_stale":
+        spy.spot = NOW-2.1, 600
+    elif fault == "spy_failed":
+        spy.chain_streak = 1
+    elif fault == "wide":
+        collector.wide_problem = "failed"
+    elif fault == "quote":
+        indices.qqq_health.health.stream["quote"] = NOW-9
+    elif fault == "trades":
+        indices.qqq_health.ticks.success = NOW-6
+    else:
+        indices.diagnostics.pressure(10)
+    asyncio.run(feed.poll(collector, None))
+    assert feed.yielded == 1 and feed.meter.total == 0
+
+
+def test_index_rechecks_capacity_on_worker_handoff(setup, monkeypatch):
+    collector, client, feed = setup
+    def take_capacity(*_):
+        if collector.problem:
+            return False
+        collector.problem = "unavailable"
+        return True
+    monkeypatch.setattr(indices, "room", take_capacity)
+    asyncio.run(feed.poll(collector, None))
+    assert feed.yielded == 1 and feed.meter.total == 0
 
 
 def test_closed_wrong_owner_unavailable_cooldown_and_replaced_session_never_publish(setup, monkeypatch):

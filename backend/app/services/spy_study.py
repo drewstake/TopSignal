@@ -1,5 +1,6 @@
 """Observer only. No broker, account selection, new authentication or strategy callbacks."""
 import asyncio
+from collections import Counter
 from contextlib import closing
 from datetime import datetime
 import re
@@ -10,11 +11,14 @@ import time
 
 import requests
 
+from .collection_diagnostics import diagnostics
+from .public_qqq import AccessError, FeedError, TransportError
 from .qqq_health import Endpoint, stock_depth
 from .qqq_levels import EQUITY_CLOSE_LEAD, TRADING_TZ, number, parse_chain, session
 from .wall_reaction import MAX_GAP, WINDOW, reaction
 from .webull_chain import get
-from .webull_tape import PURPOSE, load_config, owner_hash, report
+from .webull_http import market_config as load_config
+from .webull_tape import PURPOSE, owner_hash, report
 
 STORE = "spy-walls-v1"
 DEPTH = "/market-data/stocks/depths/list"
@@ -31,13 +35,30 @@ def active_day(now):
         return day
 
 
+class Rejection(ValueError):
+    def __init__(self, reason, **fields):
+        super().__init__(reason)
+        self.reason, self.fields = reason, fields
+
+
 def midpoint(raw, received):
-    at = number(raw["quote_time"], 1e14)/1000
-    bid, ask = (number(raw[key][0]["price"], 1e4) for key in ("bids", "asks"))
-    if (raw["symbol"] != "SPY" or str(raw.get("delay_minutes", 0)) != "0"
-            or not 0 <= received-at <= 2 or not 0 <= ask-bid <= .05
-            or not active_day(at) or active_day(received) != active_day(at)):
-        raise ValueError("Unusable SPY quote")
+    try:
+        at = number(raw["quote_time"], 1e14)/1000
+        bid, ask = (number(raw[key][0]["price"], 1e4) for key in ("bids", "asks"))
+        if raw["symbol"] != "SPY":
+            raise Rejection("wrong_symbol")
+    except Rejection:
+        raise
+    except (KeyError, TypeError, IndexError, ValueError, OverflowError):
+        raise Rejection("malformed_book") from None
+    if str(raw.get("delay_minutes", 0)) != "0":
+        raise Rejection("delayed")
+    if not 0 <= received-at <= 2:
+        raise Rejection("future_quote" if at > received else "stale_quote", age_ms=round(1000*(received-at)))
+    if not 0 <= ask-bid <= .05:
+        raise Rejection("crossed_book" if ask < bid else "wide_book", spread=round(ask-bid, 5))
+    if not active_day(at) or active_day(received) != active_day(at):
+        raise Rejection("outside_session")
     return at, bid, ask
 
 
@@ -45,10 +66,16 @@ def rank(raw, received, spot):
     """At one spot and expiry all series share the same positive dollar conversion."""
     day = active_day(received)
     if not day:
-        raise ValueError("Outside SPY session")
-    rows, counts = parse_chain(raw, day, underlying="SPY")
+        raise Rejection("outside_session")
+    invalid = Counter()
+    try:
+        rows, counts = parse_chain(raw, day, underlying="SPY", rejections=invalid)
+    except (ValueError, TypeError, KeyError) as exc:
+        reason = {"Unexpected underlying": "wrong_underlying", "Incomplete chain": "incomplete",
+                  "Duplicate contract": "duplicate"}.get(str(exc), "malformed_chain")
+        raise Rejection(reason) from None
     if counts["invalid"]:
-        raise ValueError("Incomplete SPY chain")
+        raise Rejection("invalid_series", **invalid)
     start = session(day)[0]
     valid = [r for r in rows if r.oi is not None and r.gamma is not None and r.quoted
              and 0 <= received-r.quoted <= 15 and r.quoted >= start]
@@ -58,10 +85,18 @@ def rank(raw, received, spot):
     for side in "CP":
         near = [r for r in rows if r.side == side and abs(r.strike-spot) <= spot*.01]
         used = [r for r in valid if r.side == side]
-        if len(near) < 5 or sum(abs(r.strike-spot) <= spot*.01 for r in used) < .9*len(near):
-            raise ValueError("Insufficient near-spot coverage")
+        covered = sum(abs(r.strike-spot) <= spot*.01 for r in used)
+        if len(near) < 5 or covered < .9*len(near):
+            raise Rejection("coverage_"+side, near=len(near), used=covered,
+                            missing_gamma=sum(r.gamma is None for r in near),
+                            missing_oi=sum(r.oi is None for r in near),
+                            no_quote=sum(not r.quoted for r in near),
+                            stale=sum(bool(r.quoted and r.quoted < max(start, received-15)) for r in near),
+                            future=sum(bool(r.quoted and r.quoted > received) for r in near))
         best = min((r for r in used if r.oi and r.gamma),
-                   key=lambda r: (-r.gamma*r.oi, abs(r.strike-spot), r.strike))
+                   key=lambda r: (-r.gamma*r.oi, abs(r.strike-spot), r.strike), default=None)
+        if not best:
+            raise Rejection("no_positive_wall_"+side)
         walls.append(best.strike)
     return (*walls, min(r.quoted for r in valid)+30, len(valid), len(rows))
 
@@ -94,9 +129,12 @@ class Study:
         self.stats = dict(quotes=0, chains=0, chain_errors=0, quote_errors=0, storage_errors=0)
         self.stop = threading.Event()
         self.depth = stock_depth
-        self.public = Endpoint(600, 6)
+        self.public = Endpoint(600, 8, label="spy_chains")
+        self.chain_streak = 0
+        self.quote_failed = False
         self.next_chain = 0.
         self.wall = self.spot = None
+        self.committed_wall = None
         self.samples = ()
 
     def chart(self, contract, now):
@@ -130,16 +168,33 @@ class Study:
                                         side="both" if wall[3] == wall[4] else hit["option"],
                                         strike=hit["strike"]))
 
+    def failed_refresh(self, exc):
+        self.stats["chain_errors"] += 1
+        self.chain_streak += 1
+        reason = exc.reason if isinstance(exc, Rejection) else "provider" if isinstance(exc, FeedError) else "processing"
+        # Two early repairs per failure run, inside the same account budget.
+        # Never renew, extend or clear the last independently validated wall.
+        repairable = isinstance(exc, (Rejection, TransportError))
+        delay = (1, 3)[self.chain_streak-1] if repairable and self.chain_streak <= 2 else 10
+        if isinstance(exc, AccessError):
+            delay = 60
+        delay = max(delay, getattr(exc, "retry", 0))
+        diagnostics.event("spy_chain", reason, retry=delay, streak=self.chain_streak,
+                          **(exc.fields if isinstance(exc, Rejection) else {}))
+        return delay
+
     async def refresh(self, collector):
         while True:
             now, client = time.time(), collector.public_client
             day, spot = active_day(now), self.spot
             if (not day or not spot or not 0 <= now-spot[0] <= 2 or not client
                     or not client.token or not client.path or client.paused
-                    or not client.retry_at <= time.monotonic() < client.renew):
+                    or not client.retry_at <= time.monotonic() < client.renew
+                    or self.public.snapshot(time.monotonic())["rpm"] >= self.public.target):
                 await asyncio.sleep(.5)
                 continue
             try:
+                token, path = client.token, client.path
                 answer = await client.request(client.path+"option-chain",
                                               dict(instrument=SPY, expirationDate=day.isoformat()),
                                               timed=True, research=self.public)
@@ -149,18 +204,22 @@ class Study:
                 raw, ns = answer
                 spot = self.spot
                 if not spot or not 0 <= time.time()-spot[0] <= 2 or active_day(spot[0]) != day:
-                    raise ValueError("Missing SPY midpoint")
+                    raise Rejection("missing_midpoint")
                 levels = await asyncio.to_thread(rank, raw, ns/1e9, spot[1])
                 now = time.time()
+                if (client is not collector.public_client or token != client.token or path != client.path
+                        or client.paused):
+                    raise Rejection("session_changed")
                 if not ns/1e9 <= now < levels[2] or active_day(now) != day:
-                    raise ValueError("Stale SPY chain")
+                    raise Rejection("stale_chain")
+                if not 0 <= now-spot[0] <= 2:
+                    raise Rejection("stale_midpoint")
                 self.wall = (now, ns/1e9, spot[1], *levels)
+                self.chain_streak = 0
                 self.stats.update(chains=self.stats["chains"]+1, last_chain=now)
                 delay = 10
             except Exception as exc:
-                self.wall = None
-                self.stats["chain_errors"] += 1
-                delay = max(10, getattr(exc, "retry", 0))
+                delay = self.failed_refresh(exc)
             self.next_chain = time.monotonic()+delay
             await asyncio.sleep(delay)
 
@@ -205,11 +264,17 @@ class Study:
                 received = ns/1e9
                 at, bid, ask = midpoint(raw, received)
                 self.spot = (at, (bid+ask)/2)
+                self.quote_failed = False
             except Exception as exc:
                 self.spot = None
+                self.quote_failed = True
+                if isinstance(exc, Rejection):
+                    diagnostics.event("spy_quote", exc.reason, **exc.fields)
+                else:
+                    diagnostics.event("spy_quote", "request_failed")
                 self.stats["quote_errors"] += 1
                 day = None
-                self.stop.wait(max(1, getattr(exc, "retry", 0)))
+                self.stop.wait(max(.5 if isinstance(exc, Rejection) else 1, getattr(exc, "retry", 0)))
                 continue
             wall = self.wall
             if not wall or not wall[0] <= received < wall[5]:
@@ -218,6 +283,9 @@ class Study:
                 if wall:
                     db.execute("INSERT OR IGNORE INTO walls VALUES (?,?,?,?,?,?,?,?)", wall)
                 db.execute("INSERT INTO quotes VALUES (?,?,?,?,?)", (received, at, bid, ask, wall and wall[0]))
+            if wall and self.committed_wall != wall[0]:
+                self.committed_wall = wall[0]
+                diagnostics.publication("spy_walls", wall[0])
             # The API reads one immutable snapshot of committed observations.
             # 96 receipts cover the 30-second lookback at the 2 Hz quote budget.
             self.samples = (*self.samples[-95:], (received, at, (bid+ask)/2, wall))

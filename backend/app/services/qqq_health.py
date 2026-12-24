@@ -8,6 +8,7 @@ from statistics import median
 import threading
 import time
 
+from .collection_diagnostics import diagnostics, outcome
 from .qqq_levels import trading
 
 _release = re.match(r"ship-([a-f0-9]{12})-", Path(__file__).resolve().parents[3].name)
@@ -74,7 +75,8 @@ def row_health(state, chains, data, primary):
 
 class Endpoint:
     """Count starts, including failures and retries. Never bank unused starts."""
-    def __init__(self, limit, target=None, *, precise=False, shared=None):
+    def __init__(self, limit, target=None, *, precise=False, shared=None, label=None):
+        self.label = label
         self.limit = limit
         self.target = target or limit
         self.precise = precise
@@ -100,7 +102,8 @@ class Endpoint:
         limit = self.limit if confirmed is None else confirmed
         if not self.limit <= limit <= 1500 or not 0 < target <= limit-self.target:
             raise ValueError("Invalid secondary Webull budget")
-        return Endpoint(limit, target, precise=self.precise, shared=self)
+        return Endpoint(limit, target, precise=self.precise, shared=self,
+                        label="context_"+self.label if self.label else None)
 
     def clock(self):
         # Windows Python 3.12 rounds monotonic() to 15.625 ms. Use one
@@ -132,7 +135,7 @@ class Endpoint:
         self.starts.append(now)
         self.peak_rpm = max(self.peak_rpm, len(self.starts))
 
-    def admit(self, stop):
+    def admit(self, stop, guard=None):
         """Serialize actual starts across all callers, never across HTTP or disk I/O."""
         while not stop.wait(0):
             with self.lock:
@@ -141,6 +144,8 @@ class Endpoint:
                 ready = max(self.next, self.paused_until)
                 if len(self.starts) >= self.target:
                     ready = max(ready, self.starts[-self.target]+60)
+                if ready <= now and guard:
+                    ready = now+guard()
                 if ready <= now:
                     self.next = now + 60/self.target
                     self._record(now)
@@ -149,10 +154,18 @@ class Endpoint:
                 break
         return False
 
-    def finish(self, started, status="ok", retry=0.):
+    def finish(self, started, status="ok", retry=0., **fields):
         with self.lock:
             now = self.clock()
             self.durations.append(round(1000*(now-started)))
+            status = outcome(status)
+            if self.label and (status != "ok" or self.status not in ("ok", "idle")):
+                diagnostics.event(self.label, status if status != "ok" else "recovered",
+                                  latency_ms=self.durations[-1], retry=retry, rpm=len(self.starts),
+                                  since_ok_ms=round(1000*(time.time()-self.success)) if self.success else None,
+                                  **fields)
+                if status != "ok" and not self.label.startswith(("context_", "index_")):
+                    diagnostics.pressure()
             self.status = status
             if status == "ok":
                 self.success = time.time()
@@ -161,7 +174,10 @@ class Endpoint:
                 if status == "http_429":
                     self.throttles += 1
                 if retry:
-                    self.paused_until = max(self.paused_until, now+retry)
+                    if status == "http_429":
+                        self.paused_until = max(self.paused_until, now+retry)
+                    else:
+                        self.next = max(self.next, now+retry)
 
     def snapshot(self, now):
         with self.lock:
@@ -169,7 +185,8 @@ class Endpoint:
             p50, p95 = distribution(self.durations)
             return dict(rpm=len(self.starts), peak_rpm=self.peak_rpm, limit=self.limit, target=self.target,
                         total=self.total, errors=self.errors, throttles=self.throttles,
-                        retry=round(max(0., self.paused_until-now), 2), last_ok=self.success,
+                        retry=round(max(0., self.paused_until-now, self.next-now if self.status != "ok" else 0.), 2),
+                        last_ok=self.success,
                         status=self.status, median_ms=p50, p95_ms=p95)
 
     def peak_second(self, now):
@@ -185,14 +202,15 @@ class Endpoint:
 
 # One owner and one production API process. Directory callers share the same
 # budget. Public rates below are observations, never per-route permissions.
-snapshots = Endpoint(300, 270, precise=True)
-ticks = Endpoint(300, 270, precise=True)
-directory = Endpoint(60, 48)
-subscribe = Endpoint(300, 48)
-stock_depth = Endpoint(300, 120, precise=True)
-stock_snapshots = Endpoint(300, 120, precise=True)
+snapshots = Endpoint(300, 270, precise=True, label="snapshots")
+ticks = Endpoint(300, 270, precise=True, label="trades")
+directory = Endpoint(60, 48, label="directory")
+subscribe = Endpoint(300, 48, label="subscribe")
+stock_depth = Endpoint(300, 120, precise=True, label="spy_depth")
+stock_snapshots = Endpoint(300, 120, precise=True, label="stocks")
 webull = dict(snapshots=snapshots, trades=ticks, directory=directory, subscribe=subscribe)
-public = {name: Endpoint(600, 420) for name in ("chains", "expirations", "quotes", "token", "accounts")}
+public = {name: Endpoint(600, 420, label="public_"+name)
+          for name in ("chains", "expirations", "quotes", "token", "accounts")}
 public_account = Endpoint(600, 420)
 
 

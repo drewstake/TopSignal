@@ -21,6 +21,7 @@ import paho.mqtt.client as mqtt
 import requests
 
 from . import context_feed
+from .collection_diagnostics import error_fields
 from .probabilistic_shadow import cache_root
 from .public_qqq import retry_delay
 from .qqq_health import health as telemetry, status_json, subscribe
@@ -31,6 +32,16 @@ SUBSCRIBE = "/market-data/streaming/subscribe"
 PURPOSE = "webull-qqq-tape-v1"
 MAX_BYTES = 8 * 1024**3
 MIN_FREE = 10 * 1024**3
+
+
+def http_delay(status, headers):
+    value = headers.get("Retry-After")
+    delay = retry_delay(value) if value is not None else 0
+    if status == 429:
+        return max(60, delay)
+    if status == 403:
+        return max(300, delay)
+    return max(.5, delay) if status >= 500 or status in (401, 408) else delay
 
 
 def request(config, path, payload=None):
@@ -45,17 +56,20 @@ def request(config, path, payload=None):
         with http.request("GET" if raw is None else "POST", "https://"+HOST+path,
                           headers=signed, data=raw, allow_redirects=False, timeout=(3, 5)) as reply:
             if reply.status_code != 200:
-                if path == SUBSCRIBE and reply.status_code == 429:
-                    raise FeedFailure("http_429", max(60, retry_delay(reply.headers.get("Retry-After"))))
+                if path == SUBSCRIBE:
+                    raise FeedFailure("http_"+str(int(reply.status_code)),
+                                      http_delay(reply.status_code, getattr(reply, "headers", {})),
+                                      **error_fields(reply))
                 raise FeedFailure("http_"+str(int(reply.status_code)))
             return None if path == SUBSCRIBE else reply.json()
 
 
 class FeedFailure(Exception):
     """Only internal labels and HTTP status codes are suitable for health output."""
-    def __init__(self, label, retry=0):
+    def __init__(self, label, retry=0, **fields):
         super().__init__(label)
         self.retry = retry
+        self.fields = fields
 
 
 def owner_hash(root):
@@ -321,7 +335,7 @@ def enroll(stop, cfg, session_id):
                                      sub_types=["QUOTE", "TICK"]))
     except Exception as exc:
         subscribe.finish(started, str(exc) if isinstance(exc, FeedFailure) else "unavailable",
-                         getattr(exc, "retry", 0))
+                         getattr(exc, "retry", 0), **getattr(exc, "fields", {}))
         raise
     subscribe.finish(started)
     return True
@@ -409,8 +423,9 @@ def record(stop, path, root):
                 except OSError:
                     pass
             streak = 0 if time.monotonic()-started > 60 else min(5, streak+1)
-            delay = 60 if state.startswith("http_") or state in {"storage_error", "low_disk"} else min(
-                60, 5*2**max(0, streak-1))
+            delay = min(60, (2 if state == "http_401" else 5)*2**max(0, streak-1))
+            if state in {"storage_error", "low_disk", "http_400", "http_404", "http_417"}:
+                delay = 60
             stop.wait(max(delay, getattr(exc, "retry", 0)))
 
 

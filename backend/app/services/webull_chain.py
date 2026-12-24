@@ -3,25 +3,24 @@ from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import ExitStack
 from itertools import islice
-from datetime import date, datetime, timezone
+from datetime import date, datetime
 from decimal import Decimal
 import sqlite3
 import threading
 import time
-from uuid import uuid4
 import zlib
 
 import requests
 
 from . import context_feed
-from .public_qqq import retry_delay
 from .qqq_chain import STORE, book, closing_progress, save
 from .qqq_health import directory as listing, health, snapshots
 from .qqq_writer import SnapshotWriter
 from .webull_rotation import PriorityRotation
 from .qqq_levels import OSI, TRADING_TZ, Option, greek, optional, session, signed_delta, size
-from .webull_qqq import HOST, PATH, headers
-from .webull_tape import FeedFailure, load_config, owner_hash, report
+from .webull_http import get, market_config as load_config
+from .webull_qqq import HOST, PATH
+from .webull_tape import FeedFailure, owner_hash, report
 
 LIST = "/trading/instruments/options/contracts/list"
 
@@ -91,8 +90,9 @@ class Rotation:
 
     def resume(self, path, state, now, receipts):
         codes = state.universe()
+        targets = {}
         try:
-            seen, active = closing_progress(path, state, codes, now)
+            seen, active = closing_progress(path, state, codes, now, targets)
         except (OSError, sqlite3.Error, zlib.error, KeyError, TypeError, ValueError):
             # A fresh pass can still succeed if the old archive was unreadable.
             receipts["resume_failed"] = True
@@ -102,6 +102,7 @@ class Rotation:
         # The trade reader independently excludes successful closing polls.
         # A crash between the snapshot and the poll must not lose its activity.
         with state.lock:
+            state.targets.update(targets)
             for code, activity in active.items():
                 state.pending.setdefault(code, activity)
         self.wide.extend(c for c in codes if c not in seen)
@@ -159,28 +160,6 @@ class ReceiptClock:
                     return now
                 time.sleep(.002)
             raise FeedFailure("local_clock")
-
-
-def get(http, stop, gate, cfg, endpoint, query, *, clock=None):
-    if not gate.admit(stop):
-        raise FeedFailure("stopped")
-    started = gate.clock()
-    try:
-        stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        signed = headers(cfg, query, stamp, uuid4().hex, path=endpoint)
-        with http.get("https://"+HOST+endpoint, params=query, headers=signed,
-                      timeout=(2, 4), allow_redirects=False) as response:
-            if response.status_code != 200:
-                retry = max(60, retry_delay(response.headers.get("Retry-After"))) if response.status_code == 429 else 0
-                raise FeedFailure("http_"+str(response.status_code), retry)
-            raw = response.json()
-            received = clock() if clock else time.time_ns()
-    except Exception as exc:
-        gate.finish(started, str(exc) if isinstance(exc, FeedFailure) else "unavailable",
-                    getattr(exc, "retry", 0))
-        raise
-    gate.finish(started)
-    return raw, received, started
 
 
 def pipeline(stop, root, owner, state, cfg, folder, receipts):

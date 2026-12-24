@@ -71,7 +71,10 @@ up to twice per second. Rotate trade requests at up to 270 per minute,
 roughly once every two seconds per symbol. The first 161 seconds of HTTP
 collection had eight full 200-row stock windows. The host verified 1,000
 rows on NVDA and SPY. Use 1,000 during the first 15 and last ten regular
-minutes and for 90 seconds after a stock returns 100 or more new trades.
+minutes, through the following 15 minutes and for 90 seconds after a
+stock returns 100 or more new trades during regular hours. Count back
+from the equity close, including 13:00 ET on a short day. A transport
+failure preserves the per-symbol busy deadline and watermark.
 Use 500 elsewhere in regular hours and 200 outside them. Only trades
 within three seconds and in the active session qualify. A per-symbol
 millisecond watermark filters overlap. Late additions at the same timestamp
@@ -97,8 +100,22 @@ failures and retries. The Health table shows partitions separately.
 The process has one scanner per role. Each auxiliary partition has its own
 spacing and cannot borrow primary starts. All callers on a throttled route
 share its cooldown, at least 60 seconds after HTTP 429. The scanner retries
-transport errors with bounded exponential backoff. QQQ receives no additional
-options calls. Context reuses core and wall quotes and observed prints.
+short transport errors, 408 and server failures once on high-rate routes.
+Every retry uses normal admission, a new UTC timestamp, nonce and signature.
+Slower partitions wait for the next scheduled read. A 403 pauses the
+affected partition for at least five minutes. Explicit longer provider
+delays take precedence. Context reuses QQQ core and wall quotes and
+observed prints.
+
+Market GET workers periodically check the sealed credential revision.
+After HTTP 401, concurrent denials for one credential generation initiate
+one reload. One signed market read probes recovery across the existing
+workers after 0.5 seconds. Success releases the other callers. Further
+denials wait 2, 5, 15, 30, 60 and then 120 seconds. No token creation,
+verification prompt, clock change or stream reconnection is triggered by
+a market GET. If denials persist, check Windows time, the rejection
+category and the owner's [Webull token status](https://developer.webull.com/apis/docs/faq/).
+The installed file does not record a live token expiration deadline.
 Regular-hours snapshot targets per 12 available slots are five NDX, three
 SPX and two each SPY and VIX. Trade targets are three NDX, four SPX, three
 SPY and two VIX. Inactive routes yield their slots. Each batch samples up
@@ -137,6 +154,14 @@ spacing. Index work allows at most 120 starts per rolling minute and yields
 at 360 total account starts in that period. These are local budgets.
 The account still honors a provider throttle. After one, optional index
 reads wait at least two minutes and respect any longer provider delay.
+
+At selection and again at transport handoff, require current QQQ publications,
+healthy snapshot and print polling, no pending Public archive write and no
+active ETF recovery hold. During equity hours also require a current QQQ
+stream quote, live SPY wall and eligible SPY midpoint. An unsuccessful
+SPY refresh suspends optional reads even if the previous wall still qualifies.
+Index coverage can therefore fall during disruptions. The existing Webull
+flow workers keep their own partitions.
 
 During the regular options session, refresh each active calendar every
 five minutes. Request a combined cash quote when due during equity hours.
@@ -179,6 +204,28 @@ The separate prints table preserves
 first-observed recent executions for sampled non-QQQ contracts. Existing
 QQQ archives remain independent. No raw response, credential, PostgreSQL
 migration or cloud copy is involved.
+
+### Diagnosing interruptions
+
+Inspect the existing compressed Context frames in receipt order. A
+`collection_events` entry contains a route, internal reason, time and
+numeric evidence. HTTP failures include status, elapsed milliseconds,
+rolling starts, retry delay and, when available, an allowlisted cause
+and server Date offset. The latter includes network time and HTTP clock
+rounding. Treat it as an estimate. The first following HTTP success
+records recovery. SPY rejections identify the affected side and count
+missing gamma, OI and quote timestamps, stale and future marks. A series
+can fail several checks. A stock cut carries the zero-based basket index
+in NVDA, AAPL, MSFT, AMZN, GOOGL, META, AVGO, TSLA, SPY order.
+
+Approximately every ten seconds `collection_rates` holds endpoint counters,
+rolling starts, median and p95 latency, last success and throttle state.
+The local Public account meter counts starts only. Check `diagnostic_drops`
+for overflow of the 512-event buffer. A process exit can lose events awaiting
+the next committed frame. Counters reset on restart. Measure intervals
+across restarts directly from the ETF archives. Allow roughly 250 MiB per
+month at 1 KiB compressed per ten-second sample plus event and SQLite
+overhead within the existing Context budget. Check actual growth after rollout.
 
 December 23 preflight found about 916 GiB free on D, 59 GiB on C and an
 88 MiB local execution database. At 86,400 frames per day, roughly 3–6 KiB

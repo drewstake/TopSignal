@@ -211,7 +211,7 @@ def parse_option(row, day, side, *, pattern=OSI):
                   *(greek(greeks.get(k)) for k in ("theta", "vega", "rho")))
 
 
-def parse_chain(chain, day, *, underlying="QQQ"):
+def parse_chain(chain, day, *, underlying="QQQ", rejections=None):
     if underlying not in ("QQQ", "SPY") or chain["baseSymbol"] != underlying:
         raise ValueError("Unexpected underlying")
     rows, counts = {}, Counter()
@@ -222,8 +222,13 @@ def parse_chain(chain, day, *, underlying="QQQ"):
         for raw in chain[key]:
             try:
                 row = parse_option(raw, day, side, pattern=OSI if underlying == "QQQ" else SPY_OSI)
-            except (TypeError, ValueError, OverflowError, KeyError, AttributeError):
+            except (TypeError, ValueError, OverflowError, KeyError, AttributeError) as exc:
                 counts["invalid"] += 1
+                if rejections is not None:
+                    reason = {"Nonstandard series": "nonstandard", "Adjusted contract": "adjusted",
+                              "Crossed option quote": "crossed", "Invalid open interest": "invalid_oi",
+                              "Invalid number": "number", "Out of range": "range"}.get(str(exc), "malformed")
+                    rejections[reason] += 1
                 continue
             identity = (side, row.strike)
             if identity in rows:
