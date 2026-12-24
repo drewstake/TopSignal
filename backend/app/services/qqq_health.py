@@ -166,6 +166,8 @@ class Endpoint:
                                   **fields)
                 if status != "ok" and not self.label.startswith(("context_", "index_")):
                     diagnostics.pressure()
+                if self.label in ("snapshots", "trades") and status in ("timeout", "transport"):
+                    diagnostics.stall()
             self.status = status
             if status == "ok":
                 self.success = time.time()

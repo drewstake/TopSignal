@@ -68,14 +68,22 @@ and recent trades. On peteamdpc a single stock snapshot request returned
 all nine names with timed bid, ask and last prices. Each observation uses
 the freshest valid price and prefers a checked midpoint on a tie. Poll
 up to twice per second. Rotate trade requests at up to 270 per minute,
-roughly once every two seconds per symbol. The first 161 seconds of HTTP
+roughly once every two seconds per symbol during an ordinary rotation. The first 161 seconds of HTTP
 collection had eight full 200-row stock windows. The host verified 1,000
 rows on NVDA and SPY. Use 1,000 during the first 15 and last ten regular
 minutes, through the following 15 minutes and for 90 seconds after a
 stock returns 100 or more new trades during regular hours. Count back
 from the equity close, including 13:00 ET on a short day. A transport
 failure preserves the per-symbol busy deadline and watermark.
-Use 500 elsewhere in regular hours and 200 outside them. Only trades
+Keep NVDA, AAPL, MSFT and AVGO at 1,000 during regular hours. Use 500
+for the remaining quiet names and 200 outside the expanded windows.
+In the first two minutes NVDA gets three turns per eleven starts.
+If at least 600 new NVDA prints arrive at over about 1,050 per second,
+shorten its interval to three starts for five seconds during that opening
+window. After the first two minutes a full response or 600 new trades
+gives the latest busy name an extra turn for 30 seconds. Every ordinary
+turn remains in order. Check the other symbols for slower visits and
+freshness losses during a burst. No additional request budget is used. Only trades
 within three seconds and in the active session qualify. A per-symbol
 millisecond watermark filters overlap. Late additions at the same timestamp
 can be missed. Count each received batch once even if the corresponding
@@ -206,6 +214,29 @@ QQQ archives remain independent. No raw response, credential, PostgreSQL
 migration or cloud copy is involved.
 
 ### Diagnosing interruptions
+
+When the dedicated QQQ tape and both primary Webull HTTP routes go
+quiet together for over 2.5 seconds, or a primary snapshot or print
+request times out or loses transport, defer auxiliary option work for
+ten seconds from the latest detection. Optional Public index reads
+also yield. QQQ can recheck a missed pair once locally during recovery,
+within its existing cycle allowance. It still requires matching delivery,
+current clocks, recorder quality and the original synchronization limits.
+The independent MNQ task and dedicated QQQ socket keep their own lifecycles.
+
+Compare `collection_host` in regular equity frames with the QQQ tape,
+MNQ segments and provider times. These passive Windows measurements
+include cumulative TCP retransmits, resets and segment counts by IP
+version, available RAM and system CPU times. The busiest operational
+Ethernet interface by unicast count contributes byte, error and discard
+counters once, even when multiple filters mirror it. Difference samples
+only over the same interface and uptime, allowing for 32-bit rollover.
+The counters cover the host and cannot identify an individual provider.
+CPU busy fraction is one minus the idle delta divided by the total delta.
+Inspect `gap_timing` for request time including admission and retry,
+plus the previous commit time. Context records saves taking at least
+one second as `slow_save`. Allow roughly 7 MiB per full regular session
+at 300 bytes per second in the existing capped Context archive.
 
 Inspect the existing compressed Context frames in receipt order. A
 `collection_events` entry contains a route, internal reason, time and

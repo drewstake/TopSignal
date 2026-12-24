@@ -56,6 +56,55 @@ def test_continuous_round_robin_uses_own_budget_and_queue(worker):
     assert len(worker.stock_tick_watermarks) == 9
 
 
+def test_opening_rotation_keeps_every_name_and_bounds_nvda_revisits(worker):
+    worker.clock.now = OPEN
+    gen = ticks.collect(worker, None, {})
+    for _ in range(270):
+        worker.clock.now += next(gen)
+    assert worker.stock_ticks.total == 270 and worker.clock.now >= OPEN+60-.001
+    counts = Counter(worker.calls)
+    assert set(counts) == set(feed.BASKET)
+    assert min(counts.values()) >= 24
+    turns = [i for i, s in enumerate(worker.calls) if s == "NVDA"]
+    assert max(b-a for a, b in zip(turns, turns[1:])) == 4
+    assert [s for s in worker.calls if s != "NVDA"][:16] == list(feed.BASKET[1:])*2
+
+
+def test_subsecond_full_opening_window_accelerates_briefly_and_keeps_the_cut(worker, monkeypatch):
+    worker.clock.now = OPEN+60
+    def fetch(http, stop, gate, cfg, path, query):
+        at = worker.clock.now
+        return dict(symbol="NVDA", result=[trade(at-i*.00089) for i in range(1000)]), int(at*1e9), at
+    monkeypatch.setattr(ticks, "get", fetch)
+    next(ticks.collect(worker, None, {}))
+    assert worker.stock_tick_cuts == 1
+    turns = [ticks.next_stock(worker, worker.clock.now) for _ in range(12)]
+    assert turns[2::3] == ["NVDA"]*4
+    assert [s for s in turns if s != "NVDA"] == list(feed.BASKET[1:])
+    worker.clock.now += 5
+    assert [ticks.next_stock(worker, worker.clock.now) for _ in range(3)] == list(feed.BASKET[1:4])
+
+
+def test_busy_stock_gets_bounded_extra_turns_then_reverts(worker, monkeypatch):
+    worker.clock.now = OPEN+1800
+    seen = []
+    def get(http, stop, gate, cfg, path, query):
+        name = query["symbol"]
+        seen.append((name, int(query["count"])))
+        now = worker.clock.now
+        rows = [trade(now-i/1000) for i in range(650)] if len(seen) == 2 else []
+        return dict(symbol=name, result=rows), int(now*1e9), now
+    monkeypatch.setattr(ticks, "get", get)
+    gen = ticks.collect(worker, None, {})
+    for _ in range(20):
+        next(gen)
+    assert [i for i, (s, _) in enumerate(seen) if s == "AAPL"] == [1, 6, 11, 16]
+    assert all(n == 1000 for s, n in seen if s in {"AAPL", "AVGO", "MSFT", "NVDA"})
+    assert worker.stock_tick_cuts == 0
+    worker.clock.now += 31
+    assert [ticks.next_stock(worker, worker.clock.now) for _ in range(9)] == list(feed.BASKET)
+
+
 def test_basket_does_not_depend_on_qqq_and_sleeps_while_closed(worker, monkeypatch):
     gen = ticks.collect(worker, None, {})
     worker.clock.now = OPEN-6*3600
@@ -109,7 +158,7 @@ def test_adaptive_window_only_changes_the_next_request_for_the_busy_symbol(worke
         return dict(symbol=query["symbol"], result=rows), int(at*1e9), at
     monkeypatch.setattr(ticks, "get", get)
     gen = ticks.collect(worker, None, {})
-    for index, delta in [(0, 0), (1, 1), (0, 1), (0, 90)]:
+    for index, delta in [(3, 0), (4, 1), (3, 1), (3, 90)]:
         worker.cursors["stock_ticks"] = index
         worker.clock.now += delta
         next(gen)

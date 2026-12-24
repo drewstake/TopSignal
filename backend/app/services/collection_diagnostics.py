@@ -14,6 +14,15 @@ class Diagnostics:
         self.sequence = self.dropped = 0
         self.published = {}
         self.pressure_until = 0.
+        self.stall_until = 0.
+
+    def stall(self):
+        with self.lock:
+            self.stall_until = time.monotonic()+10
+            self.pressure_until = max(self.pressure_until, self.stall_until)
+
+    def recovering(self):
+        return time.monotonic() < self.stall_until
 
     def event(self, route, reason, **values):
         # Local labels only. Never accept headers, paths, response text, exception

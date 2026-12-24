@@ -489,6 +489,40 @@ def test_recovery_requires_new_valid_pair_and_distinguishes_invalid_samples(monk
     assert fault.value.phase == "basis" and len(c.basis.pairs) == 1
 
 
+@pytest.mark.parametrize("stall,fault,delivery,success", [
+    (True, "synchronization", CONTRACT, True),
+    (False, "synchronization", CONTRACT, False),
+    (True, "recorder_quality", CONTRACT, False),
+    (True, "midpoint", "CON.F.US.MNQ.M27", False),
+])
+def test_shared_stall_allows_one_bounded_local_pair_only(monkeypatch, tmp_path, stall, fault, delivery, success):
+    c = feed.Collector()
+    c.owner, c.delivery = OWNER, CONTRACT
+    clock = SimulatedClock()
+    monkeypatch.setattr(feed, "time", clock)
+    monkeypatch.setattr(feed.diagnostics, "recovering", lambda: stall)
+    async def wait(seconds):
+        clock.wait(seconds)
+    monkeypatch.setattr(feed.asyncio, "sleep", wait)
+    calls = []
+    async def read(status, root, client):
+        calls.append(client)
+        if len(calls) == 1:
+            raise feed.PairUnavailable(fault)
+        return Quote(641, clock.time()-.25), delivery, Quote(26145, clock.time()-.4)
+    monkeypatch.setattr(c, "read_pair", read)
+    job = c.synchronized(tmp_path/"absent", tmp_path, feed.PairUnavailable("midpoint"), "public", 990)
+    if success:
+        assert asyncio.run(job)[1] == CONTRACT
+        assert len(c.basis.pairs) == 1
+    else:
+        with pytest.raises(feed.PairUnavailable):
+            asyncio.run(job)
+        assert not c.basis.pairs
+    assert calls == (["public", None] if stall and fault != "recorder_quality" else ["public"])
+    assert clock.now <= 1002.5
+
+
 @pytest.mark.parametrize("fault", ["different_connection", "preconnect_book", "subscribing",
                                    "missing_clock", "preconnect_health", "reversed_book"])
 def test_recorder_reconnect_requires_a_coherent_pair_of_receipts(monkeypatch, tmp_path, fault):

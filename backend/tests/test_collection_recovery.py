@@ -11,7 +11,7 @@ import zlib
 import pytest
 import requests
 
-from app.services import (collection_diagnostics as audit, qqq_chain, qqq_health, qqq_reconciliation,
+from app.services import (collection_diagnostics as audit, collection_host, qqq_chain, qqq_health, qqq_reconciliation,
                           webull_context, webull_http as http, webull_options as op)
 from app.services.webull_tape import FeedFailure
 
@@ -147,6 +147,44 @@ def test_private_diagnostics_survive_reopen_without_response_text(tmp_path, monk
     assert len(events.read()[0]) == 1
 
 
+def test_host_counters_do_not_sum_virtual_copies_or_collect_identifiers():
+    def table(ptr, size, ordered):
+        table = ptr._obj
+        table.count = 4
+        for row, index in zip(table.rows, (20, 5, 3, 2)):
+            row.index, row.kind, row.status = index, 6, 5
+            row.unicast, row.errors, row.discards = 500, 7, 14
+            row.address[0] = 123
+        table.rows[2].status = 0
+        table.rows[3].kind = 24
+        return 0
+    def tcp(values, family):
+        values[11] = family
+        return 0
+    kernel = SimpleNamespace(GetSystemTimes=lambda *_: False, GlobalMemoryStatusEx=lambda *_: False)
+    ip = SimpleNamespace(GetIfTable=table, GetTcpStatisticsEx=tcp)
+    assert collection_host.c.sizeof(collection_host._Interface) == 860
+    assert collection_host._counters(kernel, ip) == dict(interface=5, errors=7, discards=14, rx=0, tx=0,
+        resets4=0, resets6=0, in4=0, out4=0, in6=0, out6=0, retransmits4=2, retransmits6=23)
+
+
+def test_qqq_stall_yields_only_optional_work_without_releasing_cooldowns(monkeypatch):
+    counters = audit.Diagnostics()
+    monkeypatch.setattr(qqq_health, "diagnostics", counters)
+    gate = qqq_health.Endpoint(300, 270, label="snapshots")
+    auxiliary = gate.reserve(24)
+    auxiliary.finish(auxiliary.clock(), "timeout", .5)
+    assert not counters.recovering()
+    gate.finish(gate.clock(), "timeout", .5)
+    assert counters.recovering() and counters.pressure_until >= counters.stall_until
+    assert gate.next > gate.clock()
+    auxiliary.finish(auxiliary.clock(), "http_429", 120)
+    assert gate.paused_until > gate.clock()+119
+    deadline = counters.stall_until
+    monkeypatch.setattr(audit, "time", SimpleNamespace(monotonic=lambda: deadline))
+    assert not counters.recovering()
+
+
 def tick(offset, qty=1):
     return dict(time=str(START+offset), volume=str(qty), price="1.25", side="B")
 
@@ -175,6 +213,107 @@ def test_premarket_separate_from_regular_and_asof_volume(db, monkeypatch):
     assert db.execute("SELECT observed,status FROM reconciliation").fetchone() == (15, "matched")
     assert not qqq_reconciliation.benchmark(10, HOURS[0]-86400, HOURS[0], *HOURS)
     assert not qqq_reconciliation.benchmark(10, HOURS[0]+5, HOURS[0], *HOURS)
+
+
+def test_early_overlap_recovers_rolled_off_quantity_without_touching_regular_flow(db, monkeypatch):
+    clock = SimpleNamespace(now=HOURS[0]-1800)
+    clock.time = lambda: clock.now
+    clock.time_ns = lambda: round(clock.now*1e9)
+    clock.perf_counter = time.perf_counter
+    monkeypatch.setattr(op, "time", clock)
+    early = [tick(-3000000-i) for i in range(1141)]
+    current = [tick(i+1) for i in reversed(range(59))]
+    lost = tick(-7100000, 298)
+    calls = []
+    def prints(cfg, code, limit):
+        calls.append((code, limit))
+        return early+[lost] if clock.now < HOURS[0] else current+early
+    client = SimpleNamespace(prints=prints, stop=Event())
+    for _ in range(2):
+        op.premarket_pass(db, client, {}, [CODE], HOURS[0], clock.now+30)
+    assert not db.execute("SELECT 1 FROM prints").fetchone()
+    assert not db.execute("SELECT 1 FROM polls").fetchone()
+    assert not db.execute("SELECT 1 FROM reconciliation").fetchone()
+    clock.now = HOURS[0]+10
+    target = qqq_reconciliation.benchmark(1498, HOURS[0]+.059, HOURS[0]+1, *HOURS)
+    assert op.poll(db, client, {}, CODE, HOURS, "session", target=target)[:2] == (59, 0)
+    assert calls == [(CODE, 1200)]*3
+    assert db.execute("SELECT count(*),sum(volume) FROM premarket_prints").fetchone() == (1142, 1439)
+    assert db.execute("SELECT observed,status FROM reconciliation").fetchone() == (1498, "matched")
+    assert db.execute("SELECT sum(volume) FROM prints").fetchone()[0] == 59
+
+
+def test_premarket_deadlines_and_session_filters(db, monkeypatch):
+    start = HOURS[0]
+    for lead in op.EARLY_READS:
+        assert op.premarket_slot(start-lead+20, start) == start-lead
+        assert op.premarket_slot(start-lead+60, start) is None
+    assert op.premarket_slot(start-120, start) is None
+    assert op.premarket_slot(start, start) is None
+    clock = SimpleNamespace(time=lambda: start-280, time_ns=lambda: int((start-280)*1e9))
+    monkeypatch.setattr(op, "time", clock)
+    rows = [tick(-290000), tick(-300000), tick(-300001), tick(-7200001)]
+    calls = []
+    client = SimpleNamespace(stop=Event(), prints=lambda *args: calls.append(args) or rows)
+    op.premarket_pass(db, client, {}, [CODE]*100, start, start-205)
+    op.premarket_pass(db, client, {}, [CODE], start, start-280)
+    client.stop.set()
+    op.premarket_pass(db, client, {}, [CODE], start, start-205)
+    assert len(calls) == 84
+    assert db.execute("SELECT trade_ms FROM premarket_prints").fetchall() == [(START-300001,)]
+
+
+def test_wide_overlap_includes_next_expiry_wing_without_changing_core():
+    symbols = [f"QQQ2612{expiry}{side}{strike*1000:08d}"
+               for expiry in (24, 28) for side in "CP" for strike in range(669, 690)]
+    core = op.nearest(symbols, 679)
+    early = op.nearest(symbols, 679, widths=op.EARLY_WIDTHS)
+    assert len(early) == 84 and len(core) == 44 and set(core) < set(early)
+    assert "QQQ261228P00669000" in set(early)-set(core)
+
+
+def test_busy_qqq_contract_skips_redundant_small_read_and_cools(db, monkeypatch):
+    monkeypatch.setattr(op.time, "time", lambda: HOURS[0]+50)
+    schedule = op.Schedule()
+    calls = []
+    def prints(cfg, code, count):
+        calls.append(count)
+        return [tick(100-i) for i in range(100)]
+    for _ in range(3):
+        op.poll(db, SimpleNamespace(prints=prints), {}, CODE, HOURS, "session", schedule=schedule)
+    assert calls == [1200, 1200, 100]
+    assert db.execute("SELECT count(*) FROM prints").fetchone()[0] == 100
+
+
+def test_poll_store_keeps_wal_between_batches_but_commits_each_poll(tmp_path, monkeypatch):
+    checks = []
+    monkeypatch.setattr(op, "capacity", checks.append)
+    monkeypatch.setattr(op.time, "time_ns", lambda: (START+50000)*1_000_000)
+    with closing(op.PollStore()) as store:
+        with store.sweep(tmp_path) as first:
+            assert first.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+            assert first.execute("PRAGMA synchronous").fetchone() == (2,)
+            assert first.execute("PRAGMA wal_autocheckpoint").fetchone()[0] > 0
+            op.poll(first, SimpleNamespace(prints=lambda *_: [tick(1)]), {}, CODE, HOURS, "session")
+        assert not first.in_transaction
+        path = tmp_path/"options.sqlite3"
+        with closing(sqlite3.connect(path.as_uri()+"?mode=ro", uri=True)) as reader:
+            assert reader.execute("SELECT count(*) FROM polls").fetchone() == (1,)
+        with store.sweep(tmp_path) as second:
+            assert first is second
+        assert checks == [tmp_path]*2
+        def full(folder):
+            raise FeedFailure("low_disk")
+        with monkeypatch.context() as change:
+            change.setattr(op, "capacity", full)
+            with pytest.raises(FeedFailure, match="low_disk"), store.sweep(tmp_path):
+                pytest.fail("Low disk allowed another poll")
+        with pytest.raises(sqlite3.ProgrammingError):
+            first.execute("SELECT 1")
+        with store.sweep(tmp_path) as reopened:
+            assert reopened.execute("SELECT count(*) FROM prints").fetchone() == (1,)
+    with pytest.raises(sqlite3.ProgrammingError):
+        reopened.execute("SELECT 1")
 
 
 def test_missing_print_repaired_after_restart_without_fabricating_or_retiming(db, tmp_path, monkeypatch):

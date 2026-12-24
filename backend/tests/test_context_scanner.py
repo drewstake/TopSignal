@@ -1,5 +1,6 @@
 """No credentials or network. Exercise the secondary Webull worker with a fake clock."""
 from collections import Counter
+from concurrent.futures import Future
 from datetime import date, timedelta
 from threading import Event
 
@@ -74,6 +75,49 @@ def test_budgets_preserve_core_and_share_backoff_on_one_route_only(worker):
     assert worker.snapshots.admit(scan.time) and scan.time.now == AT+140
     worker.stop.set()
     assert not worker.snapshots.admit(worker.stop)
+
+
+def test_spy_target_requires_listing_and_current_request_and_only_uses_auxiliary_gate(worker, monkeypatch):
+    code = "SPY261222C00740000"
+    put = code.replace("C", "P")
+    pending = worker.inbox.spy_requests
+    def enqueue(deadline=AT+3):
+        result = Future()
+        pending.put_nowait((DAY, (code, "SPY261222C00742000"), deadline, result))
+        return result
+    unlisted = enqueue()
+    assert not worker.spy_refresh(None, {}) and unlisted.result() is None
+    worker.rotation.inventory["SPY", DAY, DAY] = [(740, code, put)]
+    cancelled = enqueue()
+    cancelled.cancel()
+    assert not worker.spy_refresh(None, {})
+    expired = enqueue(AT)
+    assert not worker.spy_refresh(None, {}) and expired.result() is None
+    row = dict(symbol=code, delay_minutes=0, strike_price="740", quote_time=int(AT*1000),
+               bid="1", ask="1.1", open_interest="300", gamma=".1")
+    def fetch(http, stop, gate, cfg, path, query):
+        assert gate is worker.snapshots and gate.admit(scan.time)
+        assert path == scan.PATH and query == dict(category="US_OPTION", symbols=code)
+        return [row], int(AT*1e9), AT
+    monkeypatch.setattr(scan, "get", fetch)
+    result = enqueue()
+    assert worker.spy_refresh(None, {})
+    assert result.result()[1][code].source == "webull"
+    assert qqq_health.snapshots.total == 0 and worker.snapshots.total == 1
+    for field, bad in [("delay_minutes", 15), ("bid", 2), ("multiplier", 10),
+                       ("symbol", put), ("quote_time", int((AT+100)*1000))]:
+        with monkeypatch.context() as change:
+            change.setitem(row, field, bad)
+            attempt = enqueue(scan.time.now+3)
+            assert worker.spy_refresh(None, {}) and attempt.result() is None
+
+
+def test_primary_stall_defers_auxiliary_routes_without_consuming_turns(worker, monkeypatch):
+    monkeypatch.setattr(scan.diagnostics, "recovering", lambda: True)
+    assert next(worker.options(None, {})) == .5
+    assert next(worker.listings(None, {})) == .5
+    assert not worker.cursors and not worker.due
+    assert not any(g.total for g in (worker.snapshots, worker.directory, worker.trades))
 
 
 @pytest.mark.parametrize("value, expected", [("true", 24), ("299", 24), ("1501", 24),

@@ -13,6 +13,8 @@ TICKS = "/market-data/stocks/ticks/list"
 COUNT = 200
 DEEP = 1000
 SESSIONS = {"premarket": "PRE", "regular": "RTH", "evening": "ATH"}
+# Full responses observed even outside the auction windows.
+DEEP_STOCKS = {"NVDA", "AAPL", "MSFT", "AVGO"}
 
 
 def _trades(data, symbol, received, previous, limit=COUNT):
@@ -63,6 +65,31 @@ def depth(now, busy_until):
     return COUNT
 
 
+def next_stock(scanner, now):
+    """Interleave the busiest name without skipping any ordinary turn."""
+    basket = context_feed.BASKET
+    cursors = scanner.cursors
+    hours = session(datetime.fromtimestamp(now, TRADING_TZ).date())
+    hot = None
+    if hours and hours[0] <= now < hours[1]-EQUITY_CLOSE_LEAD:
+        if now < hours[0]+120:
+            hot = "NVDA"
+        elif now < getattr(scanner, "stock_hot_until", 0):
+            hot = scanner.stock_hot
+    cursor = cursors["stock_ticks"]
+    symbol = basket[cursor % len(basket)]
+    until_hot = (basket.index(hot)-cursor) % len(basket) if hot else 0
+    spacing = 4
+    if hot and now < hours[0]+120:
+        spacing = 2 if now < getattr(scanner, "nvda_burst_until", 0) else 3
+    if until_hot >= 2 and cursors["since_hot"] >= spacing:
+        cursors["since_hot"] = 0
+        return hot
+    cursors["stock_ticks"] += 1
+    cursors["since_hot"] = 0 if not hot or symbol == hot else cursors["since_hot"]+1
+    return symbol
+
+
 def collect(scanner, http, cfg):
     """Keep the millisecond watermark across retries. Never expand by making extra calls."""
     gate = scanner.stock_ticks
@@ -73,10 +100,11 @@ def collect(scanner, http, cfg):
         if equity_session(now) == "closed":
             yield 1
             continue
-        symbol = context_feed.BASKET[scanner.cursors["stock_ticks"] % len(context_feed.BASKET)]
-        scanner.cursors["stock_ticks"] += 1
+        symbol = next_stock(scanner, now)
         category = "US_ETF" if symbol == "SPY" else "US_STOCK"
         limit = depth(now, busy.get(symbol, 0))
+        if limit == 500 and symbol in DEEP_STOCKS:
+            limit = DEEP
         data, ns, _ = get(http, scanner.stop, gate, cfg, TICKS,
                           dict(symbol=symbol, category=category, count=str(limit)))
         received = ns/1e9
@@ -87,6 +115,13 @@ def collect(scanner, http, cfg):
         if trades:
             if len(trades) >= COUNT//2:
                 busy[symbol] = received+90
+            if len(trades) >= .6*DEEP or len(trades) == limit:
+                scanner.stock_hot, scanner.stock_hot_until = symbol, received+30
+            # A thousand trades can arrive in less than one second near
+            # the open. Temporarily space NVDA by three starts instead of four.
+            if (symbol == "NVDA" and len(trades) >= .6*DEEP
+                    and newest-round(trades[0][0]*1000) < .95*len(trades)):
+                scanner.nvda_burst_until = received+5
             if len(trades) == limit:
                 scanner.stock_tick_cuts += 1
                 diagnostics.event("stock_ticks", "window_cut", symbol_index=context_feed.BASKET.index(symbol),

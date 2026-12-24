@@ -10,9 +10,10 @@ import shutil
 import sqlite3
 import threading
 import time
+from time import perf_counter
 import zlib
 
-from . import context_feed, qqq_health
+from . import collection_host, context_feed, qqq_health
 from .collection_diagnostics import diagnostics
 from .context_options import ContextOptions
 from .context_participation import Participation, equity_session
@@ -364,6 +365,15 @@ class Observer:
                      absent=sorted(missing), failed=self.archive.failed, native_ms=self.native.latency_ms)
         if frame["at"] < now:
             raise ValueError("Clock regression")
+        if equity_session(now) == "regular":
+            stream = frame["connections"]["qqq"]
+            last = max(stream.get(k) or 0 for k in ("since", "quote", "tick"))
+            if (last and now-last > 2.5 and
+                    all(g.success and now-g.success > 2.5 for g in (qqq_health.snapshots, qqq_health.ticks))):
+                diagnostics.stall()
+            counters = collection_host.sample()
+            if counters:
+                frame["collection_host"] = counters
         events, lost = diagnostics.read()
         if events:
             frame["collection_events"] = events
@@ -378,7 +388,12 @@ class Observer:
             frame["diagnostic_drops"] = lost
             self.next_rates = now+10
         saved = self.archive.saved
+        before = perf_counter()
         self.archive.save(frame, prints)
+        elapsed = perf_counter()-before
+        if elapsed >= 1:
+            diagnostics.event("context", "slow_save", elapsed_ms=round(1000*elapsed),
+                              saved=int(self.archive.saved > saved))
         if events and self.archive.saved > saved:
             diagnostics.committed(events[-1]["id"])
         return frame

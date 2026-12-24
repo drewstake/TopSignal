@@ -12,6 +12,8 @@ class Inbox:
         self.owner = owner
         self.queue = Queue(maxsize=4096)
         self.basket = Queue(maxsize=128)
+        # One owner-bound request for the next auxiliary option snapshot slot.
+        self.spy_requests = Queue(maxsize=1)
         self.dropped = 0
 
     def push(self, item, *, auxiliary=False):

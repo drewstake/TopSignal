@@ -15,7 +15,7 @@ Select the active MES delivery in Terminal for dashed red call and green put lin
 
 This forward study starts with the first observed SPY session after activation. It never supplies a signal to trading. The production collector uses the recorder owner, even with no open browser or armed account. Setup comparisons require the worker's existing observation history.
 
-Webull's [stock depth endpoint](https://developer.webull.com/apis/docs/reference/quotes/) supplies SPY best quotes at up to 120 requests per minute with a separate endpoint budget. Public supplies the same-day SPY chain at most once every ten seconds through the existing authenticated account pacer. SPY yields to queued QQQ requests. A provider throttle still applies to the whole Public account. No additional subscription, login or order path is installed.
+Webull's [stock depth endpoint](https://developer.webull.com/apis/docs/reference/quotes/) supplies SPY best quotes at up to 120 requests per minute with a separate endpoint budget. Public supplies the same-day SPY chain on a ten-second cadence with bounded recovery through the existing authenticated account pacer. SPY yields to queued QQQ requests. A provider throttle still applies to the whole Public account. No additional subscription, login or order path is installed.
 
 Use the top same-day call and put by gamma times open interest, with the same strike tie rules as QQQ. SPY requires fresh positive-sided quotes within 15 seconds and valid gamma and OI for at least 90% of the listed strikes within 1% of spot on each side, with at least five strikes per side. Far strikes with missing data are excluded. Levels expire 30 seconds after the oldest included quote. No wall is attached to an earlier receipt. Both ETFs use observed midpoints, with a five-cent maximum spread and two-second quote-age limit.
 
@@ -63,7 +63,7 @@ At six messages per second for 16 hours and about 180 bytes per indexed row, all
 
 Webull supplies primary live QQQ inputs and the only individual [option trades](https://developer.webull.com/apis/docs/reference/option-tick/). Both use the existing sealed Webull tape credential. No order calls. No comparison credential is needed.
 
-The worker starts listing standard QQQ contracts two minutes before open and refreshes ten minutes after each complete listing. Both directory callers share 48 starts per rolling 60 seconds against the documented 60. Early pages can seed polling. Only the final inventory authorizes Webull-only coverage. The option snapshot and tick routes each pace 270 starts per 60 seconds against their own 300, with no catch-up bursts. The non-display subscribe route is conservatively paced at 48 against 300. All Webull calls within each route share the [app-key budget](https://developer.webull.com/apis/docs/rate-limits/), including repairs and expanded trade reads. A 429 pauses that route for at least a minute and respects longer Retry-After values.
+The full standard QQQ directory begins two minutes before open and refreshes ten minutes after each complete listing. Both directory callers share 48 starts per rolling 60 seconds against the documented 60. Early pages can seed polling. Only the final inventory authorizes Webull-only coverage. The option snapshot and tick routes each pace 270 starts per 60 seconds against their own 300, with no catch-up bursts. The non-display subscribe route is conservatively paced at 48 against 300. All Webull calls within each route share the [app-key budget](https://developer.webull.com/apis/docs/rate-limits/), including repairs and expanded trade reads. A 429 pauses that route for at least a minute and respects longer Retry-After values.
 
 Snapshot and option tick pacing use a high-resolution monotonic clock and short sleeps to avoid losing a Windows timer tick on each request. Endpoint spacing, rolling limits, latency and retry deadlines use that same clock. This does not change provider, local receipt or wall publication timestamps. Shutdown is checked again before admission, and long backoffs remain interruptible.
 
@@ -93,6 +93,25 @@ Eastern in `premarket_prints`. The opening break, previous dates and
 other sessions stay excluded. These rows never enter the regular-session
 `prints` table, live flow, wall calculations or trading inputs. This
 captures available overlap only. Earlier prints can already be out of range.
+
+The same HTTP print worker checks a recent, validated QQQ midpoint and
+looks up standard pairs near it during five one-minute start windows.
+At 08:00, 09:00 and 09:15 ET it samples up to 44 contracts. At 08:30
+and 09:25:05 it includes up to 21 paired strikes at each of the first
+two expirations. Each pass stops selecting contracts after 90 seconds.
+There is no late catch-up pass. These reads use the existing shared
+directory and tick limits. Group early rows by mode to distinguish
+first observations in these passes from later overlap. The worst case
+of 300 full, distinct windows adds 360,000 early prints, about 41 MiB
+at 120 bytes each before SQLite overhead. Overlapping rows retain
+their first receipt and normally reduce this substantially.
+
+An active series with 80 or more new regular prints goes directly to
+1,200 on the next visit. This saves a preliminary 100-row request on
+bursts. The print worker keeps its SQLite connection across batches
+to avoid a last-close WAL checkpoint on every turn. Each poll still
+commits with full synchronization. Automatic checkpoints, the size cap,
+capacity checks on every batch and shutdown close remain in effect.
 
 `poll_gaps` records consecutive in-session receipts more than five seconds
 apart. For up to 15 minutes after a gap, prioritize deep reads of contracts
@@ -130,6 +149,20 @@ cadence. Limit SPY to eight starts per rolling minute, sharing Public's
 existing account pacer. An access failure waits a minute and throttles
 respect the account cooldown. The QQQ collector remains the sole owner
 of Public session renewal. See [collection diagnostics](webull-context.md#diagnosing-interruptions).
+
+For insufficient near-spot coverage with stale quotes, request up to
+20 affected or aging series on the next auxiliary Webull snapshot slot.
+The existing worker checks the same-day SPY directory and has a 3.5-second
+response window. If necessary, [Public option quotes](https://public.com/api/docs/resources/market-data/get-quotes)
+can use the existing SPY budget at most once per 30 seconds. A busy
+Public pacer yields immediately. Replacements must cover the exact
+series with a complete, valid quote, gamma and open interest. Recheck
+both sides and the original series count at the new receipt using a
+current midpoint. A repair cannot refresh an old timestamp or extend
+an earlier publication. Both feeds can still report the same stale quote.
+Context events under `spy_refresh` separate initial rejection, replacements
+by source and successful validation. Check actual publications and quote
+links in the SPY study before counting a successful recovery.
 
 ## Webull and Public agreement
 

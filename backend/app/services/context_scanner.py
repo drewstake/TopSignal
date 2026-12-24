@@ -2,6 +2,7 @@
 from collections import Counter
 from datetime import date, timedelta
 import os
+from queue import Empty
 from statistics import median
 import time
 
@@ -9,9 +10,9 @@ import requests
 
 from . import context_feed, context_stock_ticks, qqq_health
 from .collection_diagnostics import diagnostics
-from .context_options import option_window, parse_code
+from .context_options import _snapshot, option_window, parse_code
 from .context_participation import equity_session
-from .qqq_levels import number, optional, session
+from .qqq_levels import EQUITY_CLOSE_LEAD, number, optional, session
 from .webull_chain import LIST, PATH, get
 from .webull_options import LIMIT as PRINT_LIMIT, TICKS
 from .webull_http import market_config as load_config
@@ -202,6 +203,8 @@ class Scanner:
         self.states = {}
         self.stock_ticks = qqq_health.Endpoint(300, 270, precise=True, label="stock_ticks")
         self.stock_busy = {}
+        self.stock_hot, self.stock_hot_until = None, 0.
+        self.nvda_burst_until = 0.
         self.stock_tick_watermarks = {}
         self.stock_tick_cuts = 0
         self.stock_expanded = self.stock_beyond_200 = 0
@@ -230,7 +233,7 @@ class Scanner:
                     cfg = load_config(self.path, self.inbox.owner)
                     revision = self.path.stat().st_mtime_ns
                     for delay in getattr(self, role)(http, cfg):
-                        if self.stop.wait(delay):
+                        if (self.stock_ticks.wait(self.stop, delay) if role == "stock_trades" else self.stop.wait(delay)):
                             return
                         self.guard()
                         if self.path.stat().st_mtime_ns != revision:
@@ -251,6 +254,9 @@ class Scanner:
     def listings(self, http, cfg):
         due = self.due
         while True:
+            if diagnostics.recovering():
+                yield .5
+                continue
             now = time.time()
             pending = []
             for symbol in SYMBOLS:
@@ -275,6 +281,8 @@ class Scanner:
                          start_date=start.isoformat(), end_date=end.isoformat())
             for _ in range(24):
                 self.guard()
+                while diagnostics.recovering():
+                    yield .5
                 data, _, _ = get(http, self.stop, self.directory, cfg, LIST, query)
                 for item in data["data"]:
                     try:
@@ -301,10 +309,51 @@ class Scanner:
             due[key] = time.time()+(1800 if codes else 300)
             yield .05
 
+    def spy_refresh(self, http, cfg):
+        """Use only the auxiliary gate and the verified same-day SPY directory."""
+        try:
+            day, codes, deadline, result = self.inbox.spy_requests.get_nowait()
+        except Empty:
+            return False
+        if not result.set_running_or_notify_cancel():
+            return False
+        answer = None
+        try:
+            start, end = session(day)
+            now = time.time()
+            if not start <= now < min(deadline, end-EQUITY_CLOSE_LEAD):
+                return False
+            listed = {c for _, call, put in self.rotation.inventory.get(("SPY", day, day), ())
+                      for c in (call, put)}
+            wanted = [c for c in codes if c in listed][:20]
+            if not wanted:
+                return False
+            self.guard()
+            raw, ns, _ = get(http, self.stop, self.snapshots, cfg, PATH,
+                             dict(category="US_OPTION", symbols=",".join(wanted)))
+            if not isinstance(raw, list) or len(raw) > len(wanted):
+                return True
+            rows = {}
+            for item in raw:
+                code = item.get("symbol") if isinstance(item, dict) else None
+                if code not in wanted or code in rows:
+                    return True
+                try:
+                    rows[code] = _snapshot("SPY", code, item, ns/1e9)
+                except (TypeError, KeyError, ValueError, ArithmeticError):
+                    return True
+            answer = ns, rows
+            return True
+        finally:
+            result.set_result(answer)
+
     def options(self, http, cfg):
         cursors = self.cursors
         cleanup = 0
         while True:
+            if diagnostics.recovering():
+                yield .5
+                continue
             if time.time() >= cleanup:
                 for cache in (self.rotation.turns, self.rotation.anchors, self.rotation.wings):
                     for key in list(cache):
@@ -313,7 +362,10 @@ class Scanner:
                 cleanup = time.time()+3600
             work = False
             for route, gate in (("snapshots", self.snapshots), ("prints", self.trades)):
-                if max(gate.next, gate.paused_until) > gate.clock():
+                if diagnostics.recovering() or max(gate.next, gate.paused_until) > gate.clock():
+                    continue
+                if route == "snapshots" and self.spy_refresh(http, cfg):
+                    work = True
                     continue
                 order = ORDER if route == "snapshots" else TRADE_ORDER
                 for _ in order:

@@ -1,7 +1,7 @@
 """Owner-scoped QQQ option prints. Market data and instrument lookup only."""
 import asyncio
 from collections import Counter, defaultdict, deque
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 import os
@@ -15,7 +15,7 @@ import requests
 from . import context_feed, qqq_reconciliation
 from .collection_diagnostics import diagnostics
 from .probabilistic_shadow import cache_root
-from .qqq_chain import book
+from .qqq_chain import book, midpoint
 from .qqq_health import Endpoint, directory, health as telemetry, ticks
 from .webull_chain import LIST as CONTRACTS, get as market_get, listed, scan
 from .qqq_levels import TRADING_TZ, session
@@ -26,13 +26,17 @@ TICKS = "/market-data/options/ticks/list"
 STORE = "webull-qqq-options-v1"
 MAX_BYTES = 24 * 1024**3
 LIMIT = 1200
+# Bounded early overlaps, finishing before the regular directory starts.
+EARLY_READS = (5400, 3600, 1800, 900, 295)
+CORE_WIDTHS = (15, 7)
+EARLY_WIDTHS = (21, 21)
 
 
-def symbols(data, day, spot):
+def symbols(data, day, spot, *, widths=CORE_WIDTHS):
     """Keep complete, standard call/put pairs only, sorted nearest first."""
     pairs = (listed(item, day) for item in data)
     codes = [pair[0] for pair in pairs if pair and pair[1] <= day+timedelta(days=7)]
-    result = nearest(codes, spot)
+    result = nearest(codes, spot, widths=widths)
     if not result:
         raise FeedFailure("no_contracts")
     return result
@@ -74,7 +78,7 @@ class Client:
         gate = directory if path == CONTRACTS else self.trades
         return market_get(self.http, self.stop, gate, cfg, path, query)[0]
 
-    def contracts(self, cfg, day, spot):
+    def contracts(self, cfg, day, spot, *, widths=CORE_WIDTHS):
         center = round(spot)
         query = dict(
             category="US_OPTION", underlying_symbols="QQQ", start_date=day.isoformat(),
@@ -86,7 +90,7 @@ class Client:
             rows.extend(data["data"])
             key = data.get("pagination_key")
             if not key:
-                return symbols(rows, day, spot)
+                return symbols(rows, day, spot, widths=widths)
             if not isinstance(key, str) or len(key) > 2048 or key == query.get("pagination_key"):
                 break
             query["pagination_key"] = key
@@ -119,6 +123,33 @@ def prepare(db, folder):
     qqq_reconciliation.prepare(db)
 
 
+class PollStore:
+    """Keep one WAL handle between sweeps, never a transaction across requests."""
+    def __init__(self):
+        self.db = None
+        self.folder = None
+
+    def close(self):
+        if self.db is not None:
+            db, self.db = self.db, None
+            db.close()
+
+    @contextmanager
+    def sweep(self, folder):
+        try:
+            if self.db is None or self.folder != folder:
+                self.close()
+                self.folder = folder
+                self.db = sqlite3.connect(folder/"options.sqlite3", timeout=1)
+                prepare(self.db, folder)
+            else:
+                capacity(folder)
+            yield self.db
+        except BaseException:
+            self.close()
+            raise
+
+
 def normalize(rows, hours, received_ns):
     """The API has no execution ID. Preserve multiplicity within each overlap."""
     previous = received_ns//1_000_000 + 5000
@@ -139,18 +170,47 @@ def normalize(rows, hours, received_ns):
     return counts
 
 
+def premarket_slot(now, start):
+    return next((start-lead for lead in EARLY_READS if 0 <= now-(start-lead) < 60), None)
+
+
+def premarket_pass(db, client, cfg, codes, start, deadline):
+    """Save real early prints before they roll out of the 1,200-row overlap.
+
+    This is separate from regular polls, activity, benchmarks and live flow.
+    A failure or slow endpoint must never queue a catch-up pass at the open.
+    """
+    saved = polls = full = 0
+    try:
+        for code in codes[:2*sum(EARLY_WIDTHS)]:
+            if client.stop.is_set() or time.time() >= deadline:
+                break
+            rows = client.prints(cfg, code, LIMIT)
+            received = time.time_ns()
+            end = min(start-300.001, received/1e9)
+            counts = normalize(rows, (start-7200, end), received)
+            with db:
+                saved += qqq_reconciliation.insert(db, code, "premarket", received, counts, early=True)
+            polls += 1
+            full += int(sum(counts.values()) == LIMIT)
+    finally:
+        diagnostics.event("qqq_premarket", "overlap", polls=polls, inserted=saved, full=full)
+
+
 def poll(db, client, cfg, code, hours, mode, *, owner=None, schedule=None, target=None):
     last = db.execute("SELECT max(trade_ms) FROM prints WHERE symbol=? AND trade_ms>=?",
                       (code, int(hours[0]*1000))).fetchone()[0]
     repair = schedule is not None and code in schedule.repairing
     gap = schedule and schedule.last_poll and time.time()-schedule.last_poll > 5
-    deep = repair or gap or (schedule and code in schedule.catchup)
+    deep = repair or gap or (schedule and (code in schedule.catchup or code in schedule.busy))
     limit = 100 if last and mode == "session" and not deep else LIMIT
+    request_start = time.perf_counter()
     rows = client.prints(cfg, code, limit)
     if limit < LIMIT and len(rows) == limit and int(rows[-1]["time"]) >= last:
         limit = LIMIT
         rows = client.prints(cfg, code, limit)
     received = time.time_ns()
+    elapsed = time.perf_counter()-request_start
     counts = normalize(rows, hours, received)
     # A current-day premarket execution can be returned in the first regular
     # window. Preserve it separately, excluding the 09:25–09:30 break.
@@ -176,6 +236,14 @@ def poll(db, client, cfg, code, hours, mode, *, owner=None, schedule=None, targe
     if event:
         diagnostics.event("qqq_reconciliation", inserted=added, **event)
     if schedule is not None:
+        if added >= 80:
+            schedule.busy.add(code)
+        else:
+            schedule.busy.discard(code)
+        if mode == "session" and schedule.last_ns and received-schedule.last_ns > 5_000_000_000:
+            diagnostics.event("trades", "gap_timing", read_ms=round(elapsed*1000),
+                              previous_commit_ms=schedule.commit_ms)
+        schedule.commit_ms = round(1000*(time.perf_counter()-request_start-elapsed))
         schedule.committed(code, received, due, early_added, added, repair, mode)
     if added and owner and mode == "session":
         current = [r for r in rows if hours[0]*1000 <= int(r["time"]) <= hours[1]*1000]
@@ -194,6 +262,8 @@ class Schedule:
         self.repairs = {}
         self.repairing = set()
         self.catchup = set()
+        self.busy = set()
+        self.commit_ms = None
         self.last_ns = 0
         self.gap_start = self.gap_end = 0.
         self.gaps = self.repaired = self.attempts = self.early = 0
@@ -310,13 +380,13 @@ class Schedule:
         return [*core, *burst, *active, *wide]
 
 
-def nearest(codes, spot):
+def nearest(codes, spot, *, widths=CORE_WIDTHS):
     strikes = defaultdict(lambda: defaultdict(dict))
     for code in codes:
         strike = int(code[-8:])/1000
         strikes[code[:9]][strike][code[9]] = code
     result = []
-    for expiry, width in zip(sorted(strikes), (15, 7)):
+    for expiry, width in zip(sorted(strikes), widths):
         pairs = strikes[expiry]
         ranked = sorted((k for k in pairs if len(pairs[k]) == 2), key=lambda k: (abs(k-spot), k))
         for k in ranked[:width]:
@@ -329,15 +399,18 @@ def record(stop, path, root, *, scanning=False):
     bound = finished = folder = None
     refresh = 0
     schedule = Schedule()
+    attempted_slot = None
     failures = 0
-    with requests.Session() as http:
+    with requests.Session() as http, closing(PollStore()) as store:
         client = Client(http, stop, ticks)
         while not stop.is_set():
             now = time.time()
             day = datetime.fromtimestamp(now, TRADING_TZ).date()
             hours = session(day)
-            if not hours or now < hours[0] or day == finished:
-                stop.wait(5 if hours and 0 < hours[0]-now < 60 else 30)
+            slot = premarket_slot(now, hours[0]) if scanning and hours else None
+            if not hours or (now < hours[0] and (not slot or slot == attempted_slot)) or day == finished:
+                store.close()
+                stop.wait(min(5, hours[0]-now) if hours and 0 < hours[0]-now < 60 else 30)
                 continue
             mode = "backfill" if now >= hours[1]+90 else "session"
             try:
@@ -348,6 +421,18 @@ def record(stop, path, root, *, scanning=False):
                 folder = root/STORE/owner
                 folder.mkdir(parents=True, exist_ok=True)
                 cfg = load_config(path, owner)
+                if slot:
+                    attempted_slot = slot
+                    spot = midpoint(root, owner, now)
+                    # Two wider overlaps include next-expiry wings without
+                    # changing the small regular core or directory query.
+                    widths = EARLY_WIDTHS if hours[0]-slot in (3600, 295) else CORE_WIDTHS
+                    codes = client.contracts(cfg, day, spot.price, widths=widths)
+                    with closing(sqlite3.connect(folder/"options.sqlite3", timeout=1)) as db:
+                        prepare(db, folder)
+                        premarket_pass(db, client, cfg, codes, hours[0], slot+90)
+                    failures = 0
+                    continue
                 shared = book(owner, day)
                 if health.get("day") != day.isoformat():
                     schedule = Schedule()
@@ -404,8 +489,7 @@ def record(stop, path, root, *, scanning=False):
                         report(folder, health, "waiting_for_snapshots")
                         stop.wait(2)
                     continue
-                with closing(sqlite3.connect(folder/"options.sqlite3", timeout=1)) as db:
-                    prepare(db, folder)
+                with store.sweep(folder) as db:
                     failed = []
                     for i, code in enumerate(codes):
                         if stop.is_set():
@@ -451,6 +535,9 @@ def record(stop, path, root, *, scanning=False):
                 if failed:
                     stop.wait(60 if len(failed) == len(codes) else 1)
             except Exception as exc:
+                store.close()
+                if slot:
+                    diagnostics.event("qqq_premarket", "unavailable")
                 health["failures"] += 1
                 state = str(exc) if isinstance(exc, FeedFailure) else "unavailable"
                 if isinstance(exc, sqlite3.Error):

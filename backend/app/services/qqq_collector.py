@@ -433,7 +433,7 @@ class Collector:
         return spot, contract, future, ratio, at
 
     async def synchronized(self, status, root, pair, client, start):
-        """One bounded retry for a missed recorder publication, never a wider tolerance."""
+        """Retry a missed publication within the cycle, with unchanged pair tolerances."""
         try:
             return await self.valuation_pair(status, root, pair)
         except PairUnavailable as exc:
@@ -463,7 +463,20 @@ class Collector:
         await asyncio.sleep(min(wait, remaining))
         if not trading(time.time()):
             raise PairUnavailable("session_boundary")
-        retry = await self.read_pair(status, root, client)
+        try:
+            retry = await self.read_pair(status, root, client)
+        except PairUnavailable as fault:
+            # During a shared timeout the tape can resume a few seconds after
+            # HTTP. Recheck locally once, only within the original cycle budget.
+            left = INTERVAL+2.5-(time.monotonic()-start)
+            if (not diagnostics.recovering() or left < .5 or fault.phase not in {
+                    "midpoint", "synchronization", "recorder_sample", "recorder_provider_age"}):
+                raise
+            await asyncio.sleep(min(3., left))
+            if not trading(time.time()):
+                raise PairUnavailable("session_boundary") from None
+            retry = await self.read_pair(status, root, None)
+            diagnostics.event("qqq_pair", "local_retry")
         if delivery and delivery != retry[1]:
             raise PairUnavailable("delivery")
         result = await self.valuation_pair(status, root, retry)

@@ -1,8 +1,10 @@
 """Observer only. No broker, account selection, new authentication or strategy callbacks."""
 import asyncio
 from collections import Counter
+from concurrent.futures import Future
 from contextlib import closing
 from datetime import datetime
+from queue import Full
 import re
 import shutil
 import sqlite3
@@ -11,10 +13,11 @@ import time
 
 import requests
 
+from . import context_feed
 from .collection_diagnostics import diagnostics
 from .public_qqq import AccessError, FeedError, TransportError
 from .qqq_health import Endpoint, stock_depth
-from .qqq_levels import EQUITY_CLOSE_LEAD, TRADING_TZ, number, parse_chain, session
+from .qqq_levels import EQUITY_CLOSE_LEAD, SPY_OSI, TRADING_TZ, number, parse_chain, parse_option, session
 from .wall_reaction import MAX_GAP, WINDOW, reaction
 from .webull_chain import get
 from .webull_http import market_config as load_config
@@ -62,8 +65,7 @@ def midpoint(raw, received):
     return at, bid, ask
 
 
-def rank(raw, received, spot):
-    """At one spot and expiry all series share the same positive dollar conversion."""
+def parse_rows(raw, received):
     day = active_day(received)
     if not day:
         raise Rejection("outside_session")
@@ -76,9 +78,25 @@ def rank(raw, received, spot):
         raise Rejection(reason) from None
     if counts["invalid"]:
         raise Rejection("invalid_series", **invalid)
+    return rows
+
+
+def rank(raw, received, spot):
+    return rank_rows(parse_rows(raw, received), received, spot)
+
+
+def eligible(row, start, at):
+    return (row.oi is not None and row.gamma is not None and row.quoted is not None
+            and start <= row.quoted <= at and at-row.quoted <= 15)
+
+
+def rank_rows(rows, received, spot):
+    """At one spot and expiry all series share the same positive dollar conversion."""
+    day = active_day(received)
+    if not day:
+        raise Rejection("outside_session")
     start = session(day)[0]
-    valid = [r for r in rows if r.oi is not None and r.gamma is not None and r.quoted
-             and 0 <= received-r.quoted <= 15 and r.quoted >= start]
+    valid = [r for r in rows if eligible(r, start, received)]
     # Public can omit Greeks on distant series. Require fresh coverage on both
     # sides near spot and never infer a zero from an absent wall.
     walls = []
@@ -99,6 +117,59 @@ def rank(raw, received, spot):
             raise Rejection("no_positive_wall_"+side)
         walls.append(best.strike)
     return (*walls, min(r.quoted for r in valid)+30, len(valid), len(rows))
+
+
+def targets(rows, received, spot):
+    """Request actual holes first, then nearby quotes likely to age out in flight."""
+    start = session(active_day(received))[0]
+    wanted = [r for r in rows if abs(r.strike-spot) <= spot*.01 and
+              (not eligible(r, start, received) or received-r.quoted >= 11)]
+    wanted.sort(key=lambda r: (eligible(r, start, received), abs(r.strike-spot)))
+    return {f"SPY{r.day:%y%m%d}{r.side}{round(r.strike*1000):08d}": r for r in wanted[:20]}
+
+
+def public_quotes(raw, wanted):
+    quotes = raw.get("quotes") if isinstance(raw, dict) else None
+    if not isinstance(quotes, list) or len(quotes) > len(wanted):
+        raise Rejection("invalid_repair")
+    result = {}
+    for item in quotes:
+        try:
+            code = item["instrument"]["symbol"]
+            if code not in wanted or code in result or str(item.get("delay_minutes", 0)) != "0":
+                raise Rejection("invalid_repair")
+            old = wanted[code]
+            result[code] = parse_option(item, old.day, old.side, pattern=SPY_OSI)
+        except (KeyError, TypeError, ValueError, ArithmeticError, AttributeError):
+            raise Rejection("invalid_repair") from None
+    return result
+
+
+def replace_rows(rows, wanted, updates, received, at):
+    """Replace whole series only. Keep the original denominator and provider clocks."""
+    day = active_day(received)
+    if not day or not received <= at <= received+8 or active_day(at) != day:
+        raise Rejection("stale_chain")
+    start = session(day)[0]
+    replacements = {}
+    for code, row in updates.items():
+        old = wanted.get(code)
+        if not old or (day, old.side, old.strike) != (row.day, row.side, row.strike):
+            raise Rejection("invalid_repair")
+        if eligible(row, start, at) and (not old.quoted or row.quoted >= old.quoted):
+            replacements[old.side, old.strike] = row
+    if not replacements:
+        return rows, 0
+    merged = []
+    changed = 0
+    for old in rows:
+        row = replacements.get((old.side, old.strike))
+        if row and (not eligible(old, start, at) or row.quoted > old.quoted):
+            changed += 1
+            merged.append(row)
+        else:
+            merged.append(old)
+    return merged, changed
 
 
 def open_store(folder):
@@ -125,7 +196,9 @@ def open_store(folder):
 
 
 class Study:
-    def __init__(self):
+    def __init__(self, owner=None):
+        self.owner = owner
+        self.next_quotes = 0.
         self.stats = dict(quotes=0, chains=0, chain_errors=0, quote_errors=0, storage_errors=0)
         self.stop = threading.Event()
         self.depth = stock_depth
@@ -183,6 +256,67 @@ class Study:
                           **(exc.fields if isinstance(exc, Rejection) else {}))
         return delay
 
+    def current_spot(self, day):
+        spot = self.spot
+        if not spot or not 0 <= time.time()-spot[0] <= 2 or active_day(spot[0]) != day:
+            raise Rejection("missing_midpoint")
+        return spot
+
+    async def targeted(self, collector, client, day, rows, received, spot, failure):
+        wanted = targets(rows, received, spot[1])
+        if diagnostics.recovering() or not wanted or any(r.quoted and r.quoted > received for r in rows):
+            raise failure
+        diagnostics.event("spy_refresh", failure.reason, requested=len(wanted), **failure.fields)
+        inbox = context_feed.active
+        token, path = client.token, client.path
+        for source in ("webull", "public"):
+            if source == "webull":
+                if not inbox or inbox.owner != self.owner:
+                    continue
+                result = Future()
+                try:
+                    inbox.spy_requests.put_nowait((day, tuple(wanted), received+3.5, result))
+                    answer = await asyncio.wait_for(asyncio.wrap_future(result), timeout=3.5)
+                except (Full, TimeoutError):
+                    continue
+                if not answer or inbox is not context_feed.active:
+                    continue
+                ns, updates = answer
+            else:
+                # At most two targeted Public reads per minute. These count
+                # toward the same eight starts as full chains and retries.
+                def available():
+                    clock = time.monotonic()
+                    return (client is collector.public_client and token == client.token and path == client.path
+                            and not client.paused and not diagnostics.recovering()
+                            and client.retry_at <= clock < client.renew
+                            and self.public.snapshot(clock)["rpm"] < self.public.target
+                            and active_day(time.time()) == day and time.time()-received <= 4)
+                if time.monotonic() < self.next_quotes or not available():
+                    break
+                payload = dict(instruments=[dict(symbol=c, type="OPTION") for c in wanted])
+                try:
+                    answer = await client.request(path+"quotes", payload, timed=True,
+                                                  research=self.public, available=available)
+                finally:
+                    self.next_quotes = time.monotonic()+30
+                if not answer:
+                    break
+                raw, ns = answer
+                updates = public_quotes(raw, wanted)
+            rows, count = replace_rows(rows, wanted, updates, received, ns/1e9)
+            diagnostics.event("spy_refresh", source, returned=len(updates), replaced=count)
+            if count:
+                spot = self.current_spot(day)
+                try:
+                    levels = rank_rows(rows, ns/1e9, spot[1])
+                except Rejection as exc:
+                    failure = exc
+                    continue
+                diagnostics.event("spy_refresh", "validated", webull=int(source == "webull"))
+                return levels, spot, ns
+        raise failure
+
     async def refresh(self, collector):
         while True:
             now, client = time.time(), collector.public_client
@@ -202,10 +336,16 @@ class Study:
                     await asyncio.sleep(.2)
                     continue
                 raw, ns = answer
-                spot = self.spot
-                if not spot or not 0 <= time.time()-spot[0] <= 2 or active_day(spot[0]) != day:
-                    raise Rejection("missing_midpoint")
-                levels = await asyncio.to_thread(rank, raw, ns/1e9, spot[1])
+                spot = self.current_spot(day)
+                rows = await asyncio.to_thread(parse_rows, raw, ns/1e9)
+                try:
+                    levels = rank_rows(rows, ns/1e9, spot[1])
+                except Rejection as exc:
+                    if exc.reason not in ("coverage_C", "coverage_P") or not exc.fields["stale"]:
+                        raise
+                    if client is not collector.public_client or token != client.token or path != client.path:
+                        raise Rejection("session_changed") from None
+                    levels, spot, ns = await self.targeted(collector, client, day, rows, ns/1e9, spot, exc)
                 now = time.time()
                 if (client is not collector.public_client or token != client.token or path != client.path
                         or client.paused):
@@ -244,6 +384,7 @@ class Study:
     def poll(self, db, http, folder, owner, path):
         checkpoint = 0
         day = cfg = None
+        commit_ms = None
         while not self.stop.is_set():
             now = time.time()
             today = active_day(now)
@@ -260,7 +401,9 @@ class Study:
                 if day != today:
                     cfg = load_config(path, owner)
                     day = today
+                started = time.perf_counter()
                 raw, ns, _ = get(http, self.stop, self.depth, cfg, DEPTH, QUERY)
+                elapsed = time.perf_counter()-started
                 received = ns/1e9
                 at, bid, ask = midpoint(raw, received)
                 self.spot = (at, (bid+ask)/2)
@@ -279,10 +422,16 @@ class Study:
             wall = self.wall
             if not wall or not wall[0] <= received < wall[5]:
                 wall = None
+            prior = self.stats.get("last_quote")
+            if prior and received-prior > 3 and active_day(prior) == today:
+                diagnostics.event("spy_quote", "gap_timing", gap_ms=round(1000*(received-prior)),
+                                  read_ms=round(1000*elapsed), previous_commit_ms=commit_ms)
+            before = time.perf_counter()
             with db:
                 if wall:
                     db.execute("INSERT OR IGNORE INTO walls VALUES (?,?,?,?,?,?,?,?)", wall)
                 db.execute("INSERT INTO quotes VALUES (?,?,?,?,?)", (received, at, bid, ask, wall and wall[0]))
+            commit_ms = round(1000*(time.perf_counter()-before))
             if wall and self.committed_wall != wall[0]:
                 self.committed_wall = wall[0]
                 diagnostics.publication("spy_walls", wall[0])
@@ -295,7 +444,7 @@ class Study:
 async def capture(collector, root, owner, status):
     if not re.fullmatch("[a-f0-9]{64}", owner):
         return
-    study = Study()
+    study = Study(owner)
     task = asyncio.create_task(asyncio.to_thread(study.record, root, owner, status.parent.parent/(PURPOSE+".fernet")))
     collector.spy_study = (owner, study)
     try:

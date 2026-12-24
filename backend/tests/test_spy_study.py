@@ -1,5 +1,6 @@
 import asyncio
 from contextlib import closing
+from dataclasses import replace
 from datetime import datetime, timezone
 import json
 import sqlite3
@@ -53,6 +54,98 @@ def test_expiration_and_stale_inputs():
             study.rank(raw, NOW, 731)
     with pytest.raises(ValueError):
         study.rank(chain(), NOW+20, 731)
+
+
+def stale_rows():
+    raw = chain()
+    for row in raw["calls"][:2]:
+        row["askTimestamp"] = "2026-12-21T15:59:30Z"
+    rows = study.parse_rows(raw, NOW)
+    with pytest.raises(study.Rejection, match="coverage_C") as error:
+        study.rank_rows(rows, NOW, 731)
+    return rows, error.value
+
+
+def test_repair_rescores_full_denominator_both_sides_and_original_clocks():
+    rows, _ = stale_rows()
+    wanted = study.targets(rows, NOW, 731)
+    assert len(wanted) == 2
+    code, old = next(iter(wanted.items()))
+    fresh = replace(old, quoted=NOW+.5, source="webull", gamma=.9, oi=999)
+    fixed, count = study.replace_rows(rows, wanted, {code: fresh}, NOW, NOW+1)
+    assert count == 1 and len(fixed) == len(rows)
+    assert study.rank_rows(fixed, NOW+1, 731) == (old.strike, 729, NOW+29, 25, 26)
+    assert old.quoted == NOW-30
+    for defect in [dict(quoted=NOW-15), dict(quoted=NOW+2), dict(gamma=None), dict(oi=None)]:
+        assert study.replace_rows(rows, wanted, {code: replace(fresh, **defect)}, NOW, NOW+1) == (rows, 0)
+    with pytest.raises(study.Rejection, match="stale_chain"):
+        study.replace_rows(rows, wanted, {code: fresh}, NOW, NOW+9)
+    for change in (dict(strike=732), dict(side="P"), dict(day=None)):
+        with pytest.raises(study.Rejection, match="invalid_repair"):
+            study.replace_rows(rows, wanted, {code: replace(fresh, **change)}, NOW, NOW+1)
+    fading = [replace(r, quoted=NOW-15) if r.side == "P" else r for r in fixed]
+    with pytest.raises(study.Rejection, match="coverage_P"):
+        study.rank_rows(fading, NOW+1, 731)
+
+
+def test_webull_repair_uses_existing_inbox_no_public_start_and_new_receipt(monkeypatch):
+    rows, failure = stale_rows()
+    s = study.Study(OWNER)
+    s.spot = NOW, 731
+    inbox = study.context_feed.Inbox(OWNER)
+    monkeypatch.setattr(study.context_feed, "active", inbox)
+    monkeypatch.setattr(study.time, "time", lambda: NOW+1)
+    client = SimpleNamespace(token=True, path="test/")
+    async def exercise():
+        job = asyncio.create_task(s.targeted(SimpleNamespace(public_client=client), client, DAY,
+                                             rows, NOW, s.spot, failure))
+        await asyncio.sleep(0)
+        day, codes, deadline, result = inbox.spy_requests.get_nowait()
+        assert day == DAY and len(codes) == 2 and deadline == NOW+3.5
+        s.spot = NOW+.8, 731.25
+        result.set_result((int((NOW+1)*1e9), {codes[0]: replace(study.targets(rows, NOW, 731)[codes[0]],
+                                                             quoted=NOW+.5, source="webull")}))
+        levels, spot, ns = await job
+        assert spot == s.spot and ns == int((NOW+1)*1e9)
+        assert levels == (733, 729, NOW+29, 25, 26)
+    asyncio.run(exercise())
+    assert s.public.total == 0
+
+
+def test_public_targeted_quotes_share_the_spy_budget_and_yield_at_handoff(monkeypatch):
+    rows, failure = stale_rows()
+    monkeypatch.setattr(study.context_feed, "active", study.context_feed.Inbox("different"))
+    monkeypatch.setattr(study.time, "time", lambda: NOW+1)
+    s = study.Study(OWNER)
+    s.spot = NOW, 731
+    def fetch(path, data, token):
+        assert path == "test/quotes" and token == "test"
+        assert {x["symbol"] for x in data["instruments"]} == set(study.targets(rows, NOW, 731))
+        return {"quotes": chain()["calls"][:2]}
+    client = public_qqq.PublicQQQ("test", fetch)
+    client.path, client.token, client.renew = "test/", "test", float("inf")
+    monkeypatch.setattr(study.time, "time_ns", lambda: int((NOW+1)*1e9))
+    collector = SimpleNamespace(public_client=client)
+    async def exercise():
+        for _ in range(7):
+            s.public.start()
+        result = await s.targeted(collector, client, DAY, rows, NOW, s.spot, failure)
+        assert result[0] == (733, 729, NOW+29, 26, 26)
+        assert s.public.total == 8
+        s.next_quotes = client.next_request = 0
+        with pytest.raises(study.Rejection, match="coverage_C"):
+            await s.targeted(collector, client, DAY, rows, NOW, s.spot, failure)
+        assert s.public.total == 8
+    asyncio.run(exercise())
+
+
+def test_public_repair_rejects_duplicate_wrong_or_delayed_series():
+    rows, _ = stale_rows()
+    wanted = study.targets(rows, NOW, 731)
+    first, _, other = chain()["calls"][:3]
+    for quotes in ([first, first], [other], [dict(first, delay_minutes=1)], [dict(first, multiplier=10)]):
+        with pytest.raises(study.Rejection, match="invalid_repair"):
+            study.public_quotes(dict(quotes=quotes), wanted)
 
 
 @pytest.mark.parametrize("defect,reason", [("gamma", "missing_gamma"), ("oi", "missing_oi"),
