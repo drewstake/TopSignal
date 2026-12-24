@@ -150,6 +150,55 @@ def test_worker_storage_policy_preserves_guards(tmp_path, policy, reason):
 
 # --- worker evidence: startup -------------------------------------------------
 
+def test_inventory_counts_nested_history_and_stats_only_live_sqlite_files(tmp_path, monkeypatch):
+    history = tmp_path / "old" / "nested"
+    writer = tmp_path / "current" / "active.sqlite3"
+    history.mkdir(parents=True)
+    writer.parent.mkdir()
+    live = {Path(str(writer)+suffix) for suffix in ("", "-wal", "-shm", "-journal")}
+    other = {history / ("old"+suffix) for suffix in (".sqlite3", ".sqlite3-wal", ".sqlite3-shm",
+                                                    ".metadata.json", ".pending")}
+    other.add(tmp_path / "index.tmp")
+    files = {path: i+1 for i, path in enumerate(sorted(other | live))}
+    for path, size in files.items():
+        path.write_bytes(b"x"*size)
+    monkeypatch.setitem(evidence._ACTIVE_STARTS, writer, datetime.now(UTC).isoformat())
+    reads = []
+    original = Path.stat
+    def counted(path, *args, **kwargs):
+        if path in files:
+            reads.append(path)
+        return original(path, *args, **kwargs)
+    inventory = evidence.Inventory(tmp_path)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "stat", counted)
+        usage = inventory.usage(check_dates=False)
+        assert set(reads) == live
+    assert usage["used"] == sum(files.values()) and usage["estimated_starts"] == 2
+    with Path(str(writer)+"-wal").open("ab") as stream:
+        stream.write(b"x"*4096)
+        stream.flush()
+        inventory.scanned_at = None
+        assert inventory.usage(check_dates=False)["used"] == sum(files.values())+4096
+
+
+def test_inventory_missing_wal_does_not_hide_a_storage_error(tmp_path, monkeypatch):
+    path = tmp_path/"active.sqlite3-wal"
+    path.write_bytes(b"wal")
+    original = Path.stat
+    def read(file, *args, **kwargs):
+        if file == path:
+            raise error
+        return original(file, *args, **kwargs)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "stat", read)
+        error = FileNotFoundError()
+        assert not list(evidence.inventory_files(tmp_path, {path}))
+        error = PermissionError()
+        with pytest.raises(PermissionError):
+            list(evidence.inventory_files(tmp_path, {path}))
+
+
 def test_no_age_cutoff_skips_cold_sidecars_but_counts_bytes_and_rechecks_on_policy_change(tmp_path, monkeypatch):
     old = legacy_capture(tmp_path, days_old=31)
     start = (datetime.now(UTC)-timedelta(days=31)).isoformat()

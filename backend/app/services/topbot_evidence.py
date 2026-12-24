@@ -60,6 +60,27 @@ def failure_category(exc):
     return "unclassified"
 
 
+def inventory_files(root, active):
+    """Use Windows directory metadata for historical files, live sizes for writers."""
+    pending = [root]
+    while pending:
+        directory = pending.pop()
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        if hasattr(entry, "is_junction") and entry.is_junction():
+                            continue
+                        pending.append(entry.path)
+                        continue
+                    path = Path(entry.path)
+                    info = path.stat() if path in active else entry.stat()
+                except FileNotFoundError:
+                    continue  # A writer closed or checkpointed a WAL during enumeration.
+                if stat_module.S_ISREG(info.st_mode):
+                    yield path, info
+
+
 class Inventory:
     """Process-wide evidence usage for one directory; shared by every capture.
 
@@ -122,13 +143,11 @@ class Inventory:
         if check_dates and not self.index_loaded:
             self._load_index()
         used, oldest, estimated = 0, None, 0
-        for path in self.root.rglob("*"):
-            try:
-                info = path.stat()
-            except OSError:
-                continue  # Another writer closed or checkpointed its WAL.
-            if not stat_module.S_ISREG(info.st_mode):
-                continue
+        # A separate stat on every cold capture and sidecar held startup
+        # for up to 17 seconds. Open SQLite files can grow after enumeration.
+        active = {Path(str(path)+suffix) for path in list(_ACTIVE_STARTS)
+                  for suffix in ("", "-wal", "-shm", "-journal")}
+        for path, info in inventory_files(self.root, active):
             used += info.st_size
             if path.suffix != ".sqlite3":
                 continue
