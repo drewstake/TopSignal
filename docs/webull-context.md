@@ -238,6 +238,18 @@ plus the previous commit time. Context records saves taking at least
 one second as `slow_save`. Allow roughly 7 MiB per full regular session
 at 300 bytes per second in the existing capped Context archive.
 
+The archived `mnq` field records the local status read duration, the
+book validation result and, when available, the recorder's cumulative
+reconnect and error counts and the ages of its last transport frame
+and book sample. These come from the existing owner-checked reads.
+An idle market may have heartbeats and no fresh book. The age of a
+transport frame alone cannot establish that depth is current. A
+reconnect label can also mean the two publication files disagree or
+that the latest book predates a new connection. Check changes in the
+counters and sealed segments before attributing an interruption.
+At 130 bytes per second this adds at most about 11 MiB per day
+before compression for typical readings in the same capped archive.
+
 Inspect the existing compressed Context frames in receipt order. A
 `collection_events` entry contains a route, internal reason, time and
 numeric evidence. HTTP failures include status, elapsed milliseconds,

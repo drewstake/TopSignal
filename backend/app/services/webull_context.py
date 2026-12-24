@@ -21,7 +21,7 @@ from .context_scanner import Scanner
 from .nasdaq_gex_store import DailyWalls, MARK_TTL, store_path
 from .probabilistic_shadow import cache_root
 from .public_indices import IndexFeed
-from .qqq_collector import collector, recorder
+from .qqq_collector import RecorderDelay, collector, recorder
 from .qqq_levels import CONTRACT, Quote, TRADING_TZ, number
 from .webull_tape import PURPOSE, Latency, owner_hash, report
 
@@ -330,13 +330,22 @@ class Observer:
             count = self.options.public_chain(symbol, rows, received)
             chains.append((symbol, day.isoformat(), received, count))
         book = future = None
+        mnq = {"status": "unavailable"}
+        started = perf_counter()
         try:
-            contract, future, bid, ask = recorder(self.status, self.root, self.owner, include_book=True)
+            contract, future, bid, ask = recorder(self.status, self.root, self.owner,
+                                                  include_book=True, observation=mnq)
             self.contract = contract
             book = dict(contract=contract, price=future.price, bid=bid, ask=ask,
                         at=future.at, received=future.received, published=future.published)
+            mnq["status"] = "valid"
+        except RecorderDelay as exc:
+            if exc.args and exc.args[0] in ("recorder_reconnect", "recorder_publication", "recorder_quality",
+                                           "recorder_provider_age", "recorder_spread", "recorder_sample"):
+                mnq["status"] = exc.args[0]
         except (OSError, ValueError, KeyError, TypeError):
             pass
+        mnq["read_ms"] = round(1000*(perf_counter()-started), 2)
         now = time.time()
         if self.last and not 0 < now-self.last < 2.5:
             self.gaps += 1
@@ -353,7 +362,7 @@ class Observer:
         options = self.options.view(now, spots=spots, contract=self.contract, future=future,
                                     qqq_levels=qqq, nq_levels=native)
         participation = self.participation.update(now, book, equities, options)
-        frame = dict(at=time.time(), sampled=now, contract=self.contract, future=book,
+        frame = dict(at=time.time(), sampled=now, contract=self.contract, future=book, mnq=mnq,
                      index_cash={s: vars(q) for s, q in cash.items()}, public_chains=chains,
                      participation=participation, equities=equities, options=options, inputs=inputs,
                      qqq_levels=qqq, nq_levels=native, gaps=self.gaps, dropped=self.inbox.dropped,

@@ -78,7 +78,7 @@ def credential(status):
     return config["owner"], config["secret"]
 
 
-def recorder(status, root, owner, at=None, *, include_book=False):
+def recorder(status, root, owner, at=None, *, include_book=False, observation=None):
     h = status_json(root/"depth-recordings-v1/recording-health.json")
     s = status_json(status)
     if at is None:
@@ -91,6 +91,19 @@ def recorder(status, root, owner, at=None, *, include_book=False):
             or not s["pid"] or s["pid"] != h["pid"] or s["started_at"] != h["started_at"]
             or not recording["run_id"] or sample["source_capture_id"] != recording["run_id"]):
         raise ValueError("Recorder unavailable")
+    # Use only the two already-read, owner-checked files. Optional counters and
+    # frame clocks describe the transport, never the validity of a book.
+    if observation is not None:
+        for name in ("reconnects", "errors"):
+            value = s.get(name)
+            if type(value) is int and 0 <= value < 2**63:
+                observation[name] = value
+        for name, value in (("frame_age_ms", s.get("last_frame_at")),
+                            ("book_age_ms", sample.get("received_at"))):
+            try:
+                observation[name] = round(1000*(at-timestamp(value)))
+            except (TypeError, ValueError, ArithmeticError, OSError):
+                pass
     # A reconnect keeps the recorder PID and capture. The two files are
     # replaced separately and can briefly describe different connections.
     if any(r["state"] in {"reconnecting", "subscribing"} for r in (s, h)):

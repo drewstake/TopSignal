@@ -139,6 +139,58 @@ def test_archive_and_authenticated_read_are_independent_of_user_activity(tmp_pat
         archive.close()
 
 
+def test_context_keeps_mnq_transport_distinct_from_book_quality(tmp_path, monkeypatch):
+    monkeypatch.setattr(study, "FLOOR", 0)
+    clock = NOW
+    monkeypatch.setattr(study, "time", SimpleNamespace(time=lambda: clock))
+    monkeypatch.setattr("app.services.qqq_collector.time", SimpleNamespace(time=lambda: clock))
+    folder = tmp_path/study.STORE/OWNER
+    folder.mkdir(parents=True)
+    health = tmp_path/"depth-recordings-v1"/"recording-health.json"
+    health.parent.mkdir()
+    status = tmp_path/"status.json"
+    def stamp(offset):
+        return datetime.fromtimestamp(clock+offset, TRADING_TZ).isoformat()
+    def publish(state, book_age, owner=OWNER, last_frame=None, errors=11):
+        common = dict(at=stamp(0), pid=42, started_at="start", state=state, connection_started_at=stamp(-60))
+        sample = dict(received_at=stamp(-book_age), source_capture_id="capture",
+                      provider_age_ms=dict(bid=100, ask=200), best_bid=21000, best_ask=21000.5, quality_flags=[])
+        health.write_text(json.dumps(dict(common, owner_hash=owner)))
+        status.write_text(json.dumps(dict(common, data_live=False, contract_id=CONTRACT,
+            reconnects=11, errors=errors, last_frame_at=last_frame or stamp(-.5), last_error="private",
+            recording=dict(run_id="capture", contract_totals=dict(latest=sample)))))
+    archive = study.Archive(folder)
+    scanner = study.Scanner(Event(), tmp_path, tmp_path/"unused", context_feed.Inbox(OWNER))
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            observer = study.Observer(tmp_path, status, scanner, archive, pool)
+            publish("subscribing", 10)
+            first = observer.sample()
+            assert first["future"] is None and first["mnq"]["status"] == "recorder_reconnect"
+            assert first["mnq"]["read_ms"] >= 0 and first["mnq"]["reconnects"] == 11
+            clock += 1
+            publish("recording", 10)
+            second = observer.sample()
+            assert second["future"] is None and second["mnq"]["status"] == "recorder_sample"
+            assert second["mnq"]["book_age_ms"] == 10000 and second["mnq"]["frame_age_ms"] == 500
+            clock += 1
+            publish("recording", 1, last_frame="private", errors="private")
+            third = observer.sample()
+            assert third["future"] and third["mnq"]["status"] == "valid"
+            assert not {"frame_age_ms", "errors"}.intersection(third["mnq"])
+            clock += 1
+            publish("recording", 1, owner="b"*64)
+            last = observer.sample()
+            assert last["future"] is None and last["mnq"]["status"] == "unavailable"
+            assert set(last["mnq"]) == {"status", "read_ms"}
+            publish("recording", 1)  # The report resolves its path from the current recorder owner.
+            saved = [r["mnq"] for r in context_report.frames(tmp_path, NOW, NOW+4)]
+            assert saved == [r["mnq"] for r in (first, second, third, last)]
+            assert "private" not in json.dumps(saved)
+    finally:
+        archive.close()
+
+
 def test_public_receipts_cash_mapping_and_webull_tape_are_recorded_separately(tmp_path, monkeypatch):
     at = NOW-8*3600
     day = datetime.fromtimestamp(at, TRADING_TZ).date()
