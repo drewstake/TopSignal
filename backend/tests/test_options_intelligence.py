@@ -452,3 +452,10 @@ def test_collector_records_actual_commit_before_consumer_without_mutating_snapsh
     with closing(history.readonly(cache)) as db:
         assert history.context(db, CONTRACT, AT+4, consumer="committed") is None
         assert history.context(db, CONTRACT, AT+4)["available"] == AT+3
+
+
+def test_optional_measurement_never_recreates_an_absent_store(tmp_path):
+    path = tmp_path / "missing.sqlite3"
+    with pytest.raises(sqlite3.OperationalError):
+        history.record_availability(str(path), "levels", AT, AT+1, AT+2, AT+3)
+    assert not path.exists()

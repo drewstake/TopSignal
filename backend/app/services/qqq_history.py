@@ -43,7 +43,11 @@ def prepare(db, path):
 
 def record_availability(path, partition, calculated, published, committed, eligible):
     """Append observed upper bounds separately from the registered levels payload."""
-    with closing(sqlite3.connect(path, timeout=.25)) as db, db:
+    # A disabled archive has no evidence store. Never recreate a missing archive.
+    if path is None:
+        return
+    path = Path(path)
+    with closing(sqlite3.connect(path.resolve().as_uri()+"?mode=rw", uri=True, timeout=.25)) as db, db:
         prepare(db, path)
         db.execute("""CREATE TABLE IF NOT EXISTS availability_v2(
             partition TEXT, calculated REAL, published REAL NOT NULL, committed REAL NOT NULL,
