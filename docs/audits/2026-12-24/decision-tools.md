@@ -2,7 +2,10 @@
 
 ## 16 · Execution review
 
-Open **Trades → Review path → Reconstruct trade** on the last closing fill.
+In **Trades** or the **Trades** view of **Recorders**, find the last closing
+fill and select **Review path → Reconstruct trade**. The periodic position
+samples and the reconstruction use separate evidence. If no periodic samples
+matched, you can still request a reconstruction.
 A round trip includes scale-ins and intermediate exits. Earlier partial closes,
 reversals, unscoped imports and tied opposite-side timestamps are ambiguous.
 The query uses up to 1,000 broker legs in 24 hours on the same authenticated
@@ -25,10 +28,11 @@ segments and 192 MiB of decompressed input. Limits, receipt silence over
 five seconds, boundaries, missing quotes or prints, unverified costs and
 recording conflicts exclude a result. Partial extremes describe observed
 prices only. Continuous receipt does not prove exchange completeness.
-Means use the last 100 distinct reviews retained in the current Trades or Recorder view,
-filtered to the current account and delivery. A recheck replaces the earlier
-result. Closing the page clears the sample. There is no strategy or order
-input and no new data store.
+Means use the last 100 distinct reviews retained in the current view,
+filtered to the current account and delivery. The two pages keep separate
+histories. A recheck replaces the earlier result, even when the new result
+no longer qualifies. Closing the page clears the sample. There is no
+strategy or order input and no new data store.
 
 ## 17 · Terminal
 
@@ -119,3 +123,15 @@ The example is a coverage check. A single week cannot provide prior-week
 controls. Regressions use ten generated weeks for an out-of-sample comparison
 and an empty archive to check withholding. These checks establish calculation
 behavior only. They provide no evidence of market performance.
+
+## Acceptance checks
+
+The checks below passed in order with controlled inputs. The
+[production preview](../../../scripts/preview-release.cjs) also exercised
+both review dialogs, the Terminal account switch and the session display.
+
+| Item | What the checks established |
+|---|---|
+| 16 | The [broker and recording fixtures](../../../backend/tests/test_trade_progress_routes.py) reconciled a scaled exit, including costs. A partial close, overlapping captures, a delivery change, a print gap and a late quote could not qualify. The [comparison test](../../../frontend/src/pages/trades/ExecutionPath.test.ts) excluded incomplete and superseded paths. |
+| 17 | The [snapshot tests](../../../backend/tests/test_terminal_decision.py) checked scope, expiry and untimed calendar dates. The [session tests](../../../frontend/src/pages/terminal/sessionReferences.test.ts) counted the handoff once, flagged partial coverage and suppressed crossings across gaps. |
+| 18 | The [conditions tests](../../../backend/tests/test_trading_conditions.py) excluded bad seconds and censored unresolved shocks. The [paired return tests](../../../frontend/src/pages/terminal/pairedReturns.test.ts) required fresh aligned bars. The [study tests](../../../backend/tests/test_location_study.py) checked prior controls, execution delays, the session minimum and rejection of reserved dates before reading data. |
