@@ -77,10 +77,23 @@ class Archive:
             raise OSError("Context capacity")
         db.executescript("""
           CREATE TABLE IF NOT EXISTS frames(at REAL PRIMARY KEY, payload BLOB NOT NULL);
+          CREATE TABLE IF NOT EXISTS availability_v2(
+            at REAL PRIMARY KEY, calculated REAL NOT NULL, committed REAL NOT NULL, published REAL NOT NULL);
           CREATE TABLE IF NOT EXISTS prints(
             symbol TEXT, trade_ms INTEGER, price REAL, volume INTEGER, side TEXT, occurrence INTEGER,
             received REAL NOT NULL, PRIMARY KEY(symbol,trade_ms,price,volume,side,occurrence)) WITHOUT ROWID;
         """)
+
+    def published(self, at, calculated, committed, published):
+        if committed is None:
+            return
+        try:
+            with self.db:
+                self.db.execute("INSERT INTO availability_v2 VALUES(?,?,?,?)",
+                                (at, calculated, committed, published))
+        except sqlite3.Error:
+            self.status = "timing_error"
+            self.failed += 1
 
     def save(self, frame, prints):
         if frame["at"] < self.retry:
@@ -95,8 +108,10 @@ class Archive:
             with self.db:
                 self.db.execute("INSERT INTO frames VALUES(?,?)", (frame["at"], payload))
                 self.db.executemany("INSERT INTO prints VALUES(?,?,?,?,?,?,?) ON CONFLICT DO NOTHING", prints)
+            committed = time.time()
             self.saved += 1
             self.status = "recording"
+            return committed
         except (OSError, sqlite3.Error, ValueError, TypeError, OverflowError):
             self.failed += 1
             self.status = "storage_error"
@@ -404,7 +419,8 @@ class Observer:
             self.next_rates = now+10
         saved = self.archive.saved
         before = perf_counter()
-        self.archive.save(frame, prints)
+        self.calculated = time.time()
+        self.committed = self.archive.save(frame, prints)
         elapsed = perf_counter()-before
         if elapsed >= 1:
             diagnostics.event("context", "slow_save", elapsed_ms=round(1000*elapsed),
@@ -465,6 +481,7 @@ def observe(stop, root, status, scanner, pool, indices):
                 frame = observer.sample()
                 health = observer.health(time.time())
                 latest = observer.owner, frame, health
+                archive.published(frame["at"], observer.calculated, observer.committed, time.time())
                 if began >= receipt:
                     states = {k: (v["status"], v.get("contracts", 0), (v.get("flow") or {}).get("contracts", 0))
                               for k, v in frame["options"].items() if k != "comparison"}

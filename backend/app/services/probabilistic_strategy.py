@@ -67,6 +67,7 @@ class Candle:
     owner: str
     live: bool = False
     partial: bool = False
+    observed_minutes: int | None = None
 
     @classmethod
     def from_row(cls, row: Any) -> Candle:

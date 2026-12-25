@@ -19,6 +19,25 @@ def event(ms, typ=2, price=20000, volume=10, kind='depth', **fields):
 
 
 
+def test_episodes_start_at_first_qualifying_sample_and_reset_on_gaps():
+    from tools.depth_features import Features
+    study = Features(tick_distances=())
+    def sample(ms, bid, ask=10):
+        row = dict(bid_contracts=bid, ask_contracts=ask, bid_levels=1, ask_levels=1,
+                   imbalance=(bid-ask)/(bid+ask), nearest={}, mid_price=100, quality_flags=[])
+        return study.sample(event(ms), row, dict(bids=[], asks=[]), {})["scopes"]["all"]
+    for t in range(0, 30250, 250):
+        sample(t, 10)
+    for i in range(3):
+        row = sample(30250+i*250, 3)
+        assert row["bid_thin_seconds"] == row["negative_imbalance_seconds"] == i*.25
+    assert sample(31000, 10, 3)["positive_imbalance_seconds"] == 0
+    assert sample(31250, 3)["bid_thin_seconds"] == 0
+    assert sample(34000, 3)["bid_thin_seconds"] is None
+    study.reset()
+    assert sample(34250, 3)["negative_imbalance_seconds"] == 0
+
+
 def record(root):
     recorder = SegmentRecorder(root, OWNER)
     for i in range(200):

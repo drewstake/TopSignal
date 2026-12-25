@@ -280,7 +280,7 @@ def headline(c, source, item, received, baseline=False):
                 e.kind == "move"
                 and e.move_start - 1800 <= item.published <= e.received + 1800
             ):
-                add_link(c, e.id, eid, timing(item.published, e.move_start))
+                add_link(c, e.id, eid, timing(item.published, e.move_start, received))
         if source.ticker and re.search(
             r"\b(responds?|response|statement|correction|clarif\w*)\b", title, re.I
         ):
@@ -315,8 +315,10 @@ def topic_words(title):
     }
 
 
-def timing(published, start):
-    return "Known when the move began" if published <= start else "Reported afterward"
+def timing(published, start, received):
+    if published is not None and received is not None and max(published, received) <= start:
+        return "Known when the move began"
+    return "Reported afterward"
 
 
 def price_move(c, ticker, stats, received, rules, provider):
@@ -377,7 +379,7 @@ def price_move(c, ticker, stats, received, rules, provider):
         .all()
     )
     for e in direct:
-        add_link(c, eid, e.id, timing(e.published, stats["start"]))
+        add_link(c, eid, e.id, timing(e.published, stats["start"], e.received))
     if not direct:
         enqueue(c, eid, "search")
     return eid
@@ -503,6 +505,7 @@ def feed(c, limit=60, before=None, after=None):
         q = q.order_by(events.c.received.desc(), events.c.id.desc())
     rows = c.execute(q.limit(limit)).mappings().all()
     ids = [e.id for e in rows]
+    starts = {e.id: e.move_start for e in rows if e.kind == "move"}
     updates = {}
     for r in c.execute(
         select(
@@ -518,7 +521,10 @@ def feed(c, limit=60, before=None, after=None):
         .where(links.c.parent.in_(ids))
         .order_by(events.c.received)
     ).mappings():
-        updates.setdefault(r.parent, []).append(dict(r))
+        link = dict(r)
+        if r.parent in starts and r.relation in ("Known when the move began", "Reported afterward"):
+            link["relation"] = timing(r.published, starts[r.parent], r.received)
+        updates.setdefault(r.parent, []).append(link)
     tasks = {}
     for r in c.execute(select(jobs).where(jobs.c.event_id.in_(ids))).mappings():
         tasks.setdefault(r.event_id, {})[r.kind] = dict(
@@ -528,6 +534,10 @@ def feed(c, limit=60, before=None, after=None):
         {
             **{k: v for k, v in e.items() if k != "excerpt"},
             "tickers": e.tickers.split(),
+            # Web searches are started after detection, including historical results.
+            "cause": e.cause.replace("Possible catalyst · Known when the move began.",
+                                     "Possible catalyst · Reported afterward.", 1)
+            if e.cause and e.kind == "move" else e.cause,
             "updates": updates.get(e.id, []),
             "jobs": tasks.get(e.id, {}),
         }

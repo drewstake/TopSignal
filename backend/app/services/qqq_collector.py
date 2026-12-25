@@ -22,7 +22,7 @@ from .collection_diagnostics import diagnostics
 from .public_qqq import SPACING, ChainBatch, FeedError, PublicQQQ
 from .qqq_health import RELEASE, health, row_health, status_json
 from .qqq_intelligence import Intelligence
-from .qqq_history import location, prepare
+from .qqq_history import location, prepare, record_availability
 from .webull_qqq import Comparison
 from . import qqq_chain
 from .webull_tape import owner_hash
@@ -577,9 +577,11 @@ class Collector:
                                complete="all" in data["scopes"])
             self.complete += int("all" in data["scopes"])
             self.publish(data, chains)
+            published = time.time()
             clock = time.monotonic()
             try:
                 await asyncio.to_thread(archive, path, data)
+                await self.save_clocks(path, data, published, time.time())
                 self.wide_storage_warning = False
                 health.publications["wide"] += 1
                 diagnostics.publication("qqq_wide", data["available"])
@@ -712,6 +714,15 @@ class Collector:
             if recording is not None:
                 await recording
 
+    async def save_clocks(self, path, data, published, committed, eligible=None):
+        partition = "wide" if data.get("partition") == "wide" else "levels"
+        try:
+            await asyncio.to_thread(record_availability, path, partition, data["available"],
+                                    published, committed, eligible)
+        except (OSError, sqlite3.Error, ValueError):
+            # Failure withholds this publication from measured replays only.
+            diagnostics.event("qqq", "availability_write_failed", partition=partition)
+
     async def publish_and_archive(self, path, data, chains):
         # The chart sees the publication immediately. Only bridge an uninterrupted
         # refresh of the current committed scope, never recovery from a failed sweep.
@@ -722,17 +733,21 @@ class Collector:
         started = time.monotonic()
         try:
             self.publish(data, chains)
+            published = time.time()
             await asyncio.to_thread(archive, path, data)
+            committed = time.time()
             self.committed = data
+            eligible = time.time()
             self.storage_warning = False
             if "today" in data["scopes"]:
-                health.last_commit = time.time()
+                health.last_commit = committed
                 health.commits.append((data["available"], health.last_commit))
                 health.fault = None
                 if not health.publications["today"]:
                     health.startup["first_commit"] = health.last_commit
                 health.publications["today"] += 1
                 diagnostics.publication("qqq_today", data["available"])
+            await self.save_clocks(path, data, published, committed, eligible)
         except (OSError, sqlite3.Error, ValueError):
             self.committed = None
             self.storage_warning = True

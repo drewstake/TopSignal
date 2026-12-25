@@ -243,15 +243,15 @@ def replay_signal(owner, account, signal_id, *, direction, quantity, stop_a, tar
             result["coverage"] = _run(cap, anchor, gap_at, brackets, direction, quantity, timed, result)
     # Descriptive only. The simulator has already resolved every available fill.
     native = DailyWalls(store_path(path.parent.parent.name, default_cache_root()))
-    result["options"] = lookup(owner, anchor["contract"], anchor["at"])
+    result["options"] = lookup(owner, anchor["contract"], anchor["at"], consumer="committed")
     result["native"] = native.optional(anchor["contract"], anchor["at"])
     if result.get("entry_at"):
         at = datetime.fromisoformat(result["entry_at"]).timestamp()
-        result["entry_options"] = lookup(owner, anchor["contract"], at)
+        result["entry_options"] = lookup(owner, anchor["contract"], at, consumer="committed")
         result["entry_native"] = native.optional(anchor["contract"], at)
     for fill in result["exits"].values():
         at = datetime.fromisoformat(fill["at"]).timestamp()
-        fill["options"] = lookup(owner, anchor["contract"], at)
+        fill["options"] = lookup(owner, anchor["contract"], at, consumer="committed")
         fill["native"] = native.optional(anchor["contract"], at)
     return result
 

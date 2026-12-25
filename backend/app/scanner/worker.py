@@ -283,12 +283,10 @@ class Worker:
                 if feed == "delayed_sip" or age > 75
                 else "Live"
             )
-            self.status(
-                "Equity prices", f"{state} · {provider}", success=received, failures=0
-            )
+            eligible = 0
             if feed != "delayed_sip":
                 for t in cfg.watchlist:
-                    self.detect(
+                    stats = self.detect(
                         t,
                         bars.get(t, {}),
                         bars.get("SOXX", {}),
@@ -296,6 +294,14 @@ class Worker:
                         received,
                         provider,
                     )
+                    eligible += int(stats is not None)
+            minutes = 570 + cfg.baseline_minutes + cfg.window_minutes
+            readiness = (
+                f"{eligible}/{len(cfg.watchlist)} eligible · "
+                f"Warm-up requires {minutes-570} regular minutes (earliest {minutes//60:02}:{minutes%60:02} ET)"
+            )
+            self.status("Equity prices", f"{state} · {provider} · {readiness}",
+                        success=received, failures=0)
             return max(5, end + 65 - self.clock()) if state == "Live" else 15
         except (requests.RequestException, KeyError, ValueError, TypeError) as exc:
             n = (self.state("Equity prices").get("failures") or 0) + 1

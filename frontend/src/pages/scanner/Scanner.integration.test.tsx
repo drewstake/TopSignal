@@ -20,7 +20,8 @@ it("shows a new raw alert on Bot and opens Scanner without a selected account", 
     if (path === "/api/scanner/alerts") return calls++ === 0 ? { cursor: 0, events: [] } :
       { cursor: 1, events: [{ id: 1, title: "AMD headline", tickers: ["AMD"], received: 1795101992,
         source: "Hunterbrook newsletter", link: "https://newsletter.hntrbrk.com" }] };
-    if (path === "/api/scanner") return getDemoApiResponse(path)?.data;
+    if (path === "/api/scanner") return { ...(getDemoApiResponse(path)?.data as object),
+      sources: [{ name:"Equity prices", status:"Live · Alpaca IEX (single exchange) · 0/2 eligible · Warm-up requires 21 regular minutes (earliest 09:51 ET)", success:1795101992 }] };
     throw new Error("Unexpected request");
   });
   const router = createMemoryRouter([{ path: "/", element: <AppShell />, children: [
@@ -34,6 +35,7 @@ it("shows a new raw alert on Bot and opens Scanner without a selected account", 
   await waitFor(() => expect(screen.getByLabelText("Scanner alert").textContent).toContain("AMD headline"), {timeout:4500});
   fireEvent.click(within(nav).getByRole("link", {name:"Scanner"}));
   expect(await screen.findByText("Cause unknown")).toBeTruthy();
+  expect(screen.getByLabelText("Price coverage").textContent).toMatch(/single exchange.*0\/2 eligible.*09:51 ET.*Last poll/);
   expect(router.state.location.pathname).toBe("/scanner");
   expect(getDemoApiResponse("/api/scanner/alerts")?.data).toEqual({cursor:1,events:[]});
 }, 8000);

@@ -99,11 +99,26 @@ def _book(frame):
         return mark
 
 
+def eligibility(frame):
+    """Context commits before publication. A measured delivery can delay it further."""
+    clock = frame.get("availability") or {}
+    eligible = frame["at"]
+    for k in ("calculated", "committed", "published", "delivered"):
+        if k == "delivered" and k not in clock:
+            break
+        t = clock.get(k)
+        if not isinstance(t, (float, int)) or not isfinite(t) or t < eligible:
+            return None
+        eligible = t
+    return eligible
+
+
 class _Trial:
-    def __init__(self, frame, book, event, segment):
+    def __init__(self, frame, book, event, segment, eligible):
         self.event = event
         self.segment = segment
-        self.at = self.last = frame["at"]
+        self.last = frame["at"]
+        self.at = eligible
         self.provider = book["at"]
         self.contract = book["contract"]
         self.sign = 1 if event["side"] == "high" else -1
@@ -123,6 +138,8 @@ class _Trial:
             return None
         self.provider, self.last = book["at"], now
         distance = self.sign*(book["price"]-self.event["level"])
+        if book["at"] < self.at:
+            return None
         if now-self.at <= 30 and distance <= -.25:
             self.reclaimed = True
         if self.entry is None:
@@ -197,7 +214,8 @@ def evaluate(frames, split):
         previous = at
         count += 1
         data = frame["participation"]
-        segment = ("development" if at < split else "out_of_sample", data["session"])
+        segment = ("development" if at < split else "out_of_sample", data["session"],
+                   data.get("alignment", "legacy"))
         book = _book(frame)
         for kind, trial in tuple(pending.items()):
             outcome = trial.advance(frame, book) if segment == trial.segment else "boundary"
@@ -211,15 +229,20 @@ def evaluate(frames, split):
         if not event or event["at"] != data["at"]:
             continue
         kind = event["kind"]
-        if kind in pending:
+        eligible = eligibility(frame)
+        if eligible is None or eligible-at > MAX_AGE:
+            excluded["availability"] += 1
+        elif at < split <= eligible:
+            excluded["boundary"] += 1
+        elif kind in pending:
             excluded["overlap"] += 1
         elif not book or not 0 <= at-data["at"] <= MAX_AGE:
             excluded["signal_book"] += 1
         else:
-            pending[kind] = _Trial(frame, book, event, segment)
+            pending[kind] = _Trial(frame, book, event, segment, eligible)
     excluded["incomplete"] += len(pending)
-    rows = [dict(split=phase, session=period, kind=kind, **items.report(kind))
-            for (phase, period, kind), items in sorted(samples.items())]
+    rows = [dict(split=phase, session=period, alignment=alignment, kind=kind, **items.report(kind))
+            for (phase, period, alignment, kind), items in sorted(samples.items())]
     return dict(frames=count, split_at=split, excluded=dict(excluded), groups=rows,
-                simulation=dict(contracts=1, hold_seconds=HORIZON, slip_points_per_side=SLIP,
+                simulation=dict(clock="availability-v2", contracts=1, hold_seconds=HORIZON, slip_points_per_side=SLIP,
                                 fee_usd=FEE, min_entry_delay_seconds=1))

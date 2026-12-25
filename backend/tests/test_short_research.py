@@ -77,6 +77,28 @@ class StudyDepth(research.ShortResearchDepthSession):
         await asyncio.Event().wait()
 
 
+def test_final_viewer_pause_does_not_interrupt_the_warm_research_tape(monkeypatch):
+    async def scenario():
+        tape = window(26845.75)
+        monkeypatch.setitem(research.TAPES, ("owner", CONTRACT), tape)
+        monkeypatch.setattr(research, "time", lambda: AT.timestamp())
+        registry = ProjectXOrderBookRegistry(session_factory=StudyDepth, keep_alive_without_viewers=True)
+        try:
+            viewer = await registry.subscribe(user_id="owner", client=object(), contract_id=CONTRACT)
+            session = viewer.session
+            await viewer.close()
+            emit(tape, 1, 26844)
+            assert tape.as_of(AT+timedelta(seconds=1))["classification"] == "lower"
+            monkeypatch.setattr(research, "time", lambda: AT.timestamp()+2)
+            session._observe("capture_gap", contract_id=CONTRACT, reason="connection_reset",
+                             source_epoch=session._observation_epoch)
+            emit(tape, 3, 26844)
+            assert tape.as_of(AT+timedelta(seconds=3))["classification"] == "unknown"
+        finally:
+            await registry.close()
+    asyncio.run(scenario())
+
+
 def test_study_and_chart_share_one_depth_connection_and_private_print_tape(monkeypatch):
     async def scenario():
         monkeypatch.setenv("TOPSIGNAL_BOT_WORKER_ENABLED", "true")

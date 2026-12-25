@@ -242,6 +242,9 @@ async function preview() {
               {...feed, available:now-2, spot:730.5, spot_at:now-.1, call:731, put:730} :
               {...feed, signal});
           }
+          if (p === "/api/scanner") return json({ events: [], worker: "Running", sources: [
+            {name:"Equity prices", status:"Live · Alpaca IEX (single exchange) · 0/8 eligible · Warm-up requires 21 regular minutes (earliest 09:51 ET)", success:Date.now()/1000}] });
+          if (p === "/api/scanner/alerts") return json({cursor:0,events:[]});
           if (p.startsWith("/api/")) return json([]);
         }
       }
@@ -540,6 +543,10 @@ async function preview() {
       [id+":market-depth",id+":market-price",id+":market-trades"]);
     assert.equal(await symbol.inputValue(), id);
     await page.locator('[aria-label="Show 5m candles"][aria-pressed=true]').waitFor();
+    await page.setViewportSize({ width:1366, height:768 });
+    await page.goto(origin+"/scanner");
+    await page.getByText(/single exchange.*eligible.*09:51 ET/).waitFor();
+    await page.screenshot({path:path.join(folder,"scanner.png"), animations:"disabled"});
     assert.deepEqual(errors, []);
     console.log("Preview passed", captures.length, "captures");
   } finally {

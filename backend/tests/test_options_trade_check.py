@@ -33,6 +33,7 @@ def setup_day(root):
     audit.parent.mkdir(parents=True)
     archive.parent.mkdir()
     qqq_collector.archive(qqq_history.location(root, OWNER), snap())
+    qqq_history.record_availability(qqq_history.location(root, OWNER), "levels", AT+1, AT+1.1, AT+1.2, AT+1.3)
     scope = dict(config_id=1, run_id=2, correlation_id="c", decision_id=3, contract_id=CONTRACT)
     with closing(sqlite3.connect(audit)) as db, db:
         db.execute("CREATE TABLE events(seq INTEGER PRIMARY KEY,account,kind,at,payload)")

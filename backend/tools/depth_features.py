@@ -4,7 +4,7 @@ from datetime import datetime, timedelta
 import math
 from zoneinfo import ZoneInfo
 
-FEATURE_VERSION = 'microstructure-v2.1'
+FEATURE_VERSION = 'microstructure-v2.2'
 WINDOWS = (1, 5, 15)
 LEVELS = (1, 5, 10, 20, 50, 100)
 
@@ -102,14 +102,17 @@ class Features:
                 values[f'{side}_depth_z'] = (value-mean)/std if std and valid else None
                 key = (name, side, 'thin')
                 thin = ratio is not None and ratio < .5
-                self.persistence[key] = self.persistence.get(key, t) if thin else t
-                values[f'{side}_thin_seconds'] = t-self.persistence[key] if thin else 0 if ratio is not None else None
+                if not thin:
+                    self.persistence.pop(key, None)
+                values[f'{side}_thin_seconds'] = (t-self.persistence.setdefault(key, t)
+                                                  if thin else 0 if ratio is not None else None)
             imb = values['imbalance']
             for sign, label in ((-1, 'negative'), (1, 'positive')):
                 key = (name, label)
                 active = valid and imb is not None and sign*imb >= .3
-                self.persistence[key] = self.persistence.get(key, t) if active else t
-                values[f'{label}_imbalance_seconds'] = t-self.persistence[key] if active else 0
+                if not active:
+                    self.persistence.pop(key, None)
+                values[f'{label}_imbalance_seconds'] = t-self.persistence.setdefault(key, t) if active else 0
         activity = {}
         for seconds in WINDOWS:
             trades = [v for at, v in self.trades if at > t-seconds]

@@ -442,7 +442,9 @@ def test_search_requires_verified_timestamp_quote_and_source(scanner, monkeypatc
 
     assert not result(NEWS - 7200)
     assert "Reported afterward" in result(NEWS)["cause"]
-    assert "Known when the move began" in result(NEWS - 100)["cause"]
+    assert "Reported afterward" in result(NEWS - 100)["cause"]
+    assert store.timing(NEWS - 100, NEWS - 90, NEWS - 89) == "Reported afterward"
+    assert store.timing(NEWS - 100, NEWS - 90, NEWS - 90) == "Known when the move began"
 
 
 def test_delivery_timeout_not_duplicated_on_restart(scanner):
@@ -518,3 +520,48 @@ def test_issuer_response_and_site_correction_attach_to_original_newsletter(scann
             NEWS,
             NEWS + 2,
         )
+
+
+def test_prices_explain_opening_eligibility_and_discard_stale_status(scanner, monkeypatch):
+    from datetime import datetime, UTC
+    from pydantic import SecretStr
+
+    w, clock = scanner
+    w.cfg = w.cfg.model_copy(update=dict(alpaca_key=SecretStr("x"), alpaca_secret=SecretStr("y")))
+    clock[0] = datetime.fromisoformat("2026-12-22T09:50:00-05:00").timestamp()
+    def response(*args, **kwargs):
+        end = int(clock[0])
+        bars = [dict(t=datetime.fromtimestamp(t, UTC).isoformat(), o=1, c=1, v=100)
+                for t in range(end-21*60, end, 60)]
+        return SimpleNamespace(raise_for_status=lambda: None, json=lambda: {"bars": {"AMD": bars, "TSM": bars[1:]}})
+
+    monkeypatch.setattr(requests, "get", response)
+    w.prices()
+    label = w.state("Equity prices")["status"]
+    assert "IEX (single exchange)" in label and "0/2 eligible" in label and "09:51 ET" in label
+    clock[0] += 60
+    w.prices()
+    assert "1/2 eligible" in w.state("Equity prices")["status"]
+    with w.engine.connect() as c:
+        assert routes.source_health(c)["sources"][0]["status"] == "Stale · Alpaca IEX (single exchange)"
+
+
+@pytest.mark.parametrize("headline_first", [True, False])
+def test_earlier_publication_late_receipt_is_unknown_at_start_in_both_orders(scanner, headline_first):
+    w, _ = scanner
+    source = list(sources(["AMD"]))[0]
+    end = int(NEWS - 30)
+    stats = evaluate(sample(end), {}, end, end, Rules())
+    published = stats["start"] - 20
+    item = next(parse(source, rss(TITLE, NEWS_URL, "newsletter", published), ["AMD"]))
+    with w.engine.begin() as c:
+        if headline_first:
+            store.headline(c, source, item, end-1)
+        store.price_move(c, "AMD", stats, end, Rules(), "test")
+        if not headline_first:
+            store.headline(c, source, item, end+1)
+        for legacy in [False, True]:
+            if legacy:
+                c.execute(store.links.update().values(relation="Known when the move began"))
+            move = next(e for e in store.feed(c) if e["kind"] == "move")
+            assert move["updates"][0]["relation"] == "Reported afterward"

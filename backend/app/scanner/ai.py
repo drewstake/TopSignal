@@ -198,7 +198,7 @@ def result(reply, kind, event, prefix, now, lookup=None):
     ):
         return {}
     return {
-        "cause": f"Possible catalyst · {timing(published, event.move_start)}. {str(answer['explanation'])[:600]}",
+        "cause": f"Possible catalyst · {timing(published, event.move_start, max(now, event.received))}. {str(answer['explanation'])[:600]}",
         "citation": url,
         "citation_time": published,
     }

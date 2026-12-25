@@ -21,11 +21,18 @@ def frames(root, start, stop):
     """Release each read snapshot between pages so live WAL checkpoints can progress."""
     path = root/"webull-context-v1"/owner_hash(root)/"context.sqlite3"
     with closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro", uri=True, timeout=.5)) as db:
-        page = db.execute(
-            "SELECT at,payload FROM frames WHERE at>=? AND at<? ORDER BY at LIMIT 128", (start, stop)
-        ).fetchall()
-        while page:
-            for at, compressed in page:
+        measured = db.execute("SELECT 1 FROM sqlite_master WHERE name='availability_v2'").fetchone()
+        query = ("SELECT f.at,f.payload,c.calculated,c.committed,c.published FROM frames f "
+                 "LEFT JOIN availability_v2 c ON c.at=f.at " if measured else
+                 "SELECT f.at,f.payload,NULL,NULL,NULL FROM frames f ")
+        cursor = start
+        op = ">="
+        while True:
+            page = db.execute(query+f"WHERE f.at{op}? AND f.at<? ORDER BY f.at LIMIT 128",
+                              (cursor, stop)).fetchall()
+            if not page:
+                return
+            for at, compressed, calculated, committed, published in page:
                 decoder = zlib.decompressobj()
                 raw = decoder.decompress(compressed, 1024*1024)
                 if not decoder.eof or decoder.unused_data:
@@ -33,10 +40,9 @@ def frames(root, start, stop):
                 frame = json.loads(raw)
                 if frame["at"] != at:
                     raise ValueError("Frame availability mismatch")
+                frame["availability"] = dict(calculated=calculated, committed=committed, published=published)
                 yield frame
-            page = db.execute(
-                "SELECT at,payload FROM frames WHERE at>? AND at<? ORDER BY at LIMIT 128", (at, stop)
-            ).fetchall()
+                cursor, op = at, ">"
 
 
 def _midnight(day):
@@ -48,7 +54,7 @@ def events(root, day):
         p = frame["participation"]
         event = p.get("event")
         if event and event["at"] == p["at"]:
-            yield dict(timestamp=datetime.fromtimestamp(frame["at"], TRADING_TZ).isoformat(),
+            yield dict(timestamp=datetime.fromtimestamp(frame["at"], TRADING_TZ).isoformat(), availability=frame["availability"],
                        contract=frame.get("contract"), session=p["session"], **event)
 
 
@@ -58,7 +64,7 @@ def review(root, at):
     stamp = at.timestamp()
     for frame in frames(root, stamp-60, stamp+61):
         yield dict(seconds_from_event=round(frame["at"]-stamp, 3), at=frame["at"],
-                   future=frame.get("future"), participation=frame["participation"], options=frame.get("options"))
+                   availability=frame["availability"], future=frame.get("future"), participation=frame["participation"], options=frame.get("options"))
 
 
 def report(root, start, split, end):

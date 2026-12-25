@@ -51,10 +51,10 @@ def source_health(c):
     for s in sources:
         if (
             s["name"] == "Equity prices"
-            and s["status"].startswith(("Live", "Delayed"))
+            and s["status"].startswith(("Live", "Delayed", "Stale"))
             and (not alive or now - (s["success"] or 0) > 120)
         ):
-            s["status"] = "Stale · " + s["status"].split(" · ", 1)[-1]
+            s["status"] = "Stale · " + s["status"].split(" · ", 2)[1] if " · " in s["status"] else "Stale"
     budget = (
         c.execute(select(db.spend).order_by(db.spend.c.cycle.desc()).limit(1))
         .mappings()

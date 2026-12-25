@@ -2,7 +2,7 @@
 import { render, screen, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { performance, type Actual } from "./imbalanceReport";
-import { InclusionPanel, TopBotEdgePanel } from "./TopBotEdgePanel";
+import { InclusionPanel, SignalPanel, TopBotEdgePanel } from "./TopBotEdgePanel";
 
 const trade = (id: number, net: number, date: string): Actual => ({
   id, side: "BUY", mode: "fixed", version: "v1", session: "a", entry: date, exit: date, net, costs: 1,
@@ -10,6 +10,18 @@ const trade = (id: number, net: number, date: string): Actual => ({
 });
 
 describe("closed outcomes", () => {
+  it("hides legacy and small samples and shows whole-session intervals", () => {
+    const date = "2026-11-19T18:00:00Z";
+    const h = { seconds:30, valid:50, all_mean:1, pairs:45, signal:2, baseline:1, difference:1 };
+    const data = { account_id:1, config_id:1, contract:"MNQ", started:date, as_of:date, truncated:false,
+      coverage:[], actual:[], studies:[{source:"Worker",total:50,matched:45,filled:0,recent:[],gaps:0,through:null,
+        horizons:[h, {...h,seconds:120,sessions:19}, {...h,seconds:300,sessions:21,effective_sessions:18.5,
+          interval:[-.5,2] as [number,number]}]}] };
+    render(<SignalPanel data={data} now={Date.parse(date)} />);
+    expect(screen.getAllByText("Withheld")).toHaveLength(2);
+    expect(screen.getByText("21 / 18.50")).toBeTruthy();
+    expect(screen.getByText("1.00 (-0.50 to 2.00)")).toBeTruthy();
+  });
   it("combines historical versions under one strategy", () => {
     const date = "2026-11-19T18:00:00Z";
     const data = { account_id: 1, config_id: 1, contract: "MNQ", started: date, as_of: date,

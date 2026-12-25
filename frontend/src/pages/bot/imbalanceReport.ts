@@ -6,6 +6,7 @@ export type Actual = { id: number; side: string; mode: string; version: string; 
   exit: string | null; net: number | null; costs: number | null; fill: number | null; submit: number | null; qualify: number | null };
 export type Inclusion = { id: number; mode: string; version: string; date: string; outcome: string; status: string; reasons: string[] };
 type Horizon = { seconds: number; valid: number; all_mean: number | null; pairs: number; signal: number | null;
+  sessions?: number; effective_sessions?: number; interval?: [number, number] | null;
   baseline: number | null; difference: number | null };
 type Episode = { id: number; episode: string; at: string; side: number | null; heavy?: number; order_side?: number | null; bid: number | null; ask: number | null;
   control: number | null; disposition: string; reason: string | null; rule: string;

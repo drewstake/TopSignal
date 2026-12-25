@@ -73,10 +73,12 @@ export function SignalPanel({ data, now }: { data: EdgeReport; now: number }) {
         {" · "}{selected.gaps} recorded coverage interruptions</p>
       <p className="topbot-muted">{data.contract} · Study registered {time(data.started)} · Last observation {selected.through ? time(selected.through) : "unavailable"}
         {selected.through && now-Date.parse(selected.through)>90_000 && " · Delayed or feed idle"}</p>
-      <div className="topbot-stat-table"><table><thead><tr><th>Horizon</th><th>All observed / mean pts</th><th>Complete pairs</th><th>Signal pts</th><th>Baseline pts</th><th>Difference pts</th></tr></thead>
+      <div className="topbot-stat-table"><table><thead><tr><th>Horizon</th><th>All observed / mean pts</th><th>Complete pairs</th><th>Sessions / effective</th><th>Signal pts</th><th>Baseline pts</th><th>Difference pts (95% interval)</th></tr></thead>
         <tbody>{selected.horizons.map(h=><tr key={h.seconds}><th>{h.seconds===30 ? "30 sec" : h.seconds/60+" min"}</th>
-          <td>{h.valid} / {fmt(h.all_mean)}</td><td>{h.pairs}</td><td>{fmt(h.signal)}</td><td>{fmt(h.baseline)}</td><td>{fmt(h.difference)}</td></tr>)}</tbody></table></div>
-      <p className="topbot-footnote">Buy at the ask and mark at the bid, or sell at the bid and mark at the ask. Values are points before fees. Controls use the same observed contract, rule, New York hour, spread and preceding 60-second move (2-point bands). Each control is below threshold, at least five minutes earlier and used once. The difference averages complete pairs only.</p>
+          <td>{h.valid} / {fmt(h.all_mean)}</td><td>{h.pairs}</td>
+          <td>{h.sessions == null ? "—" : h.sessions+" / "+fmt(h.effective_sessions)}</td><td>{fmt(h.signal)}</td><td>{fmt(h.baseline)}</td><td>
+            {(h.sessions ?? 0) >= 20 && h.interval ? `${fmt(h.difference)} (${fmt(h.interval[0])} to ${fmt(h.interval[1])})` : "Withheld"}</td></tr>)}</tbody></table></div>
+      <p className="topbot-footnote">Buy at the ask and mark at the bid, or sell at the bid and mark at the ask. Values are points before fees. Controls use the same observed contract, rule, New York hour, spread and preceding 60-second move (2-point bands). Each control is below threshold, at least five minutes earlier and used once. Differences use complete pairs and require 20 sessions. The 95% interval resamples whole sessions. Effective sessions account for uneven pair counts.</p>
       <details><summary>Recent qualifying episodes, skipped signals and coverage</summary>
         <p className="topbot-footnote">{source==="Worker" ? "Recorded worker qualifications include signals between evaluations. Reasons use linked decisions, orders or recorded open positions." : "Continuous market observations run with the bot disarmed. Independent arrivals can differ from the worker; the two samples are shown separately."}</p>
         <div className="topbot-stat-table"><table><thead><tr><th>Qualified (ET)</th><th>Heavy side</th><th>Worker order</th><th>Bid / ask</th><th>Disposition</th><th>Control</th><th>30s / 2m / 5m (pts)</th></tr></thead>

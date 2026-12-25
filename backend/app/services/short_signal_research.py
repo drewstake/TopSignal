@@ -203,6 +203,10 @@ class ShortResearchDepthSession(ProjectXMarketDepthSession):
         super()._broadcast_to_channel_locked(channel, event)
 
     def _observe(self, method, **kwargs):
+        # The private capture records a viewer pause even while this session
+        # continues to consume GatewayTrade for the independent research tape.
+        if method == "capture_gap" and kwargs.get("reason") == "viewer_capture_paused":
+            return super()._observe(method, **kwargs)
         if method in ("capture_trade", "capture_gap"):
             contract = kwargs["contract_id"]
             tape = TAPES.get((self._observation_user_id, contract))

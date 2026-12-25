@@ -158,6 +158,22 @@ def test_quiet_minutes_form_observed_bar_without_interpolation_or_cross_delivery
     assert quality["dec_31_2021_0000_to_1700_et_minutes"] == 4
 
 
+def test_missing_five_minute_bucket_is_unknown_and_closure_is_separate():
+    start = datetime(2026, 12, 22, 21, 45, tzinfo=timezone.utc)
+    def row(offset):
+        return SimpleNamespace(candle_timestamp=start+timedelta(minutes=offset), source_raw_symbol="MNQH7",
+                               open_price=100, high_price=101, low_price=99, close_price=100, volume=2)
+    rows, quality = aggregate_observed_minutes([row(i) for i in (0, 1, 2, 3, 4, 10, 11, 12, 13, 14, 75)],
+                                                owner="test", closed_by=start+timedelta(minutes=80))
+    assert [r.observed_minutes for r in rows] == [5, 5, 1]
+    assert quality["bucket_counts"] == dict(complete=2, partial=1, unknown=1, scheduled_closed=12)
+    assert quality["empty_minutes_by_day"] == {"2026-12-22": 9}
+    _, truncated = aggregate_observed_minutes([row(2), row(5)], owner="test",
+                                              closed_by=start+timedelta(minutes=9))
+    assert truncated["bucket_counts"] == {"truncated": 2}
+    assert not truncated["empty_minutes_by_day"]
+
+
 def test_target_touch_requires_later_trade_through_under_stress():
     path = np.asarray([[[0, 6, -1, 2], [2, 5, 1, 3], [3, 5, 2, 3]]])
     usual = price_paths(path, stop=4, scale=1, side=1, costs=Costs(0, 0, 0, 0))

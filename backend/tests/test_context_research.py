@@ -30,7 +30,8 @@ def frame(i, base=NOW, *, kind="break", event_at=None, held=1):
                             basis=1, overlap_sources=["QQQ"],
                             walls=[dict(side="C", price=100, overlap=["QQQ"]), dict(side="P", price=94)]),
                    QQQ=dict(flow=dict(at=base-15, large=2)), VIX=dict(flow=dict(at=base-61, large=2)))
-    return dict(at=base+i, contract=CONTRACT, future=book, participation=p, options=options)
+    return dict(at=base+i, availability=dict(calculated=base+i, committed=base+i, published=base+i),
+                contract=CONTRACT, future=book, participation=p, options=options)
 
 
 def test_event_flags_frozen_fill_on_next_distinct_quote_and_costs():
@@ -114,8 +115,12 @@ def test_cli_owner_scoped_read_only_review_and_chronological_holdout(tmp_path):
             (base+i, zlib.compress(json.dumps(frame(i, base)).encode()))
             for base in (NOW, NOW+86400) for i in range(66)
         ))
-    before = file.read_bytes()
     day, tomorrow = DAY.date(), DAY.date()+timedelta(days=1)
+    assert cli.report(tmp_path, day, tomorrow, tomorrow)["excluded"]["availability"] == 2
+    with closing(sqlite3.connect(file)) as db, db:
+        db.execute("CREATE TABLE availability_v2(at REAL PRIMARY KEY,calculated,committed,published)")
+        db.execute("INSERT INTO availability_v2 SELECT at,at,at+.1,at+.2 FROM frames")
+    before = file.read_bytes()
     result = cli.report(tmp_path, day, tomorrow, tomorrow)
     assert result["frames"] == 132
     assert [g["split"] for g in result["groups"]] == ["development", "out_of_sample"]
@@ -132,3 +137,16 @@ def test_cli_owner_scoped_read_only_review_and_chronological_holdout(tmp_path):
     receipt.write_text(json.dumps(dict(owner_hash="../invalid")))
     with pytest.raises(ValueError):
         list(cli.events(tmp_path, day))
+
+
+@pytest.mark.parametrize("field", ["committed", "delivered"])
+def test_delayed_consumer_cannot_fill_at_earlier_book(field):
+    rows = [frame(i) for i in range(66)]
+    clock = rows[0]["availability"]
+    clock.update({field: NOW+4.5})
+    if field == "committed":
+        clock["published"] = NOW+4.6
+    assert evaluate(rows, NOW-1)["excluded"]["incomplete"] == 1
+    assert evaluate(rows, NOW+2)["excluded"]["boundary"] == 1
+    clock["published"] = NOW-1
+    assert evaluate(rows, NOW-1)["excluded"]["availability"] == 1

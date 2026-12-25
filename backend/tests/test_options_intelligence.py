@@ -419,3 +419,36 @@ def test_held_out_aggregation_never_claims_edge_from_small_sample():
     summary = study.report(rows,{},True)
     assert summary["evidence"] == "holdout"
     assert summary["skip_near_wall"]["session_bootstrap_95"] == [-.5,-.5]
+
+
+def test_consumer_cutoffs_leave_registered_study_unchanged(cache):
+    feed.archive(cache, snap())
+    with closing(history.readonly(cache)) as db:
+        original = history.context(db, CONTRACT, AT+1)
+        assert original and not history.context(db, CONTRACT, AT+3, consumer="committed")
+        history.record_availability(cache, "levels", AT+1, AT+1.5, AT+2, AT+2.5)
+        assert not history.context(db, CONTRACT, AT+1.49, consumer="display")
+        assert history.context(db, CONTRACT, AT+1.5, consumer="display")["available"] == AT+1.5
+        assert not history.context(db, CONTRACT, AT+2.49, consumer="committed")
+        assert history.context(db, CONTRACT, AT+2.5, consumer="committed")["committed"] == AT+2
+        assert history.context(db, CONTRACT, AT+1) == original
+        assert feed.as_of(cache, AT+1) == snap()
+
+
+def test_collector_records_actual_commit_before_consumer_without_mutating_snapshot(cache, monkeypatch):
+    monkeypatch.setattr(feed.time, "time", lambda: AT+2)
+    collector = feed.Collector()
+    asyncio.run(collector.publish_and_archive(cache, snap(), None))
+    assert collector.committed == snap()
+    with closing(history.readonly(cache)) as db:
+        assert history.context(db, CONTRACT, AT+2, consumer="committed")["eligible"] == AT+2
+    def offline(*args):
+        raise sqlite3.OperationalError("clock sink offline")
+
+    monkeypatch.setattr(feed, "record_availability", offline)
+    later = dict(snap(), available=AT+3)
+    asyncio.run(collector.publish_and_archive(cache, later, None))
+    assert collector.committed == later
+    with closing(history.readonly(cache)) as db:
+        assert history.context(db, CONTRACT, AT+4, consumer="committed") is None
+        assert history.context(db, CONTRACT, AT+4)["available"] == AT+3

@@ -2,6 +2,8 @@
 
 import json
 import math
+import random
+from functools import lru_cache
 import time
 from bisect import bisect_left
 from collections import Counter, defaultdict
@@ -226,24 +228,58 @@ def reconcile(local, matches, actual):
     return links
 
 
+_EASTERN = ZoneInfo("America/New_York")
+
+
+def trading_day(at):
+    local = datetime.fromtimestamp(at, _EASTERN)
+    return local.toordinal() + int(local.hour >= 18)
+
+
+@lru_cache(maxsize=12)
+def session_interval(blocks):
+    """Resample intact signal sessions, retaining each session's pair weights."""
+    n = len(blocks)
+    pairs = sum(count for count, _ in blocks)
+    effective = pairs**2 / sum(count**2 for count, _ in blocks) if n else 0
+    interval = None
+    if n >= 20:
+        rng = random.Random(241226)
+        draws = []
+        for _ in range(2000):
+            total = size = 0
+            for count, delta in rng.choices(blocks, k=n):
+                size += count
+                total += delta
+            draws.append(total / size)
+        draws.sort()
+        interval = (draws[49], draws[1949])
+    return dict(sessions=n, effective_sessions=effective, interval=interval)
+
+
 def observed(db, source, contract, start, through):
+    db.create_function("trading_day", 1, trading_day, deterministic=True)
     sets = []
     for h in HORIZONS:
         # Both paths use the same simulated marketable direction. Only complete pairs enter the difference.
-        sample = db.execute(
-            """WITH moves AS (SELECT a.control,
+        groups = db.execute(
+            """WITH moves AS (SELECT a.at,
             CASE a.side WHEN 1 THEN s.bid-a.ask WHEN -1 THEN a.bid-s.ask END AS signal,
             CASE a.side WHEN 1 THEN m.bid-c.ask WHEN -1 THEN c.bid-m.ask END AS baseline
             FROM study_signals a LEFT JOIN marks s ON s.anchor=a.id AND s.seconds=?
             LEFT JOIN anchors c ON c.id=a.control LEFT JOIN marks m ON m.anchor=c.id AND m.seconds=?
             WHERE a.source=? AND a.contract=?)
-            SELECT count(signal),avg(signal),count(signal-baseline),avg(CASE WHEN baseline IS NOT NULL THEN signal END),
-            avg(CASE WHEN signal IS NOT NULL THEN baseline END),avg(signal-baseline) FROM moves""",
+            SELECT count(signal),total(signal),count(signal-baseline),
+            total(CASE WHEN baseline IS NOT NULL THEN signal END),
+            total(CASE WHEN signal IS NOT NULL THEN baseline END),total(signal-baseline)
+            FROM moves GROUP BY trading_day(at) ORDER BY trading_day(at)""",
             (h, h, source, contract),
-        ).fetchone()
-        sets.append(
-            dict(zip(("valid", "all_mean", "pairs", "signal", "baseline", "difference"), sample), seconds=h)
-        )
+        ).fetchall()
+        blocks = tuple((row[2], row[5]) for row in groups if row[2])
+        valid, overall, pairs, signal, baseline, delta = (sum(row[i] for row in groups) for i in range(6))
+        sets.append(dict(seconds=h, valid=valid, all_mean=overall/valid if valid else None, pairs=pairs,
+                         signal=signal/pairs if pairs else None, baseline=baseline/pairs if pairs else None,
+                         difference=delta/pairs if len(blocks) >= 20 else None, **session_interval(blocks)))
     counts = db.execute(
         """SELECT count(*),count(control),sum(disposition='Filled') FROM study_signals
         WHERE source=? AND contract=?""",

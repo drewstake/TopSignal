@@ -172,8 +172,8 @@ def publication(db, account, event):
                      (event.seq, account, event.kind, event.contract, event.at)).fetchone()
     if not row or row[0] is None:
         return None
-    view = context(db, event.contract, event.at)
-    return view if view and view["available"] == row[0] else None
+    view = context(db, event.contract, event.at, consumer="committed")
+    return view if view and view["calculated"] == row[0] else None
 
 
 def near(view, price, sign):

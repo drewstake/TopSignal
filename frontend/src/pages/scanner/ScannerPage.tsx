@@ -65,10 +65,16 @@ function Feed() {
     void refresh();
     return () => { controller.abort(); clearTimeout(timer); };
   }, []);
+  const prices = data?.sources.find(s => s.name === "Equity prices");
   return <section className="space-y-3 text-app-text">
     <h1 className="text-2xl font-semibold">Scanner</h1>
     {error && <p role="alert" className="rounded-lg border border-app-negative/60 bg-app-negative/10 px-4 py-3 font-semibold text-app-negative">Feed unavailable · {data ? "Showing the last received events." : "Retrying…"}</p>}
     {data ? <>
+      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 text-sm" aria-label="Price coverage">
+        <span>{error ? "Price coverage unavailable" : prices?.status ?? "Price feed unavailable"}</span>
+        <span className="text-xs text-app-muted">{!error && data.worker !== "Running" && data.worker}
+          {prices?.success && ` Last poll ${easternTime(prices.success)}`}</span>
+      </div>
       <div className="scanner-feed">
         <div className="feed-heading"><h2>Event feed</h2><span>Eastern time</span></div>
         {data.events.length > 0 && <div aria-hidden="true" className="scanner-columns">

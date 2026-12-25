@@ -41,7 +41,18 @@ def prepare(db, path):
     db.execute("CREATE TABLE IF NOT EXISTS levels(available REAL PRIMARY KEY, payload BLOB NOT NULL)")
 
 
-def context(db, contract, cutoff):
+def record_availability(path, partition, calculated, published, committed, eligible):
+    """Append observed upper bounds separately from the registered levels payload."""
+    with closing(sqlite3.connect(path, timeout=.25)) as db, db:
+        prepare(db, path)
+        db.execute("""CREATE TABLE IF NOT EXISTS availability_v2(
+            partition TEXT, calculated REAL, published REAL NOT NULL, committed REAL NOT NULL,
+            eligible REAL, PRIMARY KEY(partition, calculated)) WITHOUT ROWID""")
+        db.execute("INSERT INTO availability_v2 VALUES(?,?,?,?,?)",
+                   (partition, calculated, published, committed, eligible))
+
+
+def context(db, contract, cutoff, *, consumer="registered"):
     """Automatic scope, newest publication only. Never fall through a roll or a missing filter."""
     wanted = CONTRACT.fullmatch(contract)
     if not wanted or not trading(cutoff):
@@ -50,6 +61,22 @@ def context(db, contract, cutoff):
                      "ORDER BY available DESC LIMIT 1", (cutoff, cutoff-20)).fetchone()
     if not row:
         return None
+    clocks = {}
+    if consumer != "registered":
+        if consumer not in {"display", "committed"}:
+            raise ValueError("Unknown consumer")
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='availability_v2'").fetchone():
+            return None
+        stamp = db.execute("SELECT published,committed,eligible FROM availability_v2 "
+                           "WHERE partition='levels' AND calculated=?", (row[0],)).fetchone()
+        if not stamp or not row[0] <= stamp[0] <= cutoff:
+            return None
+        if consumer == "committed" and (stamp[2] is None or not stamp[0] <= stamp[1] <= stamp[2] <= cutoff):
+            return None
+        clocks = dict(calculated=row[0], published=stamp[0], consumer=consumer,
+                      eligible=stamp[0] if consumer == "display" else stamp[2])
+        if consumer == "committed":
+            clocks["committed"] = stamp[1]
     data = json.loads(zlib.decompress(row[1]))
     source = CONTRACT.fullmatch(data["contract"])
     scope = "today" if data["has_today"] else "nearest"
@@ -62,20 +89,20 @@ def context(db, contract, cutoff):
         return None
     if scope == "today" and result["expirations"] != [datetime.fromtimestamp(cutoff, TRADING_TZ).date().isoformat()]:
         return None
-    return dict(available=row[0], contract=data["contract"], model=data["model"], scope=scope,
+    return dict(**clocks, available=clocks.get("eligible", row[0]), contract=data["contract"], model=data["model"], scope=scope,
                 future=data["future"], future_at=data["future_at"], expiration=result["expirations"][0],
                 walls=[w for w in result["walls"] if w["rank"] == 1], flip=result["flip"],
                 net=result["net"], regime=result.get("regime"), confidence=result.get("confidence"),
                 flow_gamma=(result.get("flow") or {}).get("signed_gamma"))
 
 
-def lookup(owner, contract, at):
+def lookup(owner, contract, at, *, consumer="display"):
     """Optional enrichments can never suppress an existing trade review or replay."""
     try:
         path = location(cache_root(), scope_hash(str(owner)))
         if path.is_file():
             with closing(readonly(path)) as db:
-                return context(db, contract, at)
+                return context(db, contract, at, consumer=consumer)
     except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, IndexError, zlib.error):
         pass
     return None

@@ -10,7 +10,7 @@ from app.services.imbalance_study import Observations, open_store
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import track_imbalances
-from imbalance_report import execution_rows, observed, reconcile, version_label
+from imbalance_report import session_interval, trading_day, execution_rows, observed, reconcile, version_label
 from imbalance_study import EpisodeMatches
 
 
@@ -92,7 +92,10 @@ def test_pairs_are_prior_same_hour_nonoverlapping_and_side_correct(tmp_path):
     assert report["horizons"][0]["pairs"] == 1
     assert report["horizons"][0]["signal"] == 0.75
     assert report["horizons"][0]["baseline"] == -0.25
-    assert report["horizons"][0]["difference"] == 1
+    point = report["horizons"][0]
+    assert point["signal"] - point["baseline"] == 1
+    assert point["difference"] is point["interval"] is None
+    assert point["sessions"] == point["effective_sessions"] == 1
     assert report["horizons"][2]["signal"] == -0.25
 
 
@@ -159,3 +162,20 @@ def test_worker_tail_resumes_idempotently_and_censors_closed_capture(tmp_path):
     assert db.execute("SELECT count(*) FROM anchors WHERE side=-1").fetchone()[0] == 1
     assert db.execute("SELECT count(*) FROM episode_ends").fetchone()[0] == 1
     assert db.execute("SELECT count(*) FROM marks WHERE reason='worker capture ended'").fetchone()[0] == 3
+
+
+def test_interval_resamples_whole_weighted_sessions_and_requires_twenty():
+    from datetime import datetime
+
+    stamp = datetime.fromisoformat("2026-12-22T18:00:00-05:00").timestamp()
+    assert trading_day(stamp-1) != trading_day(stamp) == trading_day(stamp+7*3600)
+    blocks = ((1, 1.0),)*19
+    assert session_interval(blocks)["interval"] is None
+    assert session_interval(blocks+((1, 1.0),))["interval"] == (1.0, 1.0)
+    uneven = blocks+((10, -10.0),)
+    result = session_interval(uneven)
+    assert result["sessions"] == 20
+    assert result["effective_sessions"] == 29**2/119
+    assert result["interval"][0] < 0 < result["interval"][1] == 1
+    session_interval.cache_clear()
+    assert session_interval(uneven) == result
