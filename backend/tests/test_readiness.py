@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 from datetime import datetime, timedelta, timezone
@@ -458,7 +459,7 @@ def test_readiness_refuses_missing_enabled_worker(monkeypatch):
 
 
 def test_liveness_does_not_depend_on_provider_or_database():
-    assert main_module.health() == {"status": "ok"}
+    assert asyncio.run(main_module.health()) == {"status": "ok"}
 
 
 def test_readiness_rejects_unversioned_pre_runner_schema(monkeypatch):
