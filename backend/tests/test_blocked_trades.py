@@ -16,8 +16,9 @@ OWNER, ACCOUNT, CONTRACT = "user-a", 9001, "CON.F.US.MNQ.H26"
 
 
 @pytest.fixture
-def setup(session_factory, tmp_path, monkeypatch, open_exchange_session):
+def setup(session_factory, tmp_path, monkeypatch, open_exchange_session, practice_review):
     now = datetime.now(UTC)
+    practice_review(OWNER, ACCOUNT, "Practice 9001")
     monkeypatch.setenv("TOPSIGNAL_DATABENTO_CACHE_DIR", str(tmp_path))
     monkeypatch.setattr(blocked_trades, "FREE_FLOOR", 0)
     monkeypatch.delenv("TOPSIGNAL_TOPBOT_EVIDENCE_DIR", raising=False)
@@ -30,6 +31,7 @@ def setup(session_factory, tmp_path, monkeypatch, open_exchange_session):
     _seed_run(session_factory, account_id=ACCOUNT, dry_run=False)
     with session_factory() as db:
         account = db.query(Account).one()
+        account.name = "Practice 9001"
         account.provider_simulated = True
         account.provider_classification_observed_at = now
         config = db.get(BotConfig, 1)
@@ -121,7 +123,7 @@ def test_latched_1200_stop_flat_restart_and_recorded_exit(setup, session_factory
     assert not blocked_trades.report("other",ACCOUNT,1)["trades"]
 
 
-@pytest.mark.parametrize("block", ["manual","halt","feed","locked","closed"])
+@pytest.mark.parametrize("block", ["manual","halt","feed","locked","closed","unapproved"])
 def test_no_admission_under_other_blocks(setup, session_factory, monkeypatch, block):
     now,client,_,tick,_,observed = setup
     guard.observe(OWNER,ACCOUNT,810,limit=(800,1200),now=now-timedelta(seconds=32))
@@ -136,6 +138,8 @@ def test_no_admission_under_other_blocks(setup, session_factory, monkeypatch, bl
         observed["ready"]=False
     if block=="locked":
         client.account_can_trade=False
+    if block=="unapproved":
+        monkeypatch.delenv("TOPSIGNAL_PRACTICE_APPROVALS")
     if block=="closed":
         monkeypatch.setattr("app.services.topbot_session.futures_session_is_open",lambda *a, **kw: False)
     tick()
