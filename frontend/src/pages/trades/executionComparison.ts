@@ -1,3 +1,5 @@
+import { useState } from "react";
+
 export type Dollars = number | null;
 export type Summary = {
   eligible: boolean; contract: string; net: Dollars; mae: Dollars; mfe: Dollars;
@@ -10,4 +12,12 @@ export function comparison(rows: Comparison[], account: number, contract: string
   const mean = (key: "net" | "mae" | "mfe") => valid.length
     ? valid.reduce((sum,row) => sum + row[key]!, 0) / valid.length : null;
   return { count: valid.length, excluded: scoped.size-valid.length, net: mean("net"), mae: mean("mae"), mfe: mean("mfe") };
+}
+
+export function useExecutionComparisons() {
+  const [reviews, setReviews] = useState<Comparison[]>([]);
+  function remember(result: Comparison) {
+    setReviews(old => [...old.filter(row => row.trade !== result.trade || row.account !== result.account), result].slice(-100));
+  }
+  return { reviews, remember };
 }

@@ -10,7 +10,7 @@ import { TopBotTradeRecorder } from "./TopBotTradeRecorder";
 vi.mock("../../lib/api", () => ({ accountsApi: { getTrades: vi.fn() }, requestJson: vi.fn() }));
 const status = { enrolled: true, healthy: true, heartbeat: 1794382683, error: null };
 const trade = (account_id: number, id = 123): AccountTrade => ({
-  id, account_id, symbol: "MNQ", side: "Buy", size: 1, timestamp: "2026-11-11T07:00:00Z",
+  id, account_id, contract_id: "CON.F.US.MNQ.H27", symbol: "MNQ", side: "Buy", size: 1, timestamp: "2026-11-11T07:00:00Z",
 } as AccountTrade);
 const view = (accountId: number) => <MemoryRouter><TopBotTradeRecorder accountId={accountId} /></MemoryRouter>;
 
@@ -38,7 +38,14 @@ it("reviews an account's path in the recorder panel and keeps the all-trades lin
   await user.click(await screen.findByRole("button", { name: "Review path for MNQ trade 123" }));
   expect(accountsApi.getTrades).toHaveBeenCalledWith(1, { limit: 20 }, { bypassCache: true });
   expect(screen.getByRole("link", { name: "All trades" }).getAttribute("href")).toBe("/trades?account=1");
-  await screen.findByText("No recording matched this trade.");
+  await screen.findByText("No periodic position samples matched this trade.");
+  expect(requestJson).not.toHaveBeenCalledWith("/api/accounts/1/trades/123/execution-path", expect.anything());
+  vi.mocked(requestJson).mockResolvedValueOnce({contract:"CON.F.US.MNQ.H27", eligible:true,
+    fills:[], issues:[], prints:24, opened:1, closed:1, net:9.5, mae:-1, mfe:10});
+  await user.click(screen.getByRole("button", {name:"Reconstruct trade"}));
+  await screen.findByText(/1 included .* 0 excluded/);
+  expect(screen.getByText(/Mean net \$9.50/)).toBeTruthy();
+  expect(requestJson).toHaveBeenCalledWith("/api/accounts/1/trades/123/execution-path", expect.anything());
   expect(requestJson).toHaveBeenCalledWith("/api/accounts/1/trades/123/progress", expect.anything());
   await user.click(screen.getByRole("button", { name: "Close" }));
   expect(screen.queryByText("Trade progress review")).toBeNull();

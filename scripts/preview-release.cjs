@@ -300,6 +300,8 @@ async function preview() {
           if (p === "/api/accounts/101/trades") return json([{id:22,account_id:101,contract_id:id,
             order_id:"sample",symbol:"MNQ",side:"SELL",size:2,price:26155,fees:1.2,pnl:20,
             timestamp:new Date().toISOString(),entry_price:26150,duration_minutes:2}]);
+          if (p === "/api/recording/health") return json({as_of:new Date().toISOString(),depth_recorder:{state:"recording"},problems:[]});
+          if (p === "/api/accounts/101/trade-progress/status") return json({enrolled:true,healthy:true,heartbeat:Date.now()/1000});
           if (p === "/api/accounts/101/trades/22/progress") return json({matches:[],status:{enrolled:true}});
           if (p === "/api/accounts/101/trades/22/execution-path") return json({
             contract:id,eligible:true,issues:[],opened:2,closed:2,gross:20,computed_gross:20,
@@ -619,6 +621,12 @@ async function preview() {
     await page.getByRole("button",{name:"Reconstruct trade"}).click();
     await page.getByText(/Mean net \$18.80/).waitFor();
     await page.screenshot({path:path.join(folder,"execution.png"), animations:"disabled"});
+    await page.goto(origin+"/recorders?view=trades&account=101");
+    await page.getByRole("button",{name:"Review path for MNQ trade 22"}).click();
+    await page.getByText("No periodic position samples matched this trade.").waitFor();
+    await page.getByRole("button",{name:"Reconstruct trade"}).click();
+    await page.getByText(/Mean net \$18.80/).waitFor();
+    await page.screenshot({path:path.join(folder,"recorder-execution.png"), animations:"disabled"});
     await page.goto(origin+"/terminal?account=101");
     const strip=page.locator(".tm-decision").first();
     await strip.getByText("Short 2").waitFor();

@@ -25,7 +25,7 @@ segments and 192 MiB of decompressed input. Limits, receipt silence over
 five seconds, boundaries, missing quotes or prints, unverified costs and
 recording conflicts exclude a result. Partial extremes describe observed
 prices only. Continuous receipt does not prove exchange completeness.
-Means use the last 100 distinct reviews retained on the Trades page,
+Means use the last 100 distinct reviews retained in the current Trades or Recorder view,
 filtered to the current account and delivery. A recheck replaces the earlier
 result. Closing the page clears the sample. There is no strategy or order
 input and no new data store.

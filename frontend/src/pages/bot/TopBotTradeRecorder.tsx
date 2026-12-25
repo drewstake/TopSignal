@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 import { Button } from "../../components/ui/Button";
 import { accountsApi } from "../../lib/api";
 import type { AccountTrade } from "../../lib/types";
+import { useExecutionComparisons } from "../trades/executionComparison";
 import { ProgressRecorderStatus, TradeProgressReview } from "../trades/TradeProgress";
 import { usePageVisibility } from "./usePageVisibility";
 
@@ -17,6 +18,7 @@ function AccountRecorder({ accountId, initiallyExpanded }: { accountId: number; 
   const [trades, setTrades] = useState<AccountTrade[] | null>(null);
   const [error, setError] = useState(false);
   const [revision, setRevision] = useState(0);
+  const comparisons = useExecutionComparisons();
   const [reviewTrade, setReviewTrade] = useState<AccountTrade | null>(null);
   const [updatedAt, setUpdatedAt] = useState<number | null>(null);
   const generation = useRef(0);
@@ -81,6 +83,6 @@ function AccountRecorder({ accountId, initiallyExpanded }: { accountId: number; 
       <p className="text-xs text-app-muted">Refreshes every 30 s while open{updatedAt ? ` · updated ${new Date(updatedAt).toLocaleTimeString("en-US", { timeZone: "America/New_York" })} ET` : ""}.</p>
       <details className="method-details"><summary>Details</summary><p>Trades from before recording was enabled may have no path. Missing observations appear as gaps.</p></details>
     </div>}
-    {reviewTrade && <TradeProgressReview key={reviewTrade.id} trade={reviewTrade} onClose={() => setReviewTrade(null)} />}
+    {reviewTrade && <TradeProgressReview key={reviewTrade.id} trade={reviewTrade} {...comparisons} onClose={() => setReviewTrade(null)} />}
   </section>;
 }
