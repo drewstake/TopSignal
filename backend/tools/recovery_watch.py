@@ -1,6 +1,7 @@
 """Read-only host probe and independent, one-shot incident receiver.
 
-Run 'probe' on the recording host. Run 'watch' on an always-on third machine.
+Run 'probe' on the recording host. The host receiver covers local failures.
+Run 'watch' on a separate machine for whole-host loss.
 The receiver invokes a pinned SSH command and a private notification adapter.
 Only incident names and transition times reach the adapter.
 """
@@ -78,7 +79,18 @@ def execution(env):
             SELECT EXISTS (SELECT 1 FROM bot_runtime_leases
                 WHERE lease_name='recurring-bot-evaluator-v1' AND expires_at > now()
                 AND heartbeat_at BETWEEN now()-interval '45 seconds' AND now()),
-              NOT EXISTS (SELECT 1 FROM bot_order_attempts WHERE status IN ('pending','submission_unknown'))
+              NOT EXISTS (
+                  SELECT 1 FROM bot_order_attempts
+                  WHERE status IN ('pending','submission_unknown')
+                     OR (execution_mode='live' AND (
+                         raw_request #>> '{timeExit,status}' = 'review'
+                         OR (raw_request #>> '{timeExit,status}' = 'pending' AND (
+                             raw_request #>> '{timeExit,last_error}' IS NOT NULL
+                             OR raw_request #>> '{timeExit,reconciliation_error}' IS NOT NULL
+                             OR raw_request #>> '{timeExit,retry_at}' IS NOT NULL
+                         ))
+                     ))
+              )
               AND NOT EXISTS (SELECT 1 FROM account_emergency_actions a
                   WHERE NOT a.confirmed_flat AND NOT EXISTS (
                       SELECT 1 FROM account_emergency_actions b WHERE b.user_id=a.user_id

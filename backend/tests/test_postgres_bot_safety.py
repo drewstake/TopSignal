@@ -1,4 +1,5 @@
 """Real-PostgreSQL acceptance checks; use a migrated disposable audit database."""
+import json
 import os
 from time import monotonic
 from concurrent.futures import ThreadPoolExecutor
@@ -39,6 +40,50 @@ def test_postgres_application_transactions_bound_waits_and_recover(postgres_sess
             db.execute(text("select pg_sleep(0.2)"))
         db.rollback()
         assert db.execute(text("select 1")).scalar_one() == 1
+
+
+def test_independent_watch_keeps_failed_exit_open_until_flat(postgres_sessions, tmp_path):
+    from tools import recovery_watch as watch
+
+    env = tmp_path / "audit.env"
+    env.write_text(f"DATABASE_URL='{TEST_URL}'\n", encoding="utf-8")
+    state = tmp_path / "receiver.json"
+    delivered = []
+    with postgres_sessions() as db:
+        attempt = db.execute(text("""
+            INSERT INTO bot_order_attempts(account_id,contract_id,execution_mode,side,size,status)
+            VALUES (9001,'CON.F.US.MNQ.H27','live','BUY',1,'submitted') RETURNING id
+        """)).scalar_one()
+
+        def check(expected, status, *, order="submitted", mode="live", **details):
+            request = json.dumps(dict(timeExit=dict(status=status, **details)))
+            db.execute(text("""UPDATE bot_order_attempts SET raw_request=CAST(:request AS jsonb),
+                status=:order,execution_mode=:mode WHERE id=:attempt"""),
+                dict(request=request, order=order, mode=mode, attempt=attempt))
+            db.commit()
+            resolved = watch.execution(env)[1]
+            assert resolved is expected
+            checks = dict.fromkeys(watch.CHECKS, True)
+            checks["exposure_resolved"] = resolved
+            # Each observation reloads the durable receiver state as after a restart.
+            watch.observe(state, dict(at=100, checks=checks), 100, delivered.append)
+
+        try:
+            check(True, "pending", remaining=1)
+            check(True, "review", mode="dry_run")
+            check(False, "pending", remaining=1, last_error="broker_flatten_unconfirmed")
+            check(False, "pending", order="cancelled", reconciliation_error="read timed out")
+            check(False, "review")
+            check(False, "complete", order="submission_unknown")
+            assert [event["state"] for event in delivered] == ["alert"]
+            check(True, "accounting", outcome="verified_flat", last_error="Awaiting unambiguous broker exit fills")
+            check(True, "complete", outcome="verified_flat")
+            assert [(e["incident"], e["state"]) for e in delivered] == [
+                ("exposure_resolved", "alert"), ("exposure_resolved", "recovered")]
+        finally:
+            db.rollback()
+            db.execute(text("DELETE FROM bot_order_attempts WHERE id=:attempt"), dict(attempt=attempt))
+            db.commit()
 
 
 def test_postgres_two_workers_exclude_each_other_and_fence_expired_owner(postgres_sessions, monkeypatch):

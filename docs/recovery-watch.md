@@ -54,8 +54,10 @@ Run `python backend/tools/recovery_watch.py probe <private-host-json>` on
 peteamdpc. Supply `cache`, `recorder_status` (the independent task status),
 `execution_status` and `database_env_file` (local read-only backup role).
 Use an identity with read-only access to these files. The worker check reads
-the execution lease. Exposure checks cover unresolved order attempts and
-emergency actions. They do not assert broker flatness. Quiet market closures
+the execution lease. Exposure checks cover unresolved order submissions,
+emergency actions, failed pending timed exits and live exits requiring review.
+A healthy managed position and verified-flat accounting alone do not raise
+this alert. A passing check does not assert broker flatness. Quiet market closures
 suppress only data and write age checks. A complete off-device receipt older
 than 36 hours is stale regardless of local dump activity.
 
@@ -69,6 +71,42 @@ delivery. Deduplicate retries by that tuple. Malformed output, stale heartbeats
 and timeout raise a host incident without clearing other faults. The offline
 drill uses separate probe and adapter processes with no API or viewer. No
 live recipient or recurring monitor was provisioned in this drill.
+
+## Receiver on peteamdpc
+
+The **TopSignal Recovery Watch** Windows task runs independently of the API,
+worker and viewing PC. It checks local health every 30 seconds. Look in
+**Event Viewer → Windows Logs → Application** for that source. Event 5101
+opens an incident and 5102 reports recovery. A failed timed exit requires
+checking the account, protection and orders directly in ProjectX. The monitor
+has no broker actions. Host power loss or a network outage can prevent delivery.
+Keep the separate receiver option above for whole-host monitoring.
+
+The [one-time installer](../scripts/install-recovery-watch.ps1) runs from
+the verified release with the protected service credential and an approved
+Gmail address. It copies the read-only probe and its imports into a private
+tool directory. Task priority is 7. Verify the task and
+`C:\ProgramData\TopSignal\tools\recovery-watch\state\status.json` after
+installation. Check the pinned files against a reviewed release before
+upgrading them. The task does not follow API switches.
+
+### Enable or rotate email
+
+From a private terminal in the viewing checkout, run
+`python scripts/enable-recovery-email.py`. Verify the displayed address.
+Use a dedicated [Google app password](https://support.google.com/accounts/answer/185833)
+for that account if available. Enter it only at the hidden prompt.
+The helper uses the pinned host connection. The host tests delivery from
+and to the same account before saving a Windows-protected credential in the
+restricted tool directory. It picks up changes on the next cycle.
+Check for the test email and verify that `email_configured` is true.
+Revoke that app password in Google when retiring this integration.
+
+Event Viewer and email track incidents separately. A transport failure
+leaves the transition pending, with a stable message ID for retries.
+Enabling mail reports currently open incidents once. Backup age remains
+visible even if the operator accepts an older generation. This check does
+not launch backups or change retention.
 
 ## Full release proposal
 

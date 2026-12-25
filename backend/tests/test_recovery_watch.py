@@ -6,6 +6,62 @@ import time
 import pytest
 
 from tools import recovery_watch as watch
+from tools import recovery_host as host
+
+
+def test_host_delivery_is_independent_and_resumes_from_disk(tmp_path, monkeypatch):
+    state = tmp_path / "state"
+    state.mkdir()
+    local, email = [], []
+    monkeypatch.setattr(host, "event_log", local.append)
+    monkeypatch.setattr(host, "email_adapter", lambda _: pytest.fail("email not yet authorized"))
+    healthy = dict.fromkeys(watch.CHECKS, True)
+    failed = dict(healthy, exposure_resolved=False)
+    host.cycle(tmp_path, dict(at=100, checks=failed), 100)
+    assert watch.read(state / "status.json")["email_configured"] is False
+    assert len(local) == 1 and not (state / "email.json").exists()
+    (tmp_path / "gmail.dpapi").write_bytes(b"fixture")
+
+    def offline(event):
+        raise OSError("mail offline")
+    monkeypatch.setattr(host, "email_adapter", offline)
+    host.cycle(tmp_path, dict(at=120, checks=failed), 120)
+    assert watch.read(state / "status.json")["email"] == "retry"
+    host.cycle(tmp_path, dict(at=150, checks=healthy), 150)
+    assert [e["state"] for e in local] == ["alert", "recovered"]
+    monkeypatch.setattr(host, "email_adapter", email.append)
+    for now in (180, 210):
+        host.cycle(tmp_path, dict(at=now, checks=healthy), now)
+    assert [e["state"] for e in email] == ["alert", "recovered"]
+    assert [e["at"] for e in email] == [120, 150]
+    assert watch.read(state / "status.json")["open"] == []
+    assert set(host.TITLES) == watch.CHECKS | {"host_heartbeat", "test"}
+
+
+def test_host_email_is_private_and_requires_success_before_replacing_secret(tmp_path, monkeypatch):
+    from unittest.mock import MagicMock
+    smtp = MagicMock()
+    monkeypatch.setattr(host.smtplib, "SMTP_SSL", smtp)
+    monkeypatch.setattr(host, "dpapi", lambda value, machine: b"protected" if machine else pytest.fail())
+    server = smtp.return_value.__enter__.return_value
+    server.send_message.return_value = {}
+    address = "testfixture@gmail.com"
+    (tmp_path / "host.json").write_text(json.dumps(dict(email=address)))
+    host.provision(tmp_path, "abcd efgh ijkl mnop")
+    server.login.assert_called_once_with(address, "abcdefghijklmnop")
+    assert smtp.call_args.args == ("smtp.gmail.com", 465)
+    assert smtp.call_args.kwargs["context"].check_hostname
+    mail = server.send_message.call_args.args[0]
+    assert mail["To"] == mail["From"] == address and "Test" in mail["Subject"]
+    assert "abcdefghijklmnop" not in mail.as_string()
+    assert (tmp_path / "gmail.dpapi").read_bytes() == b"protected"
+    server.send_message.return_value = {address: (550, "refused")}
+    monkeypatch.setattr(host, "dpapi", lambda *a, **k: pytest.fail("must retain last good password"))
+    with pytest.raises(RuntimeError, match="refused"):
+        host.provision(tmp_path, "qrst uvwx yzab cdef")
+    with pytest.raises(ValueError):
+        host.send_email(address + ",another@gmail.com", "", dict(state="test", incident="test", at=123))
+    assert (tmp_path / "gmail.dpapi").read_bytes() == b"protected"
 
 
 def test_no_viewer_or_api_required_for_host_outage_and_recovery(tmp_path):
