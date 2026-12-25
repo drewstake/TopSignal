@@ -60,3 +60,29 @@ def test_lifespan_cleans_ancillary_resources_and_preserves_incomplete_worker(mon
         assert "db_disposed" not in calls
         with pytest.raises(RuntimeError, match="previous_bot_worker_shutdown_incomplete"):
             asyncio.run(exercise())
+
+
+def test_hung_auxiliary_join_does_not_delay_entry_fence_or_critical_drain():
+    from threading import Event
+    from time import monotonic
+    from app.shutdown import drain
+    fenced, finished, release = Event(), Event(), Event()
+
+    async def stop():
+        assert fenced.is_set()
+        return True
+
+    def progress():
+        assert fenced.is_set()
+        finished.set()
+        return True
+
+    worker = SimpleNamespace(request_stop=fenced.set, stop=stop)
+    start = monotonic()
+    try:
+        result = asyncio.run(drain(worker, {"progress": progress, "optional": lambda: release.wait(60)},
+                                   start+.25))
+        assert result == {"bot_worker", "progress"} and finished.is_set()
+        assert monotonic()-start < 5
+    finally:
+        release.set()

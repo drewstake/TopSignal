@@ -6,6 +6,7 @@ import logging
 import math
 import os
 import socket
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from threading import Event, Lock, Thread
@@ -185,8 +186,11 @@ class BotWorkerRuntime:
         session_factory: Callable[[], Session],
         client_factory: ClientFactory,
         settings: BotWorkerSettings | None = None,
+        clock: Callable[[], datetime] | None = None,
     ) -> None:
         self.session_factory = session_factory
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
+        self._execution_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="bot-execution")
         from .services.market_archive_recovery import DecisionCommitRecovery
         self._archive_recovery = DecisionCommitRecovery(session_factory)
         self._recording_checked_at = 0.0
@@ -204,6 +208,7 @@ class BotWorkerRuntime:
         self._exit_scan = WorkerExitScan()
         self._entry_loop = None
         self._shutdown_requested = Event()
+        self._lease_lost = Event()
         self._runner_task: asyncio.Task[None] | None = None
         self._lease_task: asyncio.Task[None] | None = None
         self._state_lock = Lock()
@@ -250,6 +255,8 @@ class BotWorkerRuntime:
         ):
             return
         self._stop_event.clear()
+        if self._execution_pool is None:
+            self._execution_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="bot-execution")
         self._shutdown_requested.clear()
         from .services.topbot_reclaim_log import writer as reclaim_writer
         reclaim_writer.start()
@@ -262,13 +269,17 @@ class BotWorkerRuntime:
         )
         self._runner_task.add_done_callback(self._runner_finished)
 
+    def request_stop(self) -> None:
+        """Fence mutations immediately, even while Uvicorn drains requests."""
+        self._shutdown_requested.set()
+        self._stop_event.set()
+        self._entry_event.set()
+
     async def stop(self) -> bool:
         if not self.settings.enabled:
             self._replace_snapshot(state="disabled", owns_lease=False)
             return True
-        self._shutdown_requested.set()
-        self._stop_event.set()
-        self._entry_event.set()
+        self.request_stop()
         self._replace_snapshot(state="stopping")
         task = self._runner_task
         if task is not None:
@@ -294,17 +305,20 @@ class BotWorkerRuntime:
         from .services.market_archive_decisions import drain as drain_archive_decisions
         from .services.topbot_reclaim import finish_reviews
         from .services.topbot_reclaim_log import writer as reclaim_writer
-        await asyncio.to_thread(finish_reviews)
-        if not await asyncio.to_thread(reclaim_writer.close):
-            logger.error("reclaim_history_unwritten_at_shutdown")
-        if not await asyncio.to_thread(drain_archive_decisions):
-            logger.error("market_archive_decisions_unwritten_at_shutdown")
-        # Stop both independent producers even if one cannot drain. A short-
-        # circuit here left event writers running after collector timeouts.
-        collection_drained, events_drained = await asyncio.gather(
-            asyncio.to_thread(drain_archive_collection), asyncio.to_thread(drain_archive_events),
-        )
-        if not collection_drained or not events_drained:
+        from .shutdown import background_stop
+
+        def drain_reviews():
+            finish_reviews()
+            return reclaim_writer.close()
+
+        drains = dict(reviews=drain_reviews, decisions=drain_archive_decisions,
+                      collection=drain_archive_collection, events=drain_archive_events)
+        results = await asyncio.gather(*(background_stop(name, stop) for name, stop in drains.items()),
+                                       return_exceptions=True)
+        unfinished = [name for name, result in zip(drains, results) if result is not True]
+        if unfinished:
+            self._replace_snapshot(last_error_code="writer_shutdown_incomplete")
+            logger.error("archive_writers_incomplete writers=%s", unfinished)
             logger.error("market_archive_shutdown_incomplete")
             return False
         from .services.market_archive import close_writers as close_archive_writers
@@ -314,6 +328,9 @@ class BotWorkerRuntime:
             logger.critical("bot_worker_streaming_shutdown_incomplete")
             return False
         await asyncio.to_thread(self._release_lease)
+        if self._execution_pool is not None:
+            self._execution_pool.shutdown(wait=False)
+            self._execution_pool = None
         self._runner_task = None
         self._replace_snapshot(state="stopped", owns_lease=False)
         return True
@@ -372,6 +389,7 @@ class BotWorkerRuntime:
                 continue
 
             if self._lease_task is None:
+                self._lease_lost.clear()
                 self._lease_task = asyncio.create_task(
                     self._lease_heartbeat_loop(), name="topsignal-bot-lease-heartbeat"
                 )
@@ -408,7 +426,7 @@ class BotWorkerRuntime:
         await asyncio.to_thread(self._stop_account_streams)
 
     async def _run_cycle_async(self, startup_recovery: bool) -> dict[str, Any]:
-        operation = asyncio.create_task(asyncio.to_thread(self._run_cycle, startup_recovery))
+        operation = asyncio.get_running_loop().run_in_executor(self._execution_pool, self._run_cycle, startup_recovery)
         try:
             return await asyncio.shield(operation)
         except asyncio.CancelledError:
@@ -432,13 +450,14 @@ class BotWorkerRuntime:
                     self._record_failure("lease_heartbeat_error", exc)
                     renewed = False
                 if not renewed:
+                    self._lease_lost.set()
                     self._replace_snapshot(state="lease_lost", owns_lease=False)
                     return
         finally:
             self._lease_task = None
 
     async def _renew_lease_async(self) -> bool:
-        operation = asyncio.create_task(asyncio.to_thread(self._acquire_or_renew_lease))
+        operation = asyncio.get_running_loop().run_in_executor(self._execution_pool, self._acquire_or_renew_lease)
         try:
             return await asyncio.shield(operation)
         except asyncio.CancelledError:
@@ -474,7 +493,8 @@ class BotWorkerRuntime:
     def _run_cycle(self, startup_recovery: bool) -> dict[str, Any]:
         if startup_recovery:
             self._exit_scan = WorkerExitScan()
-        now = datetime.now(timezone.utc)
+        now = self._clock()
+        queued_at = monotonic()
         errors = 0
         last_error_code: str | None = None
         evaluated_runs = 0
@@ -557,7 +577,7 @@ class BotWorkerRuntime:
                           row.raw_request["timeExit"]["deadline"])
                          for row in self._exit_scan.load(db)]
             for entry_id, user_id, account_id, status, deadline in exits:
-                if self._shutdown_requested.is_set():
+                if self._shutdown_requested.is_set() or self._lease_lost.is_set():
                     break
                 if status == "review":
                     blocked_accounts.add((user_id, account_id))
@@ -567,7 +587,8 @@ class BotWorkerRuntime:
                 try:
                     with self.session_factory() as db:
                         complete = process_time_exit(
-                            db, entry_id=entry_id, client=self._client_for_user(user_id), now=now,
+                            db, entry_id=entry_id, client=self._client_for_user(user_id),
+                            clock=self._clock, queued_at=queued_at,
                             worker_lease_token=BotWorkerLeaseToken(
                                 lease_name=_LEASE_NAME, owner_id=self.owner_id,
                                 lease_ttl_seconds=self.settings.lease_ttl_seconds,
@@ -579,7 +600,7 @@ class BotWorkerRuntime:
                         db.commit()
                     if not complete:
                         blocked_accounts.add((user_id, account_id))
-                        if now >= _as_utc(datetime.fromisoformat(deadline)):
+                        if self._clock() >= _as_utc(datetime.fromisoformat(deadline)):
                             errors += 1
                             last_error_code = ("exit_accounting_pending" if status == "accounting"
                                                else "mathematical_time_exit_pending")
@@ -593,7 +614,7 @@ class BotWorkerRuntime:
         probe_due = monotonic() - self._last_provider_probe >= self.settings.provider_probe_seconds
         probed_users: set[str] = set()
         for run_id in run_ids:
-            if self._shutdown_requested.is_set():
+            if self._shutdown_requested.is_set() or self._lease_lost.is_set():
                 break
             if monotonic() < self._retry_not_before_by_run.get(run_id, 0.0):
                 continue

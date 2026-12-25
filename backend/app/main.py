@@ -11,7 +11,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from threading import BoundedSemaphore
-from time import perf_counter
+from time import monotonic, perf_counter
 from typing import Literal, NamedTuple
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
@@ -283,6 +283,17 @@ _ACCOUNT_CLASSIFICATION_REFRESH_TIMEOUT_SECONDS = 10.0
 _TRADE_IMPORT_PREVIEW_CLEANUP_INTERVAL_SECONDS = 15 * 60
 _streaming_runtime = None
 _bot_worker_runtime: BotWorkerRuntime | None = None
+_shutdown_deadline = None
+
+
+def request_shutdown():
+    global _shutdown_deadline
+    if _shutdown_deadline is None:
+        _shutdown_deadline = monotonic()+40  # Leave five seconds for process teardown.
+    if _bot_worker_runtime is not None and hasattr(_bot_worker_runtime, "request_stop"):
+        _bot_worker_runtime.request_stop()
+
+
 # Once viewed, keep depth current on the backend until shutdown, including
 # while the browser is closed. Provider outages still invalidate stale books.
 _order_book_registry = ProjectXOrderBookRegistry(session_factory=TerminalDepthSession, keep_alive_without_viewers=True)
@@ -330,9 +341,10 @@ async def _trade_import_preview_cleanup_loop() -> None:
 
 @asynccontextmanager
 async def app_lifespan(_: FastAPI):
-    global _bot_worker_runtime
+    global _bot_worker_runtime, _shutdown_deadline
     if _bot_worker_runtime is not None:
         raise RuntimeError("previous_bot_worker_shutdown_incomplete")
+    _shutdown_deadline = None
     _validate_runtime_security_configuration()
     guard_against_local_database_url()
     log_runtime_connection_targets()
@@ -394,52 +406,33 @@ async def app_lifespan(_: FastAPI):
         await _bot_worker_runtime.start()
         yield
     finally:
-        heatmap_deriver.request_stop()  # Instant; the wait happens last.
-        if not await asyncio.to_thread(history_sync.stop):
-            logger.error("trade_history_sync_shutdown_incomplete")
-        if not await asyncio.to_thread(progress_recorder.stop):
-            logger.error("trade_progress_recorder_shutdown_incomplete")
-        study_stopped = await asyncio.to_thread(study_recorder.stop)
-        recorder_stopped = await asyncio.to_thread(excursion_recorder.stop)
-        if not recorder_stopped:
-            logger.error("trade_excursion_recorder_shutdown_incomplete")
+        from .shutdown import drain
+        request_shutdown()
+        heatmap_deriver.request_stop()
+        stops = dict(trade_progress_recorder=progress_recorder.stop,
+                     study_recorder=study_recorder.stop, trade_excursion_recorder=excursion_recorder.stop,
+                     trade_history_sync=history_sync.stop, heatmap_deriver=heatmap_deriver.stop)
+        collectors = (cleanup_task, loop_monitor_task, blocked_replay_task, short_prints_task,
+                      terminal_depth_task, gex_marks_task, gex_daily_task, qqq_task,
+                      options_task, tape_task, option_tape_task, context_task)
+        for task in collectors:
+            task.cancel()
+        stopped = set()
         try:
-            if _bot_worker_runtime is not None:
-                if await _bot_worker_runtime.stop() is False:
-                    logger.critical("bot_worker_shutdown_incomplete")
-                else:
-                    _bot_worker_runtime = None
+            stopped = await drain(_bot_worker_runtime, stops, _shutdown_deadline-5)
+            if "bot_worker" in stopped:
+                _bot_worker_runtime = None
         finally:
-            cleanup_task.cancel()
-            loop_monitor_task.cancel()
-            blocked_replay_task.cancel()
-            short_prints_task.cancel()
-            terminal_depth_task.cancel()
-            gex_marks_task.cancel()
-            gex_daily_task.cancel()
-            qqq_task.cancel()
-            options_task.cancel()
-            tape_task.cancel()
-            option_tape_task.cancel()
-            context_task.cancel()
-            for task in (cleanup_task, loop_monitor_task, blocked_replay_task, short_prints_task, terminal_depth_task,
-                         gex_marks_task, gex_daily_task, qqq_task, options_task, tape_task, option_tape_task, context_task):
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    pass
-            try:
-                await asyncio.gather(_order_book_registry.close(), _market_price_registry.close())
-            finally:
-                _stop_streaming_runtime()
-                from .services.market_observations import writer as market_observation_writer
-                drained = await asyncio.to_thread(market_observation_writer.shutdown, timeout_seconds=5.0)
-                if not drained:
-                    logger.warning("market_observation_shutdown_incomplete")
-                if not await asyncio.to_thread(heatmap_deriver.stop):
-                    logger.warning("heatmap_deriver_shutdown_incomplete")
-                if _bot_worker_runtime is None and recorder_stopped and study_stopped:
-                    engine.dispose()
+            close = asyncio.gather(_order_book_registry.close(), _market_price_registry.close(),
+                                   *collectors, return_exceptions=True)
+            await asyncio.wait([close], timeout=max(0., _shutdown_deadline-monotonic()-2))
+            from .services.market_observations import writer as market_observation_writer
+            remaining = dict(streaming=_stop_streaming_runtime,
+                             market_observation=lambda: market_observation_writer.shutdown(timeout_seconds=5.0))
+            stopped.update(await drain(None, remaining, _shutdown_deadline))
+            if (_bot_worker_runtime is None and close.done()
+                    and set(stops).union(remaining) <= stopped):
+                engine.dispose()
 
 
 app = FastAPI(title="TopSignal API", lifespan=app_lifespan)
@@ -628,7 +621,7 @@ def get_system_logs(response: Response, hours: int = Query(default=24, ge=1, le=
 
 
 @app.get("/health")
-def health():
+async def health():
     return {"status": "ok"}
 
 
@@ -5498,12 +5491,14 @@ def _start_streaming_runtime_if_enabled() -> None:
         )
 
 
-def _stop_streaming_runtime() -> None:
+def _stop_streaming_runtime() -> bool:
     global _streaming_runtime
     if _streaming_runtime is None:
-        return
-    _streaming_runtime.stop()
+        return True
+    if _streaming_runtime.stop() is False:
+        return False
     _streaming_runtime = None
+    return True
 
 
 

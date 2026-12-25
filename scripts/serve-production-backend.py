@@ -69,8 +69,13 @@ def main() -> int:
         log_config=args.log_config, timeout_graceful_shutdown=30,
         limit_concurrency=100, timeout_keep_alive=5,
     ))
+    def begin_shutdown():
+        from app.main import request_shutdown
+        request_shutdown()
+        display_drain.request()
+
     asyncio.run(serve_until_stopped(server, Path(args.shutdown_file), stop_file=Path(args.stop_file),
-                                    drain_viewers=display_drain.request))
+                                    drain_viewers=begin_shutdown))
     return 0
 
 

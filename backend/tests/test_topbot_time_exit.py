@@ -613,3 +613,26 @@ def test_recovery_read_outage_preserves_exit_and_backs_off(db_session, live_entr
     assert len(client.cancel_order_calls) >= 1
     assert len(client.close_position_calls) == len(client.place_order_calls) == 1
     assert "reconciliation_error" not in entry.raw_request["timeExit"]
+
+
+def test_protected_exit_becoming_due_during_preflight_is_verified_this_pass(db_session, live_entry):
+    result, client = live_entry
+    entry = result.order_attempt
+    deadline = due(entry)
+    clock = [deadline-timedelta(seconds=1)]
+    client.positions = [{"account_id": 9001, "contract_id": CONTRACT_ID, "signed_size": 1}]
+    client.open_orders = [protective_stop()]
+    original = client.search_open_orders
+
+    def delayed(**kwargs):
+        clock[0] = deadline+timedelta(seconds=4)
+        return original(**kwargs)
+
+    client.search_open_orders = delayed
+    assert process_time_exit(db_session, entry_id=entry.id, client=client, worker_lease_token=lease(db_session),
+                             clock=lambda: clock[0])
+    assert len(client.close_position_calls) == 1
+    plan = entry.raw_request["timeExit"]
+    assert plan["exit_drift_seconds"] == 4
+    assert set(plan["timing_ms"]) == {"queue", "lock", "provider", "verification"}
+    assert min(plan["timing_ms"].values()) >= 0

@@ -7,7 +7,7 @@ The deadline is anchored to the decision close and clamped before session close.
 from datetime import datetime, timedelta, timezone
 from copy import deepcopy
 import math
-from time import perf_counter
+from time import monotonic, perf_counter
 
 from sqlalchemy import and_, column, select, text
 
@@ -106,16 +106,34 @@ def _record_entry_order(entry, order):
         entry.rejection_reason = None
 
 
-def process_time_exit(db, *, entry_id, client, worker_lease_token, now=None):
+def process_time_exit(db, *, entry_id, client, worker_lease_token, now=None, clock=None, queued_at=None):
     from . import bot_service as service
 
     started = perf_counter()
-    now = service._as_utc(now or datetime.now(timezone.utc))
+    admitted = monotonic()
+    if clock is None and now is None:
+        clock = lambda: datetime.now(timezone.utc)
+    initial = service._as_utc(clock() if clock else now)
+
+    def utc():
+        return service._as_utc(clock()) if clock else initial
+
+    timing = dict(queue=round(1000*max(0, admitted-queued_at), 3) if queued_at is not None else 0.,
+                  lock=0., provider=0., verification=0.)
+
+    def provider_read(operation, *args, **kwargs):
+        before = monotonic()
+        try:
+            return operation(*args, **kwargs)
+        finally:
+            timing["provider"] += (monotonic()-before)*1000
+
     candidate = pending_exits(db).filter(BotOrderAttempt.id == entry_id).one_or_none()
     if candidate is None:
         return True
     # Match the evaluator's config/account/audit lock order. A stopped config
     # still owns its outstanding exit; it need not be re-armed to reduce risk.
+    lock_started = monotonic()
     config = service._require_bot_config(db, user_id=candidate.user_id,
                                 bot_config_id=candidate.bot_config_id, lock_for_update=True)
     account = service._require_owned_account(
@@ -125,6 +143,8 @@ def process_time_exit(db, *, entry_id, client, worker_lease_token, now=None):
     entry = pending_exits(db).filter(BotOrderAttempt.id == entry_id).populate_existing().with_for_update().one_or_none()
     if entry is None:
         return True
+    timing["lock"] = (monotonic()-lock_started)*1000
+    now = utc()
     request = dict(entry.raw_request)
     plan = dict(request["timeExit"])
     is_runner = isinstance(plan.get("runner"), dict)
@@ -165,6 +185,7 @@ def process_time_exit(db, *, entry_id, client, worker_lease_token, now=None):
         record(**scope(entry), kind="management_check", entry_status=entry.status, deadline=plan["deadline"])
 
     def save():
+        plan["timing_ms"] = {key: round(value, 3) for key, value in timing.items()}
         # Keep the ORM's prior JSON snapshot independent of subsequent nested
         # plan edits, including the cancel audit and final retry/completion.
         entry.raw_request = {**request, "timeExit": deepcopy(plan)}
@@ -229,6 +250,7 @@ def process_time_exit(db, *, entry_id, client, worker_lease_token, now=None):
                 topbot_profit_guard.mark_unavailable(entry.user_id, entry.account_id)
             except Exception:
                 pass
+    now = utc()
     if plan.get("profit_stop_reason"):
         # Persisted exit intent also survives a session rollover during retries.
         deadline = min(deadline, now)
@@ -242,7 +264,8 @@ def process_time_exit(db, *, entry_id, client, worker_lease_token, now=None):
     if (entry.status in {"pending", "submission_unknown"} and now >= deadline
             and live_execution_environment_enabled() and worker_lease_token is not None):
         try:
-            order = _read_entry_order(service, client, entry, now)
+            order = provider_read(_read_entry_order, service, client, entry, now)
+            now = utc()
             plan.pop("reconciliation_error", None)
             plan.pop("reconciliation_read_failures", None)
             if order is not None and order.get("status") in {1, 2, 3, 4, 6}:
@@ -286,7 +309,8 @@ def process_time_exit(db, *, entry_id, client, worker_lease_token, now=None):
     try:
         # Refresh only the owned account's authoritative classification. Never
         # infer Practice eligibility from its name or from a requested mode.
-        accounts = client.list_accounts(only_active_accounts=False)
+        accounts = provider_read(client.list_accounts, only_active_accounts=False)
+        now = utc()
         provider = next((row for row in accounts if row.get("id") == entry.account_id), None)
         if provider is None:
             raise ValueError("Time exit requires verified simulated Practice classification.")
@@ -318,7 +342,7 @@ def process_time_exit(db, *, entry_id, client, worker_lease_token, now=None):
             # Never infer cancellation from an acknowledgement or an empty
             # position. A fill can race cancellation; require a terminal order
             # read before closing anything, leaving protective stops intact.
-            terminal = _read_entry_order(service, client, entry, now)
+            terminal = provider_read(_read_entry_order, service, client, entry, utc())
             if terminal is None or terminal.get("status") not in {2, 3, 4}:
                 raise ValueError("Entry cancellation is unconfirmed; reconcile the original order before closing.")
             _record_entry_order(entry, terminal)
@@ -326,7 +350,8 @@ def process_time_exit(db, *, entry_id, client, worker_lease_token, now=None):
             if is_runner:
                 record(**scope(entry), kind="entry_terminal_verified", order_id=entry.provider_order_id,
                        terminal_status=terminal["status"])
-        positions = client.search_open_positions(account_id=entry.account_id)
+        positions = provider_read(client.search_open_positions, account_id=entry.account_id)
+        now = utc()
         quantity = service._provider_contract_position_qty(
             positions,
             account_id=entry.account_id, contract_id=entry.contract_id,
@@ -357,8 +382,9 @@ def process_time_exit(db, *, entry_id, client, worker_lease_token, now=None):
             from .topbot_runner import working_size
             two_contracts = is_runner and float(entry.size) == 2
             plan["position_observed_at"] = now.isoformat()
-            orders = client.search_open_orders(account_id=entry.account_id)
-            verify_balance(quantity)
+            orders = provider_read(client.search_open_orders, account_id=entry.account_id)
+            provider_read(verify_balance, quantity)
+            now = utc()
             opposite = 1 if entry.side == "BUY" else 0
             stops = [row for row in orders if row.get("account_id") == entry.account_id
                      and row.get("contract_id") == entry.contract_id
@@ -382,6 +408,7 @@ def process_time_exit(db, *, entry_id, client, worker_lease_token, now=None):
                     message="No correctly sized protective stop was verified after entry. Flattening the bot position.",
                     raw_payload={"entry_order_attempt_id": entry.id},
                 ))
+            now = utc()
             if now < deadline and stops:
                 flatten_runner = False
                 if is_runner:
@@ -391,6 +418,7 @@ def process_time_exit(db, *, entry_id, client, worker_lease_token, now=None):
                                             remaining=abs(quantity))
                     if plan.get("hold_seconds"):
                         deadline = service._as_utc(datetime.fromisoformat(plan["deadline"]))
+                now = utc()
                 if not flatten_runner and now < deadline:
                     save()
                     return False
@@ -416,6 +444,7 @@ def process_time_exit(db, *, entry_id, client, worker_lease_token, now=None):
                    reason=plan.get("runner_exit_reason") or "Reconcile flat position and remaining orders")
         # An interrupted verification is never permission to manage again.
         record(**scope(entry), kind="exit_check", operation=operation)
+        verifying = monotonic()
         try:
             block = service._execute_verified_reduce_only_flatten(
                 client=client, account_id=entry.account_id, contract_id=entry.contract_id,
@@ -425,11 +454,13 @@ def process_time_exit(db, *, entry_id, client, worker_lease_token, now=None):
         except service._ProviderMutationBlocked:
             record(**scope(entry), kind="exit_unconfirmed", operation=operation, reason="mutation_withheld")
             raise
+        finally:
+            timing["verification"] = (monotonic()-verifying)*1000
         plan["audit"] = audit.raw_response
         if audit.raw_response.get("position_after_close") == 0:
             plan["remaining"] = 0
         if block is None:
-            observed_flat = now + timedelta(seconds=max(0, perf_counter() - started))
+            observed_flat = utc() if clock else initial + timedelta(seconds=max(0, perf_counter() - started))
             plan.update(status="accounting" if is_runner else "complete",
                         outcome="verified_flat", completed_at=observed_flat.isoformat())
             close = audit.raw_response.get("close_response") or {}
@@ -452,7 +483,7 @@ def process_time_exit(db, *, entry_id, client, worker_lease_token, now=None):
         plan["audit"] = audit.raw_response
     if plan.get("last_error"):
         delay = 5 if is_runner else min(300, 5 * 2 ** min(plan["attempts"], 6))
-        plan["retry_at"] = (now + timedelta(seconds=delay)).isoformat()
+        plan["retry_at"] = (utc() + timedelta(seconds=delay)).isoformat()
     if plan.get("last_error") and prior_error is None:
         db.add(BotRiskEvent(
             user_id=entry.user_id, bot_config_id=entry.bot_config_id,

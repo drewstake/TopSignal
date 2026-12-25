@@ -140,3 +140,61 @@ def test_served_old_assets_missing_assets_and_query_free_status_logs(tmp_path):
     assert "GET /assets/old.js status=200" in output.getvalue()
     assert "GET /assets/missing.js status=404" in output.getvalue()
     assert "private" not in output.getvalue()
+
+
+def test_windows_static_server_recovery_keeps_backend_process(tmp_path):
+    import socket
+    import subprocess
+    import sys
+    if sys.platform != "win32":
+        pytest.skip("PowerShell production supervisor")
+    with socket.socket() as port:
+        port.bind(("127.0.0.1", 0))
+        number = port.getsockname()[1]
+    build(tmp_path / "dist", {})
+    exercise = tmp_path / "restart.ps1"
+    exercise.write_text(r"""
+param($repo, $resolvedPython, $resolvedRoot, $port)
+$ErrorActionPreference = 'Stop'
+$tokens = $errors = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile(
+    "$repo\scripts\run-production.ps1", [ref]$tokens, [ref]$errors)
+if ($errors) {throw 'Invalid supervisor syntax'}
+$ast.FindAll({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and
+    $n.Name -in 'Start-FrontendServer','Restart-FrontendServer','Stop-ProcessTree'}, $true) |
+    ForEach-Object { . ([scriptblock]::Create($_.Extent.Text)) }
+function Add-ProcessToSupervisorJob($JobHandle,$Process,$Description) {}
+function Write-SupervisorLog($message) {Write-Verbose $message}
+function Confirm-Page {
+    for ($i=0; $i -lt 50; $i++) {
+        try {
+            if ((Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:$port/" -TimeoutSec 1).StatusCode -eq 200) {return}
+        } catch {}
+        Start-Sleep -Milliseconds 100
+    }
+    throw 'Static server unreachable'
+}
+$operatorStopPath = "$resolvedRoot\STOP"
+$frontendArgumentLine = '"'+$repo+'\scripts\serve-production-frontend.py" --directory "dist" --port '+$port+' --log-file "frontend.log"'
+$backendProcess = Start-Process -FilePath $resolvedPython -ArgumentList '-I -c "import time; time.sleep(30)"' -PassThru -WindowStyle Hidden
+$identity = $backendProcess.Id
+try {
+    $frontendProcess = Start-FrontendServer
+    Confirm-Page
+    $first = $frontendProcess.Id
+    $frontendProcess.Kill()
+    if (-not $frontendProcess.WaitForExit(3000)) {throw 'Fixture child still running'}
+    $frontendProcess = Restart-FrontendServer $frontendProcess
+    Confirm-Page
+    if ($frontendProcess.Id -eq $first -or $backendProcess.Id -ne $identity -or $backendProcess.HasExited) {
+        throw 'Child identity mismatch'
+    }
+} finally {
+    foreach ($child in $frontendProcess,$backendProcess) {
+        if ($null -ne $child -and -not $child.HasExited) {$child.Kill(); $child.WaitForExit()}
+    }
+}
+""", encoding="utf-8")
+    subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-File", str(exercise),
+                    str(ROOT), sys._base_executable, str(tmp_path), str(number)], timeout=30, check=True,
+                   creationflags=subprocess.CREATE_NO_WINDOW)

@@ -1051,3 +1051,55 @@ def test_worker_rejects_nonfinite_environment_timing(monkeypatch, value):
     monkeypatch.setenv("TOPSIGNAL_BOT_WORKER_POLL_SECONDS", value)
     with pytest.raises(RuntimeError):
         BotWorkerSettings.from_env()
+
+
+def test_each_waiting_exit_uses_the_current_utc_clock(session_factory, monkeypatch):
+    from app.services import topbot_time_exit
+    start = datetime(2026, 12, 21, 19, tzinfo=timezone.utc)
+    times = [start]
+    runtime = BotWorkerRuntime(session_factory=session_factory, client_factory=lambda *a, **k: object(),
+                               settings=_settings(), clock=lambda: times[-1])
+    exits = [SimpleNamespace(id=i, user_id="user", account_id=i,
+                             raw_request={"timeExit": {"status": "pending", "deadline": start.isoformat()}})
+             for i in (1, 2)]
+    monkeypatch.setattr(runtime._exit_scan, "load", lambda db: exits)
+    monkeypatch.setattr(worker_module, "_background_live_execution_enabled", lambda: True)
+    observed = []
+
+    def delayed(db, *, entry_id, clock, queued_at, **_):
+        observed.append((entry_id, clock(), queued_at))
+        times.append(clock()+timedelta(seconds=17))
+        return True
+
+    monkeypatch.setattr(topbot_time_exit, "process_time_exit", delayed)
+    runtime._run_cycle(False)
+    assert [(key, at) for key, at, _ in observed] == [(1, start), (2, start+timedelta(seconds=17))]
+    assert observed[1][2] == observed[0][2]
+
+
+def test_lost_heartbeat_fences_remaining_work_and_recovery_is_exclusive(session_factory, monkeypatch):
+    runtime = _runtime(session_factory)
+    other = _runtime(session_factory)
+    assert runtime._acquire_or_renew_lease()
+    runtime._replace_snapshot(state="running", owns_lease=True)
+    runtime.settings = _settings(lease_heartbeat_seconds=.001)
+    monkeypatch.setattr(runtime, "_acquire_or_renew_lease", lambda: False)
+    asyncio.run(runtime._lease_heartbeat_loop())
+    assert runtime._lease_lost.is_set() and not runtime.snapshot().owns_lease
+    assert not other._acquire_or_renew_lease()
+    runtime._release_lease()
+    assert other._acquire_or_renew_lease()
+    other.request_stop()
+    assert other._shutdown_requested.is_set()
+
+
+def test_critical_writer_timeout_retains_ownership_until_retry(session_factory, monkeypatch):
+    from app.services import market_archive_decisions
+    runtime = _runtime(session_factory)
+    released = []
+    monkeypatch.setattr(runtime, "_release_lease", lambda: released.append(True))
+    monkeypatch.setattr(market_archive_decisions, "drain", lambda: False)
+    assert asyncio.run(runtime.stop()) is False
+    assert not released and runtime.snapshot().last_error_code == "writer_shutdown_incomplete"
+    monkeypatch.setattr(market_archive_decisions, "drain", lambda: True)
+    assert asyncio.run(runtime.stop()) and released == [True]

@@ -349,6 +349,32 @@ function Add-ProcessToSupervisorJob(
     }
 }
 
+function Start-FrontendServer {
+    $child = $null
+    try {
+        $child = Start-Process -FilePath $resolvedPython -ArgumentList $frontendArgumentLine `
+            -WorkingDirectory $resolvedRoot -WindowStyle Hidden -PassThru
+        Add-ProcessToSupervisorJob -JobHandle $killOnCloseJob -Process $child -Description "frontend server"
+        return $child
+    }
+    catch {
+        if ($null -ne $child) { $child.Dispose() }
+        Write-SupervisorLog "Static server could not start. The API will remain running."
+        return $null
+    }
+}
+
+function Restart-FrontendServer([System.Diagnostics.Process]$Previous) {
+    if ($null -ne $Previous) {
+        Stop-ProcessTree -Process $Previous -Description "frontend server"
+        $Previous.Refresh()
+        if (-not $Previous.HasExited) { return $Previous }
+        $Previous.Dispose()
+    }
+    if (Test-Path -LiteralPath $operatorStopPath) { return $null }
+    return Start-FrontendServer
+}
+
 $supervisorLock = $null
 $killOnCloseJob = [IntPtr]::Zero
 $locationPushed = $false
@@ -476,13 +502,9 @@ try {
                 -WindowStyle Hidden `
                 -PassThru
             Add-ProcessToSupervisorJob -JobHandle $killOnCloseJob -Process $backendProcess -Description "backend"
-            $frontendProcess = Start-Process `
-                -FilePath $resolvedPython `
-                -ArgumentList $frontendArgumentLine `
-                -WorkingDirectory $resolvedRoot `
-                -WindowStyle Hidden `
-                -PassThru
-            Add-ProcessToSupervisorJob -JobHandle $killOnCloseJob -Process $frontendProcess -Description "frontend server"
+            $frontendProcess = Start-FrontendServer
+            $frontendBackoff = 2
+            $frontendRetry = [Diagnostics.Stopwatch]::StartNew()
 
             $healthFailures = 0
             $frontendFailures = 0
@@ -506,12 +528,6 @@ try {
                     $restartReason = "backend exited with code $($backendProcess.ExitCode)"
                     break
                 }
-                $frontendProcess.Refresh()
-                if ($frontendProcess.HasExited) {
-                    $restartReason = "frontend server exited with code $($frontendProcess.ExitCode)"
-                    break
-                }
-
                 $backendIsLive = Test-Endpoint $healthUrl
                 if ($backendIsLive) {
                     $healthFailures = 0
@@ -525,15 +541,21 @@ try {
                     }
                 }
 
-                if (Test-Endpoint $frontendUrl) {
+                $frontendExited = ($null -eq $frontendProcess -or $frontendProcess.HasExited)
+                if (-not $frontendExited -and (Test-Endpoint $frontendUrl)) {
                     $frontendFailures = 0
+                    $frontendBackoff = 2
                 }
                 else {
                     $frontendFailures++
                     Write-SupervisorLog "Frontend probe failed ($frontendFailures/$HealthFailureThreshold)."
-                    if ($frontendFailures -ge $HealthFailureThreshold) {
-                        $restartReason = "persistent frontend failure"
-                        break
+                    if (($frontendExited -or $frontendFailures -ge $HealthFailureThreshold) -and
+                            $frontendRetry.Elapsed.TotalSeconds -ge $frontendBackoff) {
+                        Write-SupervisorLog "Recovering the static server. Keeping backend PID $($backendProcess.Id)."
+                        $frontendProcess = Restart-FrontendServer $frontendProcess
+                        $frontendRetry.Restart()
+                        $frontendBackoff = [Math]::Min(60, $frontendBackoff * 2)
+                        $frontendFailures = 0
                     }
                 }
 
