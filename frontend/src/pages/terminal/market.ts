@@ -224,7 +224,7 @@ export function observeDepth(store: OrderBookStore, last: Book | null): Depth {
       for (const size of before.values()) removed += size;
     }
   }
-  const status = book ? "Live" : meta.connection === "connected" ? meta.hasSnapshot ? "Stale" : "Waiting" :
+  const status = book ? store.quality() : meta.connection === "connected" ? meta.hasSnapshot && meta.hasDepth ? "Stale" : "Rebuilding" :
     meta.connection === "market_closed" ? "Closed" : meta.connection;
   return { book, status, changes, removed };
 }

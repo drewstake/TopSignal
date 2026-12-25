@@ -284,6 +284,7 @@ async function preview() {
     }
     const legend = page.getByText("Faded depth · Cached", {exact:true});
     await legend.waitFor();
+    assert.match(await page.locator(".tm-depth-key").first().innerText(), /Faded depth · Cached\s+up to \d+[ms]$/);
     if (!bars.length) {
       // On the deterministic MNQ fixture the lower quarter is beyond bid 100.
       const plot = await page.locator(".bot-chart-canvas canvas").evaluateAll(nodes => {
@@ -304,7 +305,7 @@ async function preview() {
     const vwapLine = settings.getByRole("checkbox",{name:"VWAP line",exact:true});
     const vwapLabel = settings.getByRole("checkbox",{name:"5m VWAP label",exact:true});
     await opacity.press("ArrowLeft");
-    assert.equal(await opacity.inputValue(),"54");
+    assert.equal(await opacity.inputValue(),"24");
     await capture("depth-settings");
     await cached.click();
     assert.ok(await opacity.isDisabled());
@@ -325,7 +326,7 @@ async function preview() {
     await qqqCall.waitFor();
     await legend.waitFor();
     await layers.click();
-    assert.equal(await opacity.inputValue(),"54");
+    assert.equal(await opacity.inputValue(),"24");
     assert.ok(await vwapLine.isChecked());
     assert.equal(await vwapLabel.isChecked(),false);
     await vwapLabel.check();

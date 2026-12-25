@@ -1271,7 +1271,12 @@ export interface ProjectXMarketDepthLevel {
   size: number;
 }
 
-export interface ProjectXMarketDepthSnapshot {
+interface DepthQuality {
+  bbo_observed_at?: string | null;
+  ordering_ambiguous?: boolean;
+}
+
+export interface ProjectXMarketDepthSnapshot extends DepthQuality {
   contract_id: string;
   sequence: number | null;
   timestamp: string | null;
@@ -1280,7 +1285,7 @@ export interface ProjectXMarketDepthSnapshot {
   reset?: boolean;
 }
 
-export interface ProjectXMarketDepthUpdate {
+export interface ProjectXMarketDepthUpdate extends DepthQuality {
   contract_id: string;
   sequence: number | null;
   timestamp: string | null;

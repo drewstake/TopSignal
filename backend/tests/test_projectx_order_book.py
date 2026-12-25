@@ -1837,3 +1837,78 @@ def test_only_ping_traffic_cannot_keep_an_open_mnq_depth_session_healthy():
     session._check_depth_activity(132)
     channel.market_open = False
     session._check_depth_activity(170)
+
+
+def test_arrival_order_matches_replay_subscribers_and_overflow_snapshot():
+    from types import SimpleNamespace
+    from tools.depth_book import MarketByPriceBook as Replay
+    from app.services.projectx_order_book import TimedDepthQueue
+
+    live, replay = MarketByPriceBook(CONTRACT_NQ), Replay(CONTRACT_NQ)
+    queue, slow = asyncio.Queue(), TimedDepthQueue(maxsize=2)
+    channel = SimpleNamespace(book=live, subscribers=[queue, slow])
+    seen = {"bid": {}, "ask": {}}
+
+    def apply(kind, price, size):
+        payload = dict(type=kind, timestamp="2026-12-21T14:00:00Z", price=price, volume=size)
+        delta = live.apply(payload)
+        assert delta == replay.apply(payload)
+        if delta is not None:
+            name = "snapshot" if "bids" in delta else "update"
+            ProjectXMarketDepthSession._broadcast_to_channel_locked(None, channel, dict(event=name, data=delta))
+            data = queue.get_nowait()["data"]
+            if name == "snapshot":
+                for side in seen:
+                    seen[side] = {row["price"]: row["size"] for row in data[side+"s"]}
+            elif size:
+                seen[data["side"]][price] = size
+            else:
+                seen[data["side"]].pop(price, None)
+        assert queue.empty()
+        snapshot = live.snapshot()
+        assert snapshot == replay.snapshot()
+        for side in seen:
+            assert seen[side] == {row["price"]: row["size"] for row in snapshot[side+"s"]}
+        return delta
+
+    apply(2, 99, 10)
+    apply(4, 100, 8)
+    assert apply(4, 99, 10)["bids"] == [{"price": 99, "size": 10}]
+    assert slow.get_nowait()["data"]["bids"] == live.snapshot()["bids"]
+    assert apply(4, 99, 10) is None
+    apply(1, 101, 9)
+    assert apply(2, 99, 8)["ordering_ambiguous"]
+    assert apply(2, 99, 10)["size"] == 10
+    rebuilt = slow.get_nowait()
+    assert rebuilt["event"] == "snapshot"
+    assert rebuilt["data"]["ordering_ambiguous"]
+    assert rebuilt["data"]["oldest_bbo_at"] == replay.bbo_observed_at()
+    assert apply(2, 99, 10) is None
+    assert apply(6, 0, 0)["reset"]
+    assert apply(6, 0, 0) is None
+    assert not apply(2, 99, 10).get("ordering_ambiguous")
+    apply(2, 99, 0)
+    assert apply(2, 99, 0) is None
+    assert live.clear_for_reconnect() == replay.clear_for_reconnect()
+
+
+def test_shadow_shallow_and_stale_bbo_do_not_tighten_observed_rule():
+    from datetime import timedelta
+    from app.services.topbot_depth import WorkerDepthState
+
+    at = datetime.fromisoformat("2026-12-21T14:00:00+00:00")
+    state = WorkerDepthState(CONTRACT_NQ)
+    for i in range(32):
+        now = at + timedelta(seconds=i)
+        count = 2 if i == 0 else 10
+        data = dict(contract_id=CONTRACT_NQ, timestamp=now.isoformat(), sequence=i+1,
+                    oldest_bbo_at=at.isoformat(),
+                    bids=[dict(price=100-j, size=4) for j in range(count)],
+                    asks=[dict(price=101+j, size=2) for j in range(1 if not i else count)])
+        state.apply(dict(event="snapshot", data=data), now)
+        result = state.snapshot(now)
+        assert result["ready"] and result["shadow_depth"]["observed_ready"]
+        assert result["shadow_depth"]["stricter_ready"] == (i in (1, 2))
+        assert result["shadow_depth"]["bbo_age_seconds"] == i
+        if i == 0:
+            assert result["bid_levels"] == 2 and result["ask_levels"] == 1

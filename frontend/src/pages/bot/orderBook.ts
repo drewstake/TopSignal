@@ -69,6 +69,8 @@ export class OrderBookStore {
   private asks = new Map<number, number>();
   private sequence: number | null = null;
   private lastTimestampMs: number | null = null;
+  private bboMs: number | null = null;
+  private ambiguous = false;
   private awaitingSnapshot = true;
   private generation = 0;
   // Observation-only continuity marker. Includes snapshot coalescing and brief
@@ -124,6 +126,16 @@ export class OrderBookStore {
       this.presentationTimer = null;
       this.recomputeVisibleBook();
     }, this.presentationIntervalMs);
+  }
+
+  quality(now = Date.now()) {
+    if (this.awaitingSnapshot || !(this.bids.size || this.asks.size)) return "Rebuilding";
+    if (!this.bids.size || !this.asks.size) return "One-sided";
+    if (Math.max(...this.bids.keys()) >= Math.min(...this.asks.keys())) return "Crossed / locked";
+    if (this.bboMs !== null && (now - this.bboMs > 2000 || this.bboMs > now + 1000)) return "Stale BBO";
+    if (this.ambiguous) return "Ambiguous";
+    if (this.bboMs === null || Math.min(this.bids.size, this.asks.size) < 10) return "Incomplete";
+    return "Observed";
   }
 
   /** Full received book, independent of the ladder's display filter. Never retimestamp stale data. */
@@ -266,6 +278,8 @@ export class OrderBookStore {
     this.asks = nextAsks;
     this.sequence = snapshot.sequence;
     this.lastTimestampMs = snapshotTimestampMs;
+    this.bboMs = parseTimestampMs(snapshot.bbo_observed_at ?? null);
+    this.ambiguous = !!snapshot.ordering_ambiguous;
     this.awaitingSnapshot = false;
     this.replaceMeta({
       ...this.meta,
@@ -327,6 +341,8 @@ export class OrderBookStore {
     // Missing sequence metadata breaks the continuity chain. Do not compare a
     // later sequenced event against a value that may predate unseen deltas.
     this.sequence = update.sequence;
+    this.bboMs = parseTimestampMs(update.bbo_observed_at ?? null);
+    this.ambiguous = !!update.ordering_ambiguous;
     if (timestampMs !== null && (this.lastTimestampMs === null || timestampMs > this.lastTimestampMs)) {
       this.lastTimestampMs = timestampMs;
     }

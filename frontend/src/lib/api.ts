@@ -2218,6 +2218,13 @@ function parseMarketDepthState(value: unknown): ProjectXMarketDepthState | null 
       && { observed_at_ms: candidate.observed_at_ms }) };
 }
 
+function depthQuality(candidate: Record<string, unknown>) {
+  return {
+    bbo_observed_at: parseOptionalTimestamp(candidate.bbo_observed_at),
+    ordering_ambiguous: candidate.ordering_ambiguous === true || undefined,
+  };
+}
+
 function parseMarketDepthSnapshot(value: unknown): ProjectXMarketDepthSnapshot | null {
   const candidate = asUnknownRecord(value);
   if (!candidate || typeof candidate.contract_id !== "string" || !Array.isArray(candidate.bids) || !Array.isArray(candidate.asks)) {
@@ -2232,6 +2239,7 @@ function parseMarketDepthSnapshot(value: unknown): ProjectXMarketDepthSnapshot |
     contract_id: candidate.contract_id,
     sequence,
     timestamp,
+    ...depthQuality(candidate),
     bids: candidate.bids.flatMap((level) => {
       const parsed = parseMarketDepthLevel(level);
       return parsed ? [parsed] : [];
@@ -2256,7 +2264,7 @@ function parseMarketDepthUpdate(value: unknown): ProjectXMarketDepthUpdate | nul
   if (price === null || size === null || size < 0 || sequence === undefined || timestamp === undefined) {
     return null;
   }
-  return { contract_id: candidate.contract_id, sequence, timestamp, side: candidate.side, price, size };
+  return { contract_id: candidate.contract_id, sequence, timestamp, side: candidate.side, price, size, ...depthQuality(candidate) };
 }
 
 function parseMarketDepthLevel(value: unknown): ProjectXMarketDepthSnapshot["bids"][number] | null {

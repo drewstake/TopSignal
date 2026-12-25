@@ -222,11 +222,31 @@ class DepthState:
 class WorkerDepthState(DepthState):
     """Keep the extra live quote clock outside the historical replay reader."""
     oldest_bbo_at = None
+    ordering_ambiguous = False
 
     def _apply(self, event, now):
+        before = self.sequence
         super()._apply(event, now)
-        stamp = (event.get("data") or {}).get("oldest_bbo_at")
+        if self.last_at and self.sequence == before:
+            return
+        data = event.get("data") or {}
+        stamp = data.get("oldest_bbo_at")
         self.oldest_bbo_at = utc(stamp) if stamp and self.last_at else None
+        self.ordering_ambiguous = bool(self.last_at and data.get("ordering_ambiguous"))
+
+    def snapshot(self, now):
+        result = super().snapshot(now)
+        age = (now - self.oldest_bbo_at).total_seconds() if self.last_at and self.oldest_bbo_at else None
+        enough = min(result["bid_levels"], result["ask_levels"]) >= 10
+        result["shadow_depth"] = {
+            "version": "arrival-v2/top10-bbo2s-v1",
+            "observed_ready": result["ready"],
+            "stricter_ready": bool(result["ready"] and enough and not self.ordering_ambiguous
+                                   and age is not None and 0 <= age <= 2),
+            "bbo_age_seconds": age, "incomplete": not enough,
+            "ordering_ambiguous": self.ordering_ambiguous,
+        }
+        return result
 
 
 class DepthFeed:

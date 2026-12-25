@@ -135,6 +135,26 @@ describe("Terminal market context", () => {
     expect(lines.some(l => l.id?.startsWith("market:session:") && l.dashed && !l.badgeOnly)).toBe(true);
     hook.unmount();
   });
+  it("labels rebuilding, one-sided, crossed, old, shallow and ambiguous depth", () => {
+    vi.useFakeTimers().setSystemTime(now);
+    const store = new OrderBookStore(id);
+    store.setConnectionState({contract_id:id,state:"connected"});
+    const timestamp = new Date(now).toISOString();
+    const bids = Array.from({length:10}, (_, i) => ({price:100-i,size:5}));
+    const asks = Array.from({length:10}, (_, i) => ({price:101+i,size:4}));
+    const full = {contract_id:id, timestamp, bbo_observed_at:timestamp, sequence:1, bids, asks};
+    function status(patch: Partial<typeof full> & {ordering_ambiguous?: boolean}) {
+      store.applySnapshot({...full,...patch});
+      return observeDepth(store,null).status;
+    }
+    expect(status({bids:[],asks:[]})).toBe("Rebuilding");
+    expect(status({asks:[]})).toBe("One-sided");
+    expect(status({asks:bids})).toContain("Crossed");
+    expect(status({asks:asks.slice(0,1),bids:bids.slice(0,2)})).toBe("Incomplete");
+    expect(status({bbo_observed_at:new Date(now-31000).toISOString()})).toBe("Stale BBO");
+    expect(status({ordering_ambiguous:true})).toBe("Ambiguous");
+    expect(status({})).toBe("Observed");
+  });
   it("does not interpret reconnect snapshots as new liquidity or serve stale books", () => {
     vi.useFakeTimers().setSystemTime(now);
     const store = new OrderBookStore(id);

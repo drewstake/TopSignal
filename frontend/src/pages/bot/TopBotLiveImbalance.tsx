@@ -6,6 +6,7 @@ import { TopBotEntryChecks, type EntryMonitor } from "./TopBotEntryChecks";
 export type TopBotDepthObservation = {
   contract_id: string; as_of: string; threshold: number | null;
   depth: { ready: boolean; reason: string; bid_levels?: number; ask_levels?: number;
+    shadow_depth?: {stricter_ready:boolean; incomplete:boolean; ordering_ambiguous:boolean; bbo_age_seconds:number|null};
     bid_total?: number; ask_total?: number; imbalance?: number; observed_at?: string;
     episode_at?: string | null; persistence_seconds?: number;
     qualification_reset?: { reason: string; at: string; bid_levels: number; ask_levels: number; imbalance: number | null } | null };
@@ -61,6 +62,7 @@ export function TopBotLiveImbalance({ contractId, threshold, entryThreshold, req
 
   const observation = sample?.value.contract_id === contractId ? sample.value : null;
   const depth = observation?.depth;
+  const shadow = depth?.shadow_depth;
   const serverAge = observation && depth?.observed_at ? Date.parse(observation.as_of) - Date.parse(depth.observed_at) : NaN;
   const age = sample ? serverAge + sample.requestMs + Math.max(0, Math.max(clock, performance.now()) - sample.receivedAt) : NaN;
   const fresh = enabled && visible && !error && Number.isFinite(age) && serverAge >= 0 && age <= 2000;
@@ -75,7 +77,9 @@ export function TopBotLiveImbalance({ contractId, threshold, entryThreshold, req
   const askSide = following ? "short" : "long";
   const side = !hasValue || value === 0 ? "Balanced" : value > 0 ? `Bid-heavy → ${bidSide} setup` : `Ask-heavy → ${askSide} setup`;
   const state = !enabled ? "Unavailable" : !visible ? "Paused while tab is hidden" : error ? "Connection interrupted"
-    : !sample ? "Connecting to worker…" : !fresh ? "Stale / unavailable" : !depth?.ready ? "Depth unavailable" : "Live";
+    : !sample ? "Connecting to worker…" : !fresh ? "Stale / unavailable" : !depth?.ready ? "Depth unavailable"
+    : shadow?.ordering_ambiguous ? "Ambiguous" : shadow?.incomplete ? "Incomplete"
+    : shadow && !shadow.stricter_ready ? "Stale BBO" : "Live";
   return <div className="topbot-live-imbalance" aria-label="Live DOM imbalance">
     <div className="topbot-section-heading"><h3>Live DOM imbalance</h3><span>{state}</span></div>
     <div className="topbot-imbalance-reading">

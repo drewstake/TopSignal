@@ -15,6 +15,22 @@ observed book is not claimed to be a certified complete exchange snapshot.
 Unchanged qualifying episodes use a stable order-idempotency key. A later entry
 requires a new qualifying episode; the previous position must reconcile flat.
 
+Book reconstruction changed from the version at `00c039a` to `arrival-v2`.
+An equal-time return to an earlier size counts as a mutation. A best-price
+move that only removes a level also reaches subscribers. Conflicting ties
+remain ambiguous until reset. This can correct inputs to the existing rule.
+The worker exposes a separate `shadow_depth` check, `top10-bbo2s-v1`, requiring
+ten levels on each side, both best quotes within two seconds and no unresolved
+ordering tie. It cannot start, reset or qualify an episode.
+
+On December 21, 2026 at 14:37:30 UTC, sealed segment 1000 of the December 18
+capture contained 22,710 MNQ H27 depth events. Sampling every hundredth event
+from a cold book gave 227 observed and 82 strict samples. All 145 differences
+followed an ambiguous tie. This checks behavior on one partial minute only.
+Keep the original capture, registered `qqq-dom-v1` publications and study
+logic at `00c039a` available for reproduction. The January 4 through February
+12, 2027 ET holdout stays sealed until February 13. No shadow result enters it.
+
 TopBot can open MNQ positions from the account's scheduled start until 2:30 p.m.
 New York time on open trading days. A saved window of 00:00–14:30 starts at
 midnight. The default and older presets start at 9:30 a.m. The start is inclusive

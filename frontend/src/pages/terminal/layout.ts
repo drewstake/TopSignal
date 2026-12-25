@@ -25,7 +25,7 @@ export const overview = {
   width: 75, height: 66, split: 55, tab: "Options" as Tab, flow: false,
   source: "qqq" as "qqq" | "nq" | "compare", scope: "auto",
   frame: "5m" as BotChartTimeframeId, depth: "20", count: 3, fast: 9, slow: 21,
-  minSize: 1, minutes: 5, center: true, cachedDepth: true, cachedOpacity: 55,
+  minSize: 1, minutes: 5, center: true, cachedDepth: true, cachedOpacity: 25,
   context: { stocks:true, event:true, gamma:true, confirmation:true, volatility:true, premium:true },
   flags: { qqq: true, spy: true, ndx:false, overlaps:true, sweeps:false, calls: true, puts: true, secondary: false, flip: true, clusters: false, move: false, liquidity: false, resting: true,
     previous: false, overnight: false, opening: false, session: false, vwap: true, vwapLabel: true, profile: false, averages: false,

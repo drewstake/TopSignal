@@ -69,7 +69,7 @@ it("retains separate cache preferences through timeframe changes and upgrades ol
   const state = updatePair(loadLayouts("work"),"mes",{frame:"1m"});
   localStorage.setItem("work",JSON.stringify(state));
   const result = loadLayouts("work");
-  expect(result.current).toMatchObject({cachedDepth:true,cachedOpacity:55});
+  expect(result.current).toMatchObject({cachedDepth:true,cachedOpacity:25});
   expect(result.mnq).toMatchObject({cachedDepth:false,cachedOpacity:75,frame:"1m"});
   expect(result.mes).toMatchObject({cachedDepth:true,cachedOpacity:15,frame:"1m"});
 });

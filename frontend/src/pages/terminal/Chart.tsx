@@ -13,9 +13,16 @@ type Handles = Parameters<ChartWorkspace["connect"]>;
 type Select = (line: QqqLine) => void;
 
 function CacheLegend({desk}: {desk: Desk}) {
-  const {resting} = useRead(desk.depth);
-  if (resting?.bids.at(-1)?.[3] !== false && resting?.asks.at(-1)?.[3] !== false) return null;
-  return <span className="tm-depth-key">Faded depth · Cached</span>;
+  const {resting, status} = useRead(desk.depth);
+  let oldest = Infinity;
+  if (resting) for (const side of [resting.bids, resting.asks]) {
+    for (const [, , stamp, live] of side) if (!live) oldest = Math.min(oldest, stamp);
+  }
+  if (!Number.isFinite(oldest)) return null;
+  const age = Math.max(0, Math.ceil((Date.now()-oldest)/1000));
+  return <span className="tm-depth-key" title={"Oldest cached observation " + new Date(oldest).toISOString()}>
+    {status} · <span>Faded depth · Cached</span> up to {age >= 120 ? Math.ceil(age/60)+"m" : age+"s"}
+  </span>;
 }
 
 function ChartWarning({desk, layout}: {desk: Desk; layout: Layout}) {

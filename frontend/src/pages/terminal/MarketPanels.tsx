@@ -82,14 +82,14 @@ export function OrderBook({desk, layout, change}: {desk: Desk; layout: Layout; c
   };
   const bid = side(bids,"bids"), ask = side(asks,"asks");
   const total = bid.total+ask.total;
-  const imbalance = total ? (bid.total-ask.total)/total*100 : null;
+  const imbalance = total && (status === "Observed" || status === "Incomplete") ? (bid.total-ask.total)/total*100 : null;
   const added = [...changes.values()].reduce((n,v) => n+Math.max(0,v),0);
   const pulled = [...changes.values()].reduce((n,v) => n-Math.min(0,v),removed);
   useCenter(middle, layout.center, asks.length+"-"+bids.length);
   useEffect(() => () => desk.hover.set(null), [desk]);
   return <div className="tm-column">
     <div className="tm-book-bar">
-      <span className={book ? "tm-up" : "tm-warn"} title={desk.store.getMetaSnapshot().message ?? ""}>{status}</span>
+      <span className={status === "Observed" ? "tm-up" : "tm-warn"} title={desk.store.getMetaSnapshot().message ?? "Provider depth has no certified completion boundary"}>{status}</span>
       <span className="tm-deltas" title="Net size added and removed by price across all received levels since the previous 200 ms sample">
         <span className="tm-up">+{book ? added : "—"}</span> <span className="tm-down">−{book ? pulled : "—"}</span></span>
       <select value={layout.depth} aria-label="Book depth per side" onChange={e => change({depth:e.target.value})}>
@@ -109,7 +109,7 @@ export function OrderBook({desk, layout, change}: {desk: Desk; layout: Layout; c
     </div>
     <div className="tm-balance" title="Displayed resting bids minus asks, divided by combined size">
       <div><b className="tm-up">Bid {total ? count(bid.total) : "—"}</b>
-        <span>Imb <b className={direction(imbalance ?? 0)}>{imbalance == null ? "—" : (imbalance > 0 ? "+" : "")+imbalance.toFixed(1)+"%"}</b></span>
+        <span>Imb {bids.length}×{asks.length} <b className={direction(imbalance ?? 0)}>{imbalance == null ? "—" : (imbalance > 0 ? "+" : "")+imbalance.toFixed(1)+"%"}</b></span>
         <b className="tm-down">Ask {total ? count(ask.total) : "—"}</b></div>
       {!!total && <div className="tm-track"><i style={{width:100*bid.total/total+"%"}}/></div>}
     </div>

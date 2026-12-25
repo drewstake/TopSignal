@@ -67,6 +67,7 @@ class MarketByPriceBook:
         self._explicit_depth_levels: set[tuple[str, Decimal]] = set()
         self._best_quote_prices: dict[str, Decimal] = {}
         self._best_quote_timestamps: dict[str, datetime] = {}
+        self.ordering_ambiguous = False
         self._recent_fingerprints: deque[tuple[Any, ...]] = deque()
         self._recent_fingerprint_set: set[tuple[Any, ...]] = set()
 
@@ -98,6 +99,7 @@ class MarketByPriceBook:
             self._explicit_depth_levels.clear()
             self._best_quote_prices.clear()
             self._best_quote_timestamps.clear()
+            self.ordering_ambiguous = False
             self._last_reset_timestamp = timestamp
             self._last_timestamp = timestamp
             self._sequence += 1
@@ -118,8 +120,9 @@ class MarketByPriceBook:
             return None
 
         fingerprint = (timestamp, depth_type, price, volume, current_volume)
-        if self._is_duplicate(fingerprint):
-            return None
+        # A historical match may be a genuine return to an earlier value.
+        # Only a no-op against the current book can be suppressed.
+        repeated = self._is_duplicate(fingerprint)
 
         level_key = (side, price)
         previous_timestamp = self._level_timestamps.get(level_key)
@@ -133,6 +136,8 @@ class MarketByPriceBook:
         if best_timestamp is not None and timestamp < best_timestamp:
             return None
         levels = self._bids if side == "bid" else self._asks
+        removed = False
+        tied_removal = False
         if is_best_quote:
             # A best quote proves only its current price. A prior quote is not
             # a resting depth level unless an explicit Ask/Bid also supplied it.
@@ -145,10 +150,13 @@ class MarketByPriceBook:
             if any(levels[level_price].timestamp > timestamp for level_price in obsolete):
                 return None
             prior_best = self._best_quote_prices.get(side)
-            if prior_best is not None and (side, prior_best) not in self._explicit_depth_levels:
+            if prior_best is not None and prior_best != price and (side, prior_best) not in self._explicit_depth_levels:
                 obsolete.append(prior_best)
             for level_price in obsolete:
-                levels.pop(level_price, None)
+                old = levels.pop(level_price, None)
+                if old is not None:
+                    removed = True
+                    tied_removal |= old.timestamp == timestamp
                 self._explicit_depth_levels.discard((side, level_price))
                 # The side-wide best timestamp rejects late updates for removed
                 # prices, so quote-only feeds need no unbounded tombstone map.
@@ -171,7 +179,7 @@ class MarketByPriceBook:
         previous = levels.get(price)
         if volume == 0:
             self._explicit_depth_levels.discard(level_key)
-            if previous is None and not is_best_quote:
+            if previous is None and not removed:
                 return None
             levels.pop(price, None)
         else:
@@ -182,10 +190,14 @@ class MarketByPriceBook:
                 current_volume=current_volume,
                 timestamp=timestamp,
             )
-            if previous == replacement:
+            if previous == replacement and not removed:
                 return None
             levels[price] = replacement
 
+        # No provider sequence breaks a tie. Preserve arrival order, and
+        # disclose the ambiguity through this epoch, even after coalescing.
+        if repeated or tied_removal or previous_timestamp == timestamp or (is_best_quote and best_timestamp == timestamp):
+            self.ordering_ambiguous = True
         self._sequence += 1
         if is_best_quote:
             # A full snapshot removes obsolete best prices in every client.
@@ -194,6 +206,7 @@ class MarketByPriceBook:
             "contract_id": self.contract_id,
             "sequence": self._sequence,
             "timestamp": _iso_utc(timestamp),
+            **({"ordering_ambiguous": True} if self.ordering_ambiguous else {}),
             "side": side,
             "price": _json_number(price),
             # ProjectX documents `volume` as total volume at the price level.
@@ -212,6 +225,7 @@ class MarketByPriceBook:
         self._explicit_depth_levels.clear()
         self._best_quote_prices.clear()
         self._best_quote_timestamps.clear()
+        self.ordering_ambiguous = False
         self._recent_fingerprints.clear()
         self._recent_fingerprint_set.clear()
         self._last_timestamp = None
@@ -233,7 +247,13 @@ class MarketByPriceBook:
                 for level in sorted(self._asks.values(), key=lambda item: item.price)
             ],
             "reset": bool(reset),
+            **({"ordering_ambiguous": True} if self.ordering_ambiguous else {}),
         }
+
+    def bbo_observed_at(self) -> str | None:
+        if not self._bids or not self._asks:
+            return None
+        return _iso_utc(min(self._bids[max(self._bids)].timestamp, self._asks[min(self._asks)].timestamp))
 
     def capture_bbo(self) -> dict[str, Any]:
         # A two-sided spread is usable only when both sides were observed
@@ -271,15 +291,17 @@ class _ContractChannel:
 
 
 class TimedDepthQueue(asyncio.Queue):
-    """Opt in to the older best-quote timestamp on worker depth events."""
+    """Retain the worker evidence field alongside public quote freshness."""
 
-    @staticmethod
-    def stamped(book: MarketByPriceBook, event: dict[str, Any]) -> dict[str, Any]:
-        # Sample both sides under the channel lock, before later deltas can
-        # change the best prices. Keep the recorder's book kernel unchanged.
-        bids, asks = book._bids, book._asks
-        stamp = _iso_utc(min(bids[max(bids)].timestamp, asks[min(asks)].timestamp)) if bids and asks else None
-        return {**event, "data": {**event["data"], "oldest_bbo_at": stamp}}
+
+def _stamped(queue, book, event):
+    if event["event"] not in {"snapshot", "update"}:
+        return event
+    stamp = book.bbo_observed_at()
+    data = {**event["data"], "bbo_observed_at": stamp}
+    if isinstance(queue, TimedDepthQueue):
+        data["oldest_bbo_at"] = stamp
+    return {**event, "data": data}
 
 
 class OrderBookSubscription:
@@ -451,7 +473,7 @@ class ProjectXMarketDepthSession:
             state_payload = self._state_for_market(normalized_contract_id, state)
             initial_events = [
                 {"event": "state", "data": state_payload},
-                {"event": "snapshot", "data": channel.book.snapshot()},
+                _stamped(queue, channel.book, {"event": "snapshot", "data": channel.book.snapshot()}),
             ]
 
         try:
@@ -1067,8 +1089,6 @@ class ProjectXMarketDepthSession:
     ) -> None:
         for queue in tuple(channel.subscribers):
             message = event
-            if isinstance(queue, TimedDepthQueue) and event.get("event") in {"snapshot", "update"}:
-                message = queue.stamped(channel.book, event)
             if queue.full():
                 # A slow client cannot safely skip a delta. Coalesce its backlog
                 # into a fresh snapshot so it can resume from consistent state.
@@ -1082,11 +1102,11 @@ class ProjectXMarketDepthSession:
                     if event.get("event") == "snapshot"
                     else {"event": "snapshot", "data": channel.book.snapshot()}
                 )
-                queue.put_nowait(coalesced)
+                queue.put_nowait(_stamped(queue, channel.book, coalesced))
                 if event.get("event") == "state":
                     queue.put_nowait(event)
                 continue
-            queue.put_nowait(message)
+            queue.put_nowait(_stamped(queue, channel.book, message))
 
     async def _activate_connection(self, websocket: Any) -> int:
         async with self._send_lock:
