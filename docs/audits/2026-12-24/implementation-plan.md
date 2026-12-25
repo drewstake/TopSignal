@@ -243,6 +243,10 @@ volume jump against actual tick evidence and test shifted wall locations.
 
 ## P2 · Establish reproducible evidence and tune measured bottlenecks
 
+The [research record](research-protocol.md) fixes the study boundaries and the
+[market benchmark](market-benchmark.md) records the baseline, comparisons and
+limits of these measurements.
+
 ### 13. Correct historical timing and preserve the holdout
 
 **AI 1 #28, §§7–8 · AI 2 F25, F31–F34, §16.** Version changed features and

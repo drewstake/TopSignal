@@ -7,8 +7,8 @@ import type { Snapshot } from "../bot/NasdaqGexPanel";
 import type { Feed } from "../bot/qqqOverlay";
 import { OrderBookStore } from "../bot/orderBook";
 import { grid, loadLayouts, overview, panels, updatePair } from "./layout";
-import { createDesk, flowStats, observeDepth, profile, summarize, TradeTape, useMarket } from "./market";
-import { groupStrikes, nativeView, qqqView, showLine, useLevels, type Series } from "./options";
+import { createDesk, flowStats, depthFrame, observeDepth, profile, summarize, TradeTape, useMarket } from "./market";
+import { groupStrikes, nativeView, qqqView, showLine, useLevels, useOptions, type Series } from "./options";
 import { spyReader, useSpy } from "./spy";
 
 const id = "CON.F.US.MNQ.H27";
@@ -163,12 +163,19 @@ describe("Terminal market context", () => {
     store.applySnapshot(snapshot);
     const a = observeDepth(store,null);
     expect(a.book?.bids).toEqual([[100,5]]);
+    expect(depthFrame(store,a)).toBe(a);
     store.applyUpdate({...snapshot,sequence:2,side:"bid",price:100,size:2});
-    expect(observeDepth(store,a.book).changes.get("bids100")).toBe(-3);
+    const changed = depthFrame(store,a);
+    expect(changed.changes.get("bids100")).toBe(-3);
+    const quiet = depthFrame(store,changed);
+    expect(quiet.changes.size).toBe(0);
+    expect(quiet.book).toBe(changed.book);
+    expect(depthFrame(store,quiet)).toBe(quiet);
     store.applySnapshot({...snapshot,reset:true,bids:[{price:100,size:50}]});
     expect(observeDepth(store,a.book).changes.size).toBe(0);
     vi.advanceTimersByTime(2100);
     expect(observeDepth(store,null)).toMatchObject({book:null,status:"Stale"});
+    expect(depthFrame(store,quiet)).toMatchObject({book:null,status:"Stale"});
   });
   it("fans out one bounded tape, separates unknowns and does not duplicate IDs", () => {
     vi.useFakeTimers().setSystemTime(now);
@@ -336,4 +343,40 @@ describe("Terminal layouts across monitor changes", () => {
     });
     expect(loadLayouts("other").current).toEqual(overview);
   });
+});
+
+
+it("keeps compact native overlays until a detail panel requests the current chain", async () => {
+  vi.useFakeTimers().setSystemTime(now);
+  const desk = createDesk({contract_id:id, symbol:"MNQ", timeframe_unit:"minute",
+      timeframe_unit_number:5, lookback_bars:300}, "viewer");
+  const data = {source:"NQ",as_of:now/1000,valued_at:now/1000,reference:100,flips:[],major:[],mode:"daily"};
+  const row = {side:"C",price:100,strike:100,expiry:"2026-12-18",oi:4,exposure:5000,delivery:"NQH27"};
+  const request = vi.spyOn(api,"requestJson")
+    .mockResolvedValueOnce({...data,publication:"compact",overlay:[Object.values(row)]})
+    .mockResolvedValueOnce({unchanged:true,publication:"compact",as_of:now/1000+30})
+    .mockResolvedValueOnce({...data,publication:"full",series:[{...row,iv:.25}]})
+    .mockRejectedValueOnce(new Error("offline"));
+  const hook = renderHook(({detail})=>useOptions(desk,"nq","auto",detail),{initialProps:{detail:false}});
+  const view = ()=>desk.options.get()[0];
+  try {
+    await act(async()=>{await vi.advanceTimersByTimeAsync(0);});
+    expect(request.mock.calls[0][1]?.query).toMatchObject({detail:false});
+    const lines = view().lines;
+    expect(lines).toHaveLength(1);
+    await act(async()=>{await vi.advanceTimersByTimeAsync(30000);});
+    expect(request.mock.calls[1][1]?.query).toMatchObject({known:"compact"});
+    expect(view().lines).toBe(lines);
+    hook.rerender({detail:true});
+    await act(async()=>{await vi.advanceTimersByTimeAsync(0);});
+    expect(request.mock.calls[2][1]?.query).toMatchObject({detail:true,known:undefined});
+    expect(view().series[0].iv).toBe(.25);
+    expect(view().lines[0].optionKey).toBe(lines[0].optionKey);
+    await act(async()=>{await vi.advanceTimersByTimeAsync(30000);});
+    expect(view().status).toBe("Unavailable");
+    expect(view().lines).toEqual([]);
+  } finally {
+    hook.unmount();
+    request.mockRestore();
+  }
 });

@@ -1,5 +1,8 @@
 """Immutable, owner-scoped options revisions and receipt-time MNQ marks on the cache drive."""
 import asyncio
+from collections import OrderedDict
+from datetime import datetime, timezone
+from threading import Lock
 from contextlib import closing, contextmanager
 from hashlib import sha256
 import json
@@ -15,6 +18,7 @@ import zlib
 from .nasdaq_gex_import import CHART, timestamp
 from .nasdaq_gex_model import ASSUMPTION, MAX_AGE, MODEL, QUOTE_MAX_AGE, UNIT, levels
 from .probabilistic_shadow import cache_root
+from .trading_day import trading_day_date
 
 MAX_DB = 1024**3
 FREE_FLOOR = 10 * 1024**3
@@ -196,7 +200,27 @@ class DailyWalls:
             return None
 
 
-def snapshot(path, contract, cutoff, scope="all", mode="auto", reconstruct=False, inspect_price=None, *, terminal=False):
+_validity = OrderedDict()
+_validity_lock = Lock()
+
+
+def _terminal_until(chain, now):
+    # A contract may expire or cross an input-age limit without a new revision.
+    age = QUOTE_MAX_AGE if chain["kind"] == "quotes" else MAX_AGE
+    end = now+120
+    for row in chain["rows"]:
+        for value, offset in ((row["expiry"],0), (row["oi_at"],MAX_AGE), (row["vol_at"],age)):
+            if value is not None and now <= value+offset < end:
+                end = value+offset
+    for key in ("forwards", "micro_forwards"):
+        for _, stamp, *_ in chain.get(key, {}).values():
+            if now <= stamp+age < end:
+                end = stamp+age
+    return end
+
+
+def snapshot(path, contract, cutoff, scope="all", mode="auto", reconstruct=False, inspect_price=None, *,
+             terminal=False, detail=True, known=None):
     match = CHART.fullmatch(contract)
     if not match or (not terminal and scope not in {"all","today"}) or mode not in {"auto","daily","intraday","live"}:
         raise ValueError("Select a dated MNQ delivery, expiry scope and pricing mode")
@@ -206,29 +230,47 @@ def snapshot(path, contract, cutoff, scope="all", mode="auto", reconstruct=False
     if path.exists():
         with closing(reader(path)) as db:
             if mode in {"auto","live"}:
-                candidate = _revision(db, "quotes", cutoff, reconstruct)
+                candidate = _revision(db, "quotes", cutoff, reconstruct, with_chain=not terminal)
                 if candidate and 0 <= cutoff - (candidate["published"] or
                         (candidate["available"] if reconstruct else None) or candidate["received"]) <= QUOTE_MAX_AGE:
                     row = candidate
             if not row and mode != "live":
-                row = _revision(db, "daily", cutoff, reconstruct)
+                row = _revision(db, "daily", cutoff, reconstruct, with_chain=not terminal)
             if row and mode in {"auto","intraday"} and row["kind"] != "quotes":
                 mark = _mark(db, contract, cutoff)
+            if terminal and row:
+                session = trading_day_date(datetime.fromtimestamp(cutoff, timezone.utc))
+                key = (str(path), contract, scope, mode, session, detail, reconstruct,
+                       inspect_price, tuple(row), tuple(mark) if mark else None)
+                if known:
+                    with _validity_lock:
+                        prior, start, end = _validity.get(known, (None, 0, 0))
+                    if prior == key and start <= cutoff < end:
+                        return dict(unchanged=True, publication=known, as_of=cutoff)
+                raw = db.execute("SELECT chain FROM snapshots WHERE id=?", (row["id"],)).fetchone()[0]
     if row is None:
         reason = ("No fresh, entitled options quote revision at this time." if mode == "live" else
                   "No NQ option chain with verified availability at this time.")
         return dict(empty, reason=reason)
-    chain = json.loads(zlib.decompress(row["chain"]))
+    chain = json.loads(zlib.decompress(raw if terminal else row["chain"]))
     daily_reference = chain.get("micro_forwards", {}).get("NQ"+match[1]) or chain["forwards"].get("NQ"+match[1])
     if mark and daily_reference and mark["market_at"] < daily_reference[1]:
         mark = None
     if mode == "intraday" and not mark:
         return dict(empty, source=chain["source"], reason="No fresh recorded MNQ mark at this time.")
-    result = levels(chain, "NQ"+match[1], cutoff, scope, mark, inspect_price, terminal=terminal)
+    result = levels(chain, "NQ"+match[1], cutoff, scope, mark, inspect_price, terminal=terminal, detail=detail)
     pricing_mode = "live" if row["kind"] == "quotes" else "intraday" if mark else "daily"
     if pricing_mode == "live" and mode == "auto" and (not result["coverage"]["included"] or not daily_reference
                                                       or cutoff-daily_reference[1] > QUOTE_MAX_AGE):
-        return snapshot(path, contract, cutoff, scope, "daily", reconstruct, inspect_price, terminal=terminal)
+        return snapshot(path, contract, cutoff, scope, "daily", reconstruct, inspect_price, terminal=terminal,
+                        detail=detail, known=known)
+    if terminal:
+        end = _terminal_until(chain, cutoff)
+        result["publication"] = sha256(repr((key, end)).encode()).hexdigest()
+        with _validity_lock:
+            _validity[result["publication"]] = key, cutoff, end
+            if len(_validity) > 128:
+                _validity.popitem(last=False)
     return dict(result, as_of=cutoff, contract=contract, mode=pricing_mode, source=chain["source"],
                 id=chain["id"], raw_sha256=chain["raw_sha256"], trade_date=chain["trade_date"],
                 stage=chain["stage"], received=row["received"], published=row["published"], proof=row["reference"],

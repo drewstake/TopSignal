@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from ..evaluation_timing import timed_stage
+from . import projectx_budget
+from .contract_discovery import discovery
 from .projectx_transport import DeadlineHTTPHandler, DeadlineHTTPSHandler, RequestDeadline
 
 import hashlib
@@ -275,12 +277,16 @@ class ProjectXClient:
             "searchText": str(search_text).strip(),
             "live": bool(live),
         }
-        data = self._request("POST", "/api/Contract/search", payload=payload, with_auth=True)
-        return _normalize_contract_rows(data)
+        def fetch():
+            data = self._request("POST", "/api/Contract/search", payload=payload, with_auth=True)
+            return _normalize_contract_rows(data)
+        return discovery.search(self._token_cache_key(), payload["searchText"], bool(live), fetch,
+                                chart=projectx_budget.chart_read())
 
     def list_available_contracts(self, *, live: bool = False) -> list[dict[str, Any]]:
         payload = {"live": bool(live)}
         data = self._request("POST", "/api/Contract/available", payload=payload, with_auth=True)
+        discovery.clear()
         return _normalize_contract_rows(data)
 
     def retrieve_bars(
@@ -815,7 +821,8 @@ class ProjectXClient:
             except ProjectXClientError as exc:
                 if with_auth and exc.status_code == 401 and not exc.submission_outcome_unknown:
                     _clear_token_cache(self._token_cache_key(), deadline=deadline)
-                    return self._request_once(method, path, **options)
+                    with projectx_budget.retry(path):
+                        return self._request_once(method, path, **options)
                 raise
 
     def _request_once(
@@ -856,6 +863,12 @@ class ProjectXClient:
             raise _request_timeout() from exc
         if submit_before is not None and datetime.now(timezone.utc) >= submit_before:
             raise OrderWindowClosed("The entry window closed before broker dispatch.")
+        identity = hashlib.sha256(json.dumps([self.base_url, self.username.strip().casefold()]).encode()).digest()
+        delay = projectx_budget.budget.start(identity, path)
+        if delay:
+            raise ProjectXClientError("ProjectX read deferred to preserve broker capacity.", status_code=429,
+                                      reason_code=_http_error_reason_code(path=path, status_code=429),
+                                      retry_after_seconds=delay)
         try:
             if (self._worker_reads and with_auth and req.type == "https" and req.get_method() == "POST"
                     and path in _WORKER_READ_PATHS and submit_before is None and isinstance(payload, dict)
@@ -877,6 +890,9 @@ class ProjectXClient:
                     )
                 raw = raw_bytes.decode("utf-8")
         except error.HTTPError as exc:
+            if exc.code == 429:
+                retry_after = _retry_after_seconds(exc.headers.get("Retry-After") if exc.headers else None)
+                projectx_budget.budget.limited(identity, path, retry_after)
             outcome_unknown = _is_broker_mutation_path(path) and (
                 300 <= int(exc.code) <= 399 or int(exc.code) == 408 or 500 <= int(exc.code) <= 599
             )

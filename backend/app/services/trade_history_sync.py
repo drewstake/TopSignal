@@ -17,6 +17,7 @@ import time as clock
 
 from topstep_products import evaluation_or_xfa
 
+from .projectx_budget import consumer
 from .probabilistic_shadow import cache_root
 
 log = logging.getLogger(__name__)
@@ -112,7 +113,8 @@ An indivisible/over-budget window remains partial, never silently complete.
         if calls >= max_requests:
             raise PartialHistory('request_budget')
         wait(.65)  # <=93 calls/min for this worker, below the general 200/60 limit.
-        rows = client.fetch_trade_history(account, left, right, require_valid_collection=True)
+        with consumer("sync"):
+            rows = client.fetch_trade_history(account, left, right, require_valid_collection=True)
         calls += 1
         if any(int(r['account_id']) != account or not r.get('source_trade_id') for r in rows):
             raise PartialHistory('invalid_scope_or_identity')
@@ -254,7 +256,8 @@ class HistorySynchronizer:
                 with self.sessions() as db:
                     client = self.clients(db, user_id=owner)
                     client.timeout_seconds = min(client.timeout_seconds, 15)
-                provider = client.list_accounts(only_active_accounts=False)
+                with consumer("sync"):
+                    provider = client.list_accounts(only_active_accounts=False)
                 with self.sessions() as db:
                     sync_projectx_accounts(db, provider, user_id=owner)
                     db.commit()

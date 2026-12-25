@@ -341,3 +341,28 @@ def test_boot_warms_recorder_delivery_for_matching_owner_without_a_viewer(storag
             await asyncio.gather(task, return_exceptions=True)
             await registry.close()
     asyncio.run(scenario())
+
+
+def test_ordered_depth_batches_preserve_sse_frames_and_stop_at_reset_and_eof():
+    from app.main import _depth_frames, _serialize_sse_event
+    from app.services.display_drain import depth_batch
+
+    async def replay():
+        q = asyncio.Queue()
+        items = [dict(event="update", data=dict(sequence=i, contract_id=MNQ, price=100.25, size=7))
+                 for i in range(110)]
+        items[103] = dict(event="snapshot", data=dict(sequence=103, reset=True, bids=[], asks=[]))
+        items.insert(0, dict(event="state", data=dict(state="connected")))
+        for item in items+[None]:
+            q.put_nowait(item)
+        frames, sizes = [], []
+        while True:
+            batch, ended = await depth_batch(await q.get(), q)
+            sizes.append(len(batch))
+            frames.append(_depth_frames(batch))
+            if ended:
+                break
+        assert sizes == [1,96,8,6] and q.empty()
+        assert "".join(frames) == "".join(map(_serialize_sse_event, items))
+
+    asyncio.run(replay())

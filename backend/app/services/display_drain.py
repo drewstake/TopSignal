@@ -23,3 +23,24 @@ async def next_event(queue, timeout: float):
             if loop.time() >= end:
                 raise
     return None
+
+
+async def depth_batch(first, queue):
+    """One bounded write, retaining individual SSE boundaries and exact order."""
+    batch = [first]
+    if first["event"] == "update":
+        # A short coalescing window applies only to browser deltas. Drain a
+        # backlog immediately and end the batch at any state or epoch boundary.
+        if queue.empty():
+            await asyncio.sleep(.008)
+        while len(batch) < 96:
+            try:
+                event = queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if event is None:
+                return batch, True
+            batch.append(event)
+            if event["event"] != "update":
+                break
+    return batch, False

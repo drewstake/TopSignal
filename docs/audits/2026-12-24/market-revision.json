@@ -1,0 +1,383 @@
+{
+  "experiment": "revision",
+  "hardware": {
+    "cpu": "AMD64 Family 25 Model 33 Stepping 0, AuthenticAMD",
+    "logical": 16,
+    "os": "Windows-11-10.0.26300-SP0",
+    "python": "3.12.10"
+  },
+  "input_sha256": "764f53f74c62bee950cfaff351bb67ceba36004dd704c4296d952be0a3f10032",
+  "runs": [
+    {
+      "browser": "151.0.7922.34",
+      "chromium_heap_mib": 9.54,
+      "desks": 1,
+      "detail_builds": 12,
+      "events": 4371,
+      "failure": false,
+      "invariants": {
+        "book": "f2d1a71a06a65bb8236d2fd0d62be11c99788ca80278d9ec02356ce39a71d25f",
+        "net_cents": 256,
+        "overlays": "373e49ff4484f1eec72c3224c180a8e81adec30b88e435a1cbe22462dd7b2c5a",
+        "recording": "4c431f08525cd1ea436b4e6bb8e9f95c47cb2c155bbafb4ebf6fe5840b86fcf5",
+        "required": "9a816e4421d825cdf8dcab28e0a790852801751398afa260344ab2751a9d853e"
+      },
+      "losses": {
+        "recording": 0,
+        "viewer": 0
+      },
+      "ms": {
+        "commit": {
+          "max": 72.0514,
+          "p50": 7.7539,
+          "p95": 9.3953,
+          "p99": 72.0514
+        },
+        "depth_sample": {
+          "max": 0.3,
+          "p50": 0.1,
+          "p95": 0.2,
+          "p99": 0.3
+        },
+        "input_lag": {
+          "max": 2.1552,
+          "p50": 0.0327,
+          "p95": 0.7023,
+          "p99": 1.0766
+        },
+        "loop_lag": {
+          "max": 2.5605,
+          "p50": 0.5062,
+          "p95": 0.9308,
+          "p99": 1.5967
+        },
+        "options": {
+          "max": 2.3077,
+          "p50": 1.6753,
+          "p95": 2.3077,
+          "p99": 2.3077
+        },
+        "queue_age": {
+          "max": 2.0464,
+          "p50": 0.2679,
+          "p95": 0.8147,
+          "p99": 1.0543
+        },
+        "receipt_to_paint": {
+          "max": 221.1576,
+          "p50": 106.1451,
+          "p95": 201.6793,
+          "p99": 216.8891
+        },
+        "worker_drift": {
+          "max": 1.7304,
+          "p50": 0.7072,
+          "p95": 1.1208,
+          "p99": 1.7304
+        }
+      },
+      "option_bytes": 1046712,
+      "paint_clock_bound_ms": 0.05,
+      "peak_python_mib": 190.68,
+      "provider": {
+        "/api/Contract/search": 12,
+        "/api/History/retrieveBars": 13,
+        "/api/Order/searchOpen": 40,
+        "/api/Position/closeContract": 1,
+        "/api/Position/searchOpen": 41
+      },
+      "python_cpu_one_core_pct": 19.81,
+      "renders": 19,
+      "requests": [
+        {
+          "consumer": "protection",
+          "count": 40,
+          "event": "started",
+          "route": "/api/Order/searchOpen"
+        },
+        {
+          "consumer": "protection",
+          "count": 1,
+          "event": "started",
+          "route": "/api/Position/closeContract"
+        },
+        {
+          "consumer": "protection",
+          "count": 41,
+          "event": "started",
+          "route": "/api/Position/searchOpen"
+        },
+        {
+          "consumer": "required",
+          "count": 12,
+          "event": "started",
+          "route": "/api/Contract/search"
+        },
+        {
+          "consumer": "required",
+          "count": 1,
+          "event": "retried",
+          "route": "/api/History/retrieveBars"
+        },
+        {
+          "consumer": "required",
+          "count": 13,
+          "event": "started",
+          "route": "/api/History/retrieveBars"
+        }
+      ],
+      "samples": 20,
+      "wire_messages": 4371
+    },
+    {
+      "browser": "151.0.7922.34",
+      "chromium_heap_mib": 9.54,
+      "desks": 2,
+      "detail_builds": 24,
+      "events": 4371,
+      "failure": false,
+      "invariants": {
+        "book": "f2d1a71a06a65bb8236d2fd0d62be11c99788ca80278d9ec02356ce39a71d25f",
+        "net_cents": 256,
+        "overlays": "0161076789de5b6090cf0f45bbaa4a8b4a392ed5bc725f27361c90285d70d9f0",
+        "recording": "4c431f08525cd1ea436b4e6bb8e9f95c47cb2c155bbafb4ebf6fe5840b86fcf5",
+        "required": "9a816e4421d825cdf8dcab28e0a790852801751398afa260344ab2751a9d853e"
+      },
+      "losses": {
+        "recording": 0,
+        "viewer": 0
+      },
+      "ms": {
+        "commit": {
+          "max": 102.7901,
+          "p50": 6.7848,
+          "p95": 51.8339,
+          "p99": 102.7901
+        },
+        "depth_sample": {
+          "max": 0.2,
+          "p50": 0.1,
+          "p95": 0.2,
+          "p99": 0.2
+        },
+        "input_lag": {
+          "max": 76.7468,
+          "p50": 0.6656,
+          "p95": 67.174,
+          "p99": 74.677
+        },
+        "loop_lag": {
+          "max": 9.4705,
+          "p50": 0.6108,
+          "p95": 5.6971,
+          "p99": 6.9774
+        },
+        "options": {
+          "max": 7.6315,
+          "p50": 2.0088,
+          "p95": 7.398,
+          "p99": 7.6315
+        },
+        "queue_age": {
+          "max": 3.7249,
+          "p50": 0.544,
+          "p95": 1.9797,
+          "p99": 2.5887
+        },
+        "receipt_to_paint": {
+          "max": 243.7935,
+          "p50": 104.3069,
+          "p95": 212.7388,
+          "p99": 234.4494
+        },
+        "worker_drift": {
+          "max": 9.0694,
+          "p50": 0.8164,
+          "p95": 1.4147,
+          "p99": 9.0694
+        }
+      },
+      "option_bytes": 2093424,
+      "paint_clock_bound_ms": 0.1,
+      "peak_python_mib": 194.34,
+      "provider": {
+        "/api/Contract/search": 24,
+        "/api/History/retrieveBars": 25,
+        "/api/Order/searchOpen": 40,
+        "/api/Position/closeContract": 1,
+        "/api/Position/searchOpen": 41
+      },
+      "python_cpu_one_core_pct": 30.1,
+      "renders": 40,
+      "requests": [
+        {
+          "consumer": "protection",
+          "count": 40,
+          "event": "started",
+          "route": "/api/Order/searchOpen"
+        },
+        {
+          "consumer": "protection",
+          "count": 1,
+          "event": "started",
+          "route": "/api/Position/closeContract"
+        },
+        {
+          "consumer": "protection",
+          "count": 41,
+          "event": "started",
+          "route": "/api/Position/searchOpen"
+        },
+        {
+          "consumer": "required",
+          "count": 24,
+          "event": "started",
+          "route": "/api/Contract/search"
+        },
+        {
+          "consumer": "required",
+          "count": 1,
+          "event": "retried",
+          "route": "/api/History/retrieveBars"
+        },
+        {
+          "consumer": "required",
+          "count": 25,
+          "event": "started",
+          "route": "/api/History/retrieveBars"
+        }
+      ],
+      "samples": 40,
+      "wire_messages": 8742
+    },
+    {
+      "browser": "151.0.7922.34",
+      "chromium_heap_mib": 9.54,
+      "desks": 2,
+      "detail_builds": 24,
+      "events": 4371,
+      "failure": true,
+      "invariants": {
+        "book": "f2d1a71a06a65bb8236d2fd0d62be11c99788ca80278d9ec02356ce39a71d25f",
+        "net_cents": 256,
+        "overlays": "0161076789de5b6090cf0f45bbaa4a8b4a392ed5bc725f27361c90285d70d9f0",
+        "recording": "4c431f08525cd1ea436b4e6bb8e9f95c47cb2c155bbafb4ebf6fe5840b86fcf5",
+        "required": "9a816e4421d825cdf8dcab28e0a790852801751398afa260344ab2751a9d853e"
+      },
+      "losses": {
+        "optional_history": 24,
+        "recording": 0,
+        "viewer": 0
+      },
+      "ms": {
+        "commit": {
+          "max": 126.6799,
+          "p50": 7.6796,
+          "p95": 19.1526,
+          "p99": 126.6799
+        },
+        "depth_sample": {
+          "max": 0.4,
+          "p50": 0.1,
+          "p95": 0.2,
+          "p99": 0.4
+        },
+        "input_lag": {
+          "max": 65.4059,
+          "p50": 0.6503,
+          "p95": 58.3004,
+          "p99": 62.8803
+        },
+        "loop_lag": {
+          "max": 8.5635,
+          "p50": 0.5578,
+          "p95": 5.4304,
+          "p99": 7.2918
+        },
+        "options": {
+          "max": 7.9045,
+          "p50": 1.9059,
+          "p95": 7.6203,
+          "p99": 7.9045
+        },
+        "queue_age": {
+          "max": 3.8934,
+          "p50": 0.5295,
+          "p95": 1.9306,
+          "p99": 2.6266
+        },
+        "receipt_to_paint": {
+          "max": 260.1648,
+          "p50": 105.5931,
+          "p95": 212.4728,
+          "p99": 232.1043
+        },
+        "worker_drift": {
+          "max": 8.5355,
+          "p50": 0.8341,
+          "p95": 2.2414,
+          "p99": 8.5355
+        }
+      },
+      "option_bytes": 2093424,
+      "paint_clock_bound_ms": 0.1,
+      "peak_python_mib": 195.04,
+      "provider": {
+        "/api/Contract/search": 24,
+        "/api/History/retrieveBars": 25,
+        "/api/Order/searchOpen": 40,
+        "/api/Position/closeContract": 1,
+        "/api/Position/searchOpen": 41
+      },
+      "python_cpu_one_core_pct": 31.63,
+      "renders": 40,
+      "requests": [
+        {
+          "consumer": "protection",
+          "count": 40,
+          "event": "started",
+          "route": "/api/Order/searchOpen"
+        },
+        {
+          "consumer": "protection",
+          "count": 1,
+          "event": "started",
+          "route": "/api/Position/closeContract"
+        },
+        {
+          "consumer": "protection",
+          "count": 41,
+          "event": "started",
+          "route": "/api/Position/searchOpen"
+        },
+        {
+          "consumer": "required",
+          "count": 24,
+          "event": "started",
+          "route": "/api/Contract/search"
+        },
+        {
+          "consumer": "required",
+          "count": 24,
+          "event": "limited",
+          "route": "/api/History/retrieveBars"
+        },
+        {
+          "consumer": "required",
+          "count": 1,
+          "event": "retried",
+          "route": "/api/History/retrieveBars"
+        },
+        {
+          "consumer": "required",
+          "count": 25,
+          "event": "started",
+          "route": "/api/History/retrieveBars"
+        }
+      ],
+      "samples": 40,
+      "wire_messages": 8742
+    }
+  ],
+  "version": "market-path-v1"
+}

@@ -13,7 +13,13 @@ export interface Series {
   iv?: number | null; delta?: number | null; gamma?: number | null; theta?: number | null;
   vega?: number | null; rho?: number | null; bid?: number | null; ask?: number | null; last?: number | null;
 }
-interface Chain { dates?: string[]; series?: Series[] }
+type OverlayRow = [Side,number,number,string,number,number,string?];
+interface Chain { dates?: string[]; series?: Series[]; overlay?: OverlayRow[]; publication?: string; unchanged?: boolean }
+
+function projection(data: Chain): Series[] {
+  return data.series ?? data.overlay?.map(([side,price,strike,expiry,oi,exposure,delivery]) =>
+    ({side,price,strike,expiry,oi,exposure,delivery})) ?? [];
+}
 export interface Strike {
   price: number; strike: number; rows: Series[]; C: number; P: number; oi: number; volume: number | null;
 }
@@ -110,7 +116,7 @@ export function qqqView(feed: Feed & Chain, scope: string, start: number): Optio
     dates: feed.dates ?? data?.expirations ?? [] };
   if (!data || feed.status === "unavailable") return view;
   view.name = providers(data);
-  view.series = feed.series ?? [];
+  view.series = projection(feed);
   view.strikes = groupStrikes(view.series);
   view.totals = data.totals;
   view.lines = data.walls.map(w => wall(view, w.side, w.rank, "$"+px(w.strike), w.price, w.exposure, w.oi,
@@ -127,7 +133,8 @@ export function qqqView(feed: Feed & Chain, scope: string, start: number): Optio
   return view;
 }
 export function nativeView(data: Snapshot & Chain, scope: string, start: number): OptionView {
-  const status = !data.source || !data.series?.length ? "Unavailable" :
+  const rows = projection(data);
+  const status = !data.source || !rows.length ? "Unavailable" :
     data.mode === "live" ? "Live" : data.mode === "intraday" ? "Intraday estimate" : "Daily snapshot";
   const view: OptionView = { ...empty("nq", scope), nq: data, status, name: data.source ?? "NQ", reason: data.reason,
     at: data.valued_at || undefined, expires: data.as_of+65, dates: data.dates ?? [], clockOffset: data.as_of-start };
@@ -135,7 +142,7 @@ export function nativeView(data: Snapshot & Chain, scope: string, start: number)
     view.reason ??= "No eligible native NQ rows for this filter and delivery.";
     return view;
   }
-  view.series = data.series!;
+  view.series = rows;
   view.strikes = groupStrikes(view.series);
   view.totals = { C: 0, P: 0 };
   const reference = data.reference ?? 0;
@@ -160,14 +167,17 @@ export function nativeView(data: Snapshot & Chain, scope: string, start: number)
   return view;
 }
 
-export function useOptions(desk: Desk, source: Layout["source"], scope: string) {
+export function useOptions(desk: Desk, source: Layout["source"], scope: string, detail: boolean) {
   useEffect(() => {
     if (desk.mes) return;
     const sources: Source[] = source === "compare" ? ["qqq", "nq"] : [source];
-    desk.options.set(sources.map(s => empty(s, scope)));
-    desk.selection.set(null);
+    const prior = desk.options.get();
+    if (sources.length !== prior.length || sources.some((s,i) => prior[i]?.source !== s || prior[i]?.scope !== scope)) {
+      desk.options.set(sources.map(s => empty(s, scope)));
+      desk.selection.set(null);
+    }
     const dispose = sources.map(s => {
-      let active = true, pending: AbortController | undefined;
+      let active = true, pending: AbortController | undefined, known: string | undefined;
       const send = (view: OptionView) => {
         if (active) publishOptions(desk,view);
       };
@@ -177,12 +187,26 @@ export function useOptions(desk: Desk, source: Layout["source"], scope: string) 
         pending = new AbortController();
         const timer = window.setTimeout(() => pending?.abort(), 10000);
         try {
-          const args = { query: { contract: desk.id, source: s, scope }, signal: pending.signal };
+          const current = desk.options.get().find(v => v.source === s);
+          if (!current) known = undefined;
+          const args = { query: { contract: desk.id, source: s, scope,
+            detail:detail && !document.fullscreenElement, known }, signal: pending.signal };
           const path = "/api/market-data/nasdaq-gex/terminal";
-          const view = s === "qqq" ? qqqView(await requestJson<Feed & Chain>(path, args), scope, start)
-            : nativeView(await requestJson<Snapshot & Chain>(path, args), scope, start);
+          const data = await requestJson<(Feed | Snapshot) & Chain>(path, args);
+          if (!active) return;
+          if (data.unchanged) {
+            if (!known || data.publication !== known || !current) throw new Error("Unknown publication");
+            // Native eligibility was rechecked against the current mark and expiry clock.
+            if (s === "nq") desk.options.set(desk.options.get().map(v =>
+              v === current ? {...v,expires:(data as Snapshot).as_of+65} : v));
+            return;
+          }
+          const view = s === "qqq" ? qqqView(data as Feed & Chain,scope,start)
+            : nativeView(data as Snapshot & Chain,scope,start);
+          known = data.publication;
           send(view);
         } catch {
+          known = undefined;
           send({ ...empty(s,scope), status: "Unavailable", reason: "Chain disconnected. Retrying automatically." });
         } finally { window.clearTimeout(timer); pending = undefined; }
       }
@@ -191,13 +215,22 @@ export function useOptions(desk: Desk, source: Layout["source"], scope: string) 
       const age = window.setInterval(() => {
         const v = desk.options.get().find(row => row.source === s);
         if (!v?.expires || ["Closed","Stale","Unavailable"].includes(v.status) || Date.now()/1000+v.clockOffset < v.expires) return;
+        known = undefined;
         send({ ...v, status: "Stale", lines: v.lines.map(l => ({ ...l, muted: true, freshness: "Stale · " })) });
       }, 1000);
       document.addEventListener("visibilitychange", read);
-      return () => { active = false; pending?.abort(); window.clearInterval(age); window.clearInterval(poll); document.removeEventListener("visibilitychange", read); };
+      document.addEventListener("fullscreenchange", read);
+      return () => {
+        active = false;
+        pending?.abort();
+        window.clearInterval(age);
+        window.clearInterval(poll);
+        document.removeEventListener("visibilitychange", read);
+        document.removeEventListener("fullscreenchange", read);
+      };
     });
     return () => dispose.forEach(fn => fn());
-  }, [desk, source, scope]);
+  }, [desk, source, scope, detail]);
 }
 
 function strikeId(view: OptionView, row: Strike) {

@@ -223,6 +223,14 @@ def test_recorded_marks_and_live_quotes_are_time_and_owner_scoped(tmp_path):
     store.collect_mark(status,tmp_path,clock=lambda:ENTRY)
     assert store.snapshot(db,CONTRACT,ENTRY-.001)["mode"]=="daily"
     assert store.snapshot(db,CONTRACT,ENTRY)["reference"]==26813
+    display = store.snapshot(db, CONTRACT, ENTRY, terminal=True)
+    token = display["publication"]
+    assert store.snapshot(db, CONTRACT, ENTRY+.1, terminal=True, known=token)["unchanged"]
+    compact = store.snapshot(db, CONTRACT, ENTRY+.1, terminal=True, detail=False, known=token)
+    assert "series" not in compact
+    assert compact["overlay"] == [tuple(r[k] for k in ("side","price","strike","expiry","oi","exposure","delivery"))
+                                  for r in display["series"]]
+    assert not store.snapshot(db, CONTRACT, ENTRY+91, terminal=True, known=token).get("unchanged")
     assert store.snapshot(db,CONTRACT,ENTRY+91)["mode"]=="daily"
     assert store.snapshot(store.store_path("d"*64,tmp_path),CONTRACT,ENTRY)["mode"]=="unavailable"
     assert store.snapshot(db,CONTRACT,ENTRY,mode="live")["mode"]=="unavailable"

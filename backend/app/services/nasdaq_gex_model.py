@@ -101,7 +101,7 @@ def _crossings(price, strikes, basis, widths, weights):
     return roots, [lo, hi]
 
 
-def levels(chain, delivery, cutoff, scope, mark=None, inspect_price=None, *, primary_only=False, terminal=False):
+def levels(chain, delivery, cutoff, scope, mark=None, inspect_price=None, *, primary_only=False, terminal=False, detail=True):
     """Rank gross concentrations using only one selected revision and one recorded mark."""
     if chain["model"] != MODEL:
         raise ValueError("Unsupported archived model version")
@@ -116,7 +116,8 @@ def levels(chain, delivery, cutoff, scope, mark=None, inspect_price=None, *, pri
         if scope == "auto":
             scope = "all"
         end = (date.fromisoformat(session) + timedelta(days=7)).isoformat()
-        extra = dict(dates=dates, series=[], scope=scope)
+        extra = dict(dates=dates, scope=scope)
+        extra["series" if detail else "overlay"] = []
     exclusions = Counter()
     groups = defaultdict(lambda: dict(call=0., put=0., expirations=defaultdict(float), strikes=set()))
     expiry_totals = defaultdict(lambda: [0., 0.])
@@ -174,9 +175,13 @@ def levels(chain, delivery, cutoff, scope, mark=None, inspect_price=None, *, pri
         weight = row.oi * row.multiplier * .01
         dollars = exp(-.5 * d1 * d1) / SQRT_2PI * f / width * weight
         if terminal:
-            extra["series"].append(dict(side=row.right, price=round(row.strike + basis, 6),
-                                        strike=row.strike, expiry=row.expiry_day, delivery=row.delivery,
-                                        oi=row.oi, iv=row.iv, exposure=dollars))
+            if detail:
+                extra["series"].append(dict(side=row.right, price=round(row.strike + basis, 6),
+                                            strike=row.strike, expiry=row.expiry_day, delivery=row.delivery,
+                                            oi=row.oi, iv=row.iv, exposure=dollars))
+            else:
+                extra["overlay"].append((row.right, round(row.strike+basis, 6), row.strike,
+                                         row.expiry_day, row.oi, dollars, row.delivery))
             if not row.oi:
                 continue
         kernels.append((row.strike, basis, width, weight if row.right == "C" else -weight))

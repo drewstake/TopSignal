@@ -63,7 +63,18 @@ export function normalizeOrderBookContractId(contractId: string | null | undefin
  * while status and spread subscribe independently. A depth delta therefore
  * does not rerender the panel shell or unchanged rows.
  */
+interface ReceivedBook {
+  contractId: string;
+  timestampMs: number;
+  captureId: string;
+  generation: number;
+  revision?: number;
+  bids: Array<[number, number]>;
+  asks: Array<[number, number]>;
+}
+
 export class OrderBookStore {
+  private revision = 0;
   private contractId: string | null;
   private bids = new Map<number, number>();
   private asks = new Map<number, number>();
@@ -128,10 +139,12 @@ export class OrderBookStore {
     }, this.presentationIntervalMs);
   }
 
-  quality(now = Date.now()) {
+  quality(now = Date.now(), sorted?: ReceivedBook) {
     if (this.awaitingSnapshot || !(this.bids.size || this.asks.size)) return "Rebuilding";
     if (!this.bids.size || !this.asks.size) return "One-sided";
-    if (Math.max(...this.bids.keys()) >= Math.min(...this.asks.keys())) return "Crossed / locked";
+    const bid = sorted?.bids[0]?.[0] ?? Math.max(...this.bids.keys());
+    const ask = sorted?.asks[0]?.[0] ?? Math.min(...this.asks.keys());
+    if (bid >= ask) return "Crossed / locked";
     if (this.bboMs !== null && (now - this.bboMs > 2000 || this.bboMs > now + 1000)) return "Stale BBO";
     if (this.ambiguous) return "Ambiguous";
     if (this.bboMs === null || Math.min(this.bids.size, this.asks.size) < 10) return "Incomplete";
@@ -139,11 +152,12 @@ export class OrderBookStore {
   }
 
   /** Full received book, independent of the ladder's display filter. Never retimestamp stale data. */
-  getLiquiditySnapshot(now = Date.now()) {
+  getLiquiditySnapshot(now = Date.now(), previous?: ReceivedBook | null): ReceivedBook | null {
     if (this.awaitingSnapshot || this.meta.connection !== "connected" || !this.contractId ||
         this.lastTimestampMs === null || now - this.lastTimestampMs > 2000 || this.lastTimestampMs > now + 1000) return null;
+    if (previous?.captureId === this.captureId && previous.revision === this.revision) return previous;
     return {
-      contractId: this.contractId, timestampMs: this.lastTimestampMs,
+      contractId: this.contractId, timestampMs: this.lastTimestampMs, revision: this.revision,
       captureId: this.captureId, generation: this.generation,
       bids: [...this.bids].sort((a, b) => b[0] - a[0]),
       asks: [...this.asks].sort((a, b) => a[0] - b[0]),
@@ -274,6 +288,7 @@ export class OrderBookStore {
 
     const nextBids = levelsToMap(snapshot.bids);
     const nextAsks = levelsToMap(snapshot.asks);
+    this.revision++;
     this.bids = nextBids;
     this.asks = nextAsks;
     this.sequence = snapshot.sequence;
@@ -331,6 +346,7 @@ export class OrderBookStore {
       return "ignored";
     }
 
+    this.revision++;
     const levels = update.side === "bid" ? this.bids : this.asks;
     const previousSize = levels.get(update.price);
     if (update.size === 0) {

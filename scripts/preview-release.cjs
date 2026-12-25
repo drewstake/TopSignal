@@ -192,7 +192,7 @@ async function preview() {
     execFileSync(process.execPath, ["node_modules/typescript/bin/tsc", "-b"], { stdio: "inherit" });
     await build({ envDir: false, build: { outDir: dist, emptyOutDir: false }, logLevel: "warn" });
   }
-  const errors = [], captures = [];
+  const errors = [], captures = [], projections = [];
   let status = "live";
   let signal = {direction:"reject", side:"C", strike:731};
   const browser = await chromium.launch({ headless: true, args: ["--proxy-server=http://127.0.0.1:0", "--proxy-bypass-list=<-loopback>"] });
@@ -220,16 +220,23 @@ async function preview() {
           if (p.endsWith("/candles")) return json(candles(params, bars));
           if (p.endsWith("/nasdaq-gex/terminal")) {
             if (params.contract === mes.id) errors.push("Nasdaq chain requested for MES");
+            projections.push(params.detail);
+            function chain(data) {
+              if (params.detail !== "false") return json(data);
+              const {series, ...summary} = data;
+              return json({...summary, overlay:series.map(r=>
+                [r.side,r.price,r.strike,r.expiry,r.oi,r.exposure,r.delivery])});
+            }
             if (params.source === "nq") {
               const now = Date.now()/1000, day = new Date().toISOString().slice(0,10);
               const later = new Date(Date.now()+7*86400000).toISOString().slice(0,10);
               const series = [day,later].flatMap(expiry=>["C","P"].map(side=>({
                 side,expiry,delivery:"NQH27",price:26150,strike:26150,oi:200,iv:.23,exposure:side==="C"?18000000:15000000,
               })));
-              return json({series,source:"NQ",trade_date:day,mode:"daily",basis_method:"Same delivery",
+              return chain({series,source:"NQ",trade_date:day,mode:"daily",basis_method:"Same delivery",
                 as_of:now,valued_at:now-60,oi_oldest:now-86400,vol_oldest:now-86400,flips:[],major:[],reference:26145});
             }
-            return json(options(status, params.scope));
+            return chain(options(status, params.scope));
           }
           if (p.endsWith("/nasdaq-gex/terminal/context")) {
             if (params.contract !== id) errors.push("Context requested for unrelated contract");
@@ -504,6 +511,8 @@ async function preview() {
     status = "live";
     await qqqCall.waitFor();
     signal = {direction:"reclaim", side:"P", strike:730};
+    assert.ok(projections.includes("true"), "Visible analytics never requested detail");
+    const pairedFrom = projections.length;
     await page.getByRole("button", {name:"MNQ + MES", exact:true}).click();
     const left = page.getByRole("region", {name:"MNQ chart"});
     const right = page.getByRole("region", {name:"MES chart"});
@@ -519,6 +528,7 @@ async function preview() {
     };
     await checkPair();
     await page.waitForTimeout(700);
+    assert.equal(projections[pairedFrom], "false", "Paired chart requested full chain detail");
     await capture("paired-1920");
     await toggle("SPY");
     await right.locator(".tm-wall-prices button").first().waitFor({state:"detached"});

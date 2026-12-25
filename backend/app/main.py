@@ -188,6 +188,7 @@ from .services.projectx_credentials import (
     ProjectXCredentialsUnavailable,
     upsert_projectx_credentials,
 )
+from .services import projectx_budget
 from .services.projectx_client import (
     PROJECTX_ERROR_AUTH_FAILED,
     PROJECTX_ERROR_CONFIGURATION,
@@ -1860,7 +1861,8 @@ def list_projectx_accounts(
     if provider_sync_required:
         def refresh():
             client = _projectx_client_for_user_without_open_transaction(db, user_id=user_id)
-            accounts = client.list_accounts(only_active_accounts=False)
+            with projectx_budget.consumer("accounts"):
+                accounts = client.list_accounts(only_active_accounts=False)
             provider_refreshed_at = datetime.now(timezone.utc)
             with serialize_account_main_mutation(db, user_id=user_id):
                 refreshed_accounts = sync_projectx_accounts(
@@ -2412,7 +2414,8 @@ def search_projectx_contracts(
     user_id = get_authenticated_user_id()
     try:
         client = _projectx_client_for_user_without_open_transaction(db, user_id=user_id)
-        rows = client.search_contracts(search_text=search_text, live=live)
+        with projectx_budget.consumer("chart"):
+            rows = client.search_contracts(search_text=search_text, live=live)
     except ProjectXClientError as exc:
         raise _to_http_exception(exc) from exc
     return [
@@ -2502,12 +2505,13 @@ def get_projectx_market_candles(
             return [dict(serialize_market_candle(row), source="cache") for row in cached_candles]
 
         client = _projectx_client_for_user_without_open_transaction(db, user_id=user_id)
-        resolved_contract_id, resolved_symbol = resolve_market_contract(
-            client,
-            contract_id=contract_id,
-            symbol=requested_symbol,
-            live=live,
-        )
+        with projectx_budget.consumer("repair" if repair else "chart"):
+            resolved_contract_id, resolved_symbol = resolve_market_contract(
+                client,
+                contract_id=contract_id,
+                symbol=requested_symbol,
+                live=live,
+            )
         session_symbol = resolved_symbol or requested_symbol or resolved_contract_id
         if resolved_contract_id != contract_id:
             cached_candles = list_market_candles(
@@ -2564,11 +2568,12 @@ def get_projectx_market_candles(
                 return [dict(serialize_market_candle(row), source="cache") for row in cached_candles]
 
         db.rollback()
-        candles = fetch_and_store_market_candles(
-            db, user_id=user_id, client=client, contract_id=resolved_contract_id,
-            symbol=resolved_symbol, live=live, start=fetch_start_utc, end=end_utc,
-            unit=unit, unit_number=unit_number, limit=limit, include_partial_bar=include_partial_bar,
-        )
+        with projectx_budget.consumer("repair" if repair else "chart"):
+            candles = fetch_and_store_market_candles(
+                db, user_id=user_id, client=client, contract_id=resolved_contract_id,
+                symbol=resolved_symbol, live=live, start=fetch_start_utc, end=end_utc,
+                unit=unit, unit_number=unit_number, limit=limit, include_partial_bar=include_partial_bar,
+            )
         refreshed = {row.candle_timestamp for row in candles}
         db.commit()
         if cached_candles:
@@ -2709,12 +2714,16 @@ async def stream_projectx_market_depth(
                         yield ": keepalive\n\n"
                         heartbeat = clock() + 15
                     continue
-                if changes and event["event"] == "snapshot" and event["data"].get("reset"):
+                batch, ended = await display_drain.depth_batch(event, subscription.queue)
+                last = batch[-1]
+                if changes and last["event"] == "snapshot" and last["data"].get("reset"):
                     # A queued disconnect can follow an already sampled reset.
                     # Pair the new live epoch with its own display baseline.
                     changes.reset = True
                     next_sample = 0
-                yield _serialize_sse_event(event)
+                yield _depth_frames(batch)
+                if ended:
+                    break
         finally:
             if changes:
                 changes.close()
@@ -2727,6 +2736,16 @@ async def stream_projectx_market_depth(
             "Cache-Control": "no-cache",
             "X-Accel-Buffering": "no",
         },
+    )
+
+
+def _depth_frames(batch):
+    # Price-level deltas are JSON primitives already. Preserve the generic
+    # encoder for state, reconnects and snapshots.
+    return "".join(
+        "event: update\ndata: " + json.dumps(item["data"], separators=(",", ":"), default=jsonable_encoder) + "\n\n"
+        if item["event"] == "update" else _serialize_sse_event(item)
+        for item in batch
     )
 
 
@@ -3125,7 +3144,7 @@ def register_topbot_candidate(account_id: int, ratio: float = Query(), db: Sessi
 def get_system_health(response: Response, db: Session = Depends(get_db)):
     from .services.system_health import report
     response.headers["Cache-Control"] = "no-store"
-    return report(db, _worker_health_snapshot())
+    return dict(report(db, _worker_health_snapshot()), projectx_requests=projectx_budget.budget.snapshot())
 
 
 @app.get("/api/recording/health")

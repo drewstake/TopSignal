@@ -17,6 +17,7 @@ function apply(rows: RestingLevel[], delta: RestingLevel[], direction: number) {
 // Only changed ticks cross the wire after the initial sorted baseline.
 export class RestingProfile {
   private current?: RestingUpdate;
+  private projected?: {timestampMs:number; bids:RestingLevel[]; asks:RestingLevel[]};
   readonly contract: string;
   constructor(contract: string) { this.contract = contract; }
 
@@ -24,16 +25,19 @@ export class RestingProfile {
     if (data.contract_id !== this.contract) return;
     if (data.reset) {
       this.current = data;
+      this.projected = undefined;
     } else if (this.current?.start_ms === data.start_ms) {
       apply(this.current.bids, data.bids, -1);
       apply(this.current.asks, data.asks, 1);
       this.current.timestamp_ms = data.timestamp_ms;
+      this.projected = undefined;
     }
   };
 
   view() {
     const data = this.current;
-    return data && {timestampMs:data.timestamp_ms, bids:data.bids, asks:data.asks};
+    if (!data) return undefined;
+    return this.projected ??= {timestampMs:data.timestamp_ms, bids:data.bids, asks:data.asks};
   }
 
   stream: MarketDepthStreamFactory = (query, callbacks) => {

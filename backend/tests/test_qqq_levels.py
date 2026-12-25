@@ -422,3 +422,26 @@ def test_display_counts_near_spot_by_side_without_changing_the_registered_public
     assert display["near_spot"] == {side: {"expected": 81, "used": 1} for side in "CP"}
     assert len(display["series"]) == 2
     assert value == original and "near_spot" not in value
+
+
+def test_terminal_projection_matches_detail_and_reuses_only_current_publication(monkeypatch):
+    from app.services import terminal_options as terminal
+    collector = feed.Collector()
+    collector.owner = OWNER
+    chains = data()
+    value = feed.build([DAY], chains, Quote(630, AT-1), CONTRACT, Quote(26145, AT-2), 41.5, AT,
+                       collector.intelligence)
+    collector.publish(dict(value, available=AT+1, duration=6), chains)
+    def read(detail=True, known=None, now=AT+2):
+        inputs = terminal.qqq_inputs(collector, OWNER, CONTRACT, "auto", now)
+        return terminal.terminal_qqq(*inputs, contract=CONTRACT, scope="auto", detail=detail, known=known)
+    full = read()
+    compact = read(False, full["publication"])
+    assert "series" not in compact and "overlay" not in full
+    assert compact["snapshot"] == full["snapshot"]
+    assert compact["overlay"] == [tuple(r[k] for k in ("side","price","strike","expiry","oi","exposure"))
+                                  for r in full["series"]]
+    assert not read(True, full["publication"], AT+25).get("unchanged")
+    monkeypatch.setattr(terminal, "join_series", lambda *a, **kw: pytest.fail("rebuilt detail"))
+    assert read(True, full["publication"], AT+3)["unchanged"]
+    assert read(False, compact["publication"], AT+3)["unchanged"]

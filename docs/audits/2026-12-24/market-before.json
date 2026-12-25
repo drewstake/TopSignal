@@ -1,0 +1,268 @@
+{
+  "clock": {
+    "best_rtt_ms": 35.697,
+    "host_minus_local_ms": 207.31,
+    "samples": 16,
+    "uncertainty_ms": 34.848
+  },
+  "hardware": {
+    "cpu": "AMD64 Family 25 Model 33 Stepping 0, AuthenticAMD",
+    "logical": 16,
+    "os": "Windows-11-10.0.26300-SP0",
+    "python": "3.12.10"
+  },
+  "input_sha256": "764f53f74c62bee950cfaff351bb67ceba36004dd704c4296d952be0a3f10032",
+  "runs": [
+    {
+      "browser": "151.0.7922.34",
+      "chromium_heap_mib": 9.54,
+      "desks": 1,
+      "detail_builds": 12,
+      "events": 4371,
+      "failure": false,
+      "invariants": {
+        "book": "f2d1a71a06a65bb8236d2fd0d62be11c99788ca80278d9ec02356ce39a71d25f",
+        "net_cents": 256,
+        "overlays": "373e49ff4484f1eec72c3224c180a8e81adec30b88e435a1cbe22462dd7b2c5a",
+        "recording": "4c431f08525cd1ea436b4e6bb8e9f95c47cb2c155bbafb4ebf6fe5840b86fcf5",
+        "required": "9a816e4421d825cdf8dcab28e0a790852801751398afa260344ab2751a9d853e"
+      },
+      "losses": {
+        "recording": 0,
+        "viewer": 0
+      },
+      "ms": {
+        "commit": {
+          "max": 9.4013,
+          "p50": 3.1831,
+          "p95": 3.8716,
+          "p99": 9.4013
+        },
+        "depth_sample": {
+          "max": 0.3,
+          "p50": 0.1,
+          "p95": 0.2,
+          "p99": 0.3
+        },
+        "input_lag": {
+          "max": 3.6448,
+          "p50": 0.0045,
+          "p95": 0.6773,
+          "p99": 0.9407
+        },
+        "loop_lag": {
+          "max": 2.6627,
+          "p50": 0.496,
+          "p95": 0.9073,
+          "p99": 1.5803
+        },
+        "options": {
+          "max": 2.2181,
+          "p50": 1.7001,
+          "p95": 2.2181,
+          "p99": 2.2181
+        },
+        "queue_age": {
+          "max": 1.9899,
+          "p50": 0.2526,
+          "p95": 0.8104,
+          "p99": 0.949
+        },
+        "receipt_to_paint": {
+          "max": 214.4529,
+          "p50": 106.649,
+          "p95": 201.8838,
+          "p99": 211.9204
+        },
+        "worker_drift": {
+          "max": 1.4363,
+          "p50": 0.7299,
+          "p95": 1.3528,
+          "p99": 1.4363
+        }
+      },
+      "option_bytes": 1046712,
+      "paint_clock_bound_ms": 0.05,
+      "peak_python_mib": 190.25,
+      "provider": {
+        "/api/Contract/search": 12,
+        "/api/History/retrieveBars": 13,
+        "/api/Order/searchOpen": 40,
+        "/api/Position/closeContract": 1,
+        "/api/Position/searchOpen": 41
+      },
+      "python_cpu_one_core_pct": 22.1,
+      "renders": 20,
+      "samples": 20,
+      "wire_messages": 4371
+    },
+    {
+      "browser": "151.0.7922.34",
+      "chromium_heap_mib": 9.54,
+      "desks": 2,
+      "detail_builds": 24,
+      "events": 4371,
+      "failure": false,
+      "invariants": {
+        "book": "f2d1a71a06a65bb8236d2fd0d62be11c99788ca80278d9ec02356ce39a71d25f",
+        "net_cents": 256,
+        "overlays": "0161076789de5b6090cf0f45bbaa4a8b4a392ed5bc725f27361c90285d70d9f0",
+        "recording": "4c431f08525cd1ea436b4e6bb8e9f95c47cb2c155bbafb4ebf6fe5840b86fcf5",
+        "required": "9a816e4421d825cdf8dcab28e0a790852801751398afa260344ab2751a9d853e"
+      },
+      "losses": {
+        "recording": 0,
+        "viewer": 0
+      },
+      "ms": {
+        "commit": {
+          "max": 38.9117,
+          "p50": 3.3466,
+          "p95": 7.0631,
+          "p99": 38.9117
+        },
+        "depth_sample": {
+          "max": 0.2,
+          "p50": 0.1,
+          "p95": 0.2,
+          "p99": 0.2
+        },
+        "input_lag": {
+          "max": 5.1623,
+          "p50": 0.2387,
+          "p95": 3.2597,
+          "p99": 4.0981
+        },
+        "loop_lag": {
+          "max": 7.0282,
+          "p50": 0.5188,
+          "p95": 1.0832,
+          "p99": 4.3308
+        },
+        "options": {
+          "max": 4.305,
+          "p50": 1.8055,
+          "p95": 3.8925,
+          "p99": 4.305
+        },
+        "queue_age": {
+          "max": 2.2116,
+          "p50": 0.3781,
+          "p95": 1.2787,
+          "p99": 1.7423
+        },
+        "receipt_to_paint": {
+          "max": 247.9609,
+          "p50": 118.3983,
+          "p95": 213.7429,
+          "p99": 239.441
+        },
+        "worker_drift": {
+          "max": 4.3594,
+          "p50": 0.7932,
+          "p95": 1.1942,
+          "p99": 4.3594
+        }
+      },
+      "option_bytes": 2093424,
+      "paint_clock_bound_ms": 0.05,
+      "peak_python_mib": 193.85,
+      "provider": {
+        "/api/Contract/search": 24,
+        "/api/History/retrieveBars": 25,
+        "/api/Order/searchOpen": 40,
+        "/api/Position/closeContract": 1,
+        "/api/Position/searchOpen": 41
+      },
+      "python_cpu_one_core_pct": 28.58,
+      "renders": 40,
+      "samples": 40,
+      "wire_messages": 8742
+    },
+    {
+      "browser": "151.0.7922.34",
+      "chromium_heap_mib": 9.54,
+      "desks": 2,
+      "detail_builds": 24,
+      "events": 4371,
+      "failure": true,
+      "invariants": {
+        "book": "f2d1a71a06a65bb8236d2fd0d62be11c99788ca80278d9ec02356ce39a71d25f",
+        "net_cents": 256,
+        "overlays": "0161076789de5b6090cf0f45bbaa4a8b4a392ed5bc725f27361c90285d70d9f0",
+        "recording": "4c431f08525cd1ea436b4e6bb8e9f95c47cb2c155bbafb4ebf6fe5840b86fcf5",
+        "required": "9a816e4421d825cdf8dcab28e0a790852801751398afa260344ab2751a9d853e"
+      },
+      "losses": {
+        "optional_history": 24,
+        "recording": 0,
+        "viewer": 0
+      },
+      "ms": {
+        "commit": {
+          "max": 23.4276,
+          "p50": 3.1906,
+          "p95": 4.9873,
+          "p99": 23.4276
+        },
+        "depth_sample": {
+          "max": 0.2,
+          "p50": 0.1,
+          "p95": 0.2,
+          "p99": 0.2
+        },
+        "input_lag": {
+          "max": 3.1206,
+          "p50": 0.2867,
+          "p95": 2.0207,
+          "p99": 2.6829
+        },
+        "loop_lag": {
+          "max": 5.2116,
+          "p50": 0.5323,
+          "p95": 1.0918,
+          "p99": 4.156
+        },
+        "options": {
+          "max": 4.5048,
+          "p50": 1.7138,
+          "p95": 2.8881,
+          "p99": 4.5048
+        },
+        "queue_age": {
+          "max": 2.6144,
+          "p50": 0.3933,
+          "p95": 1.2924,
+          "p99": 1.7401
+        },
+        "receipt_to_paint": {
+          "max": 257.0195,
+          "p50": 117.3922,
+          "p95": 218.2328,
+          "p99": 249.3874
+        },
+        "worker_drift": {
+          "max": 5.3175,
+          "p50": 0.7956,
+          "p95": 1.5635,
+          "p99": 5.3175
+        }
+      },
+      "option_bytes": 2093424,
+      "paint_clock_bound_ms": 0.05,
+      "peak_python_mib": 194.54,
+      "provider": {
+        "/api/Contract/search": 24,
+        "/api/History/retrieveBars": 25,
+        "/api/Order/searchOpen": 40,
+        "/api/Position/closeContract": 1,
+        "/api/Position/searchOpen": 41
+      },
+      "python_cpu_one_core_pct": 25.53,
+      "renders": 40,
+      "samples": 40,
+      "wire_messages": 8742
+    }
+  ],
+  "version": "market-path-v1"
+}

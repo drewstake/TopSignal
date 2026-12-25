@@ -272,11 +272,12 @@ export interface Depth {
   resting?: ReturnType<RestingProfile["view"]>;
 }
 export function observeDepth(store: OrderBookStore, last: Book | null): Depth {
-  const book = store.getLiquiditySnapshot(marketNow());
+  const now = marketNow();
+  const book = store.getLiquiditySnapshot(now,last);
   const meta = store.getMetaSnapshot();
   const changes = new Map<string, number>();
   let removed = 0;
-  if (book && last && book.generation === last.generation) {
+  if (book && last && book !== last && book.generation === last.generation) {
     for (const side of ["asks","bids"] as const) {
       const before = new Map(last[side]);
       for (const [p,q] of book[side]) {
@@ -287,9 +288,21 @@ export function observeDepth(store: OrderBookStore, last: Book | null): Depth {
       for (const size of before.values()) removed += size;
     }
   }
-  const status = book ? store.quality(marketNow()) : meta.connection === "connected" ? meta.hasSnapshot && meta.hasDepth ? "Stale" : "Rebuilding" :
+  const status = book ? store.quality(now, book) : meta.connection === "connected" ? meta.hasSnapshot && meta.hasDepth ? "Stale" : "Rebuilding" :
     meta.connection === "market_closed" ? "Closed" : meta.connection;
   return { book, status, changes, removed };
+}
+
+export function depthFrame(store: OrderBookStore, previous: Depth, resting?: RestingProfile): Depth {
+  const next = observeDepth(store,previous.book);
+  if (next.book) next.resting = resting?.view();
+  // Clear a one-frame delta once. Staleness and resting updates remain
+  // independent of any new price-level event.
+  if (next.book === previous.book && next.status === previous.status &&
+      next.resting === previous.resting && !previous.changes.size && !previous.removed) {
+    return previous;
+  }
+  return next;
 }
 
 export function createDesk(market: BotChartMarket, owner: string, paired = false) {
@@ -329,9 +342,7 @@ export function useMarket(desk: Desk) {
     });
     const paint = window.setInterval(() => {
       if (withTape) tape.paint();
-      const next = observeDepth(store, desk.depth.get().book);
-      if (next.book) next.resting = desk.resting.view();
-      if (next.book || desk.depth.get().status !== next.status) desk.depth.set(next);
+      desk.depth.set(depthFrame(store,desk.depth.get(),desk.resting));
     }, 200);
     const clock = window.setInterval(() => { desk.now.set(marketNow()); if (withTape) tape.updateProfile(); }, 1000);
     return () => {

@@ -139,7 +139,7 @@ function PairSide({contract, market, owner, layout, change}: {
   const desk = useMemo(() => createDesk({...market, contract_id:contract.id,
     symbol:contract.symbol_id ?? contract.name, tick_size:contract.tick_size}, owner, true), [contract,market,owner]);
   useMarket(desk);
-  useOptions(desk, "qqq", "auto");
+  useOptions(desk, "qqq", "auto", false);
   useContextFeed(desk,layout);
   useSpy(desk, layout.flags.spy);
   useLevels(desk, layout);
@@ -186,7 +186,9 @@ function Workspace({market, owner, state, update, contracts, canPair}: {
       ...(context ? {tab:"Context"} : option && s.current.tab !== "GEX" && {tab:"Options"}) }}));
   }, [desk,update]);
   useMarket(desk);
-  useOptions(desk, layout.source, layout.scope);
+  const g = grid(layout);
+  const detail = g.visible[layout.order.indexOf("Analytics")] && (tab === "Options" || tab === "GEX");
+  useOptions(desk, layout.source, layout.scope, detail);
   useContextFeed(desk,layout);
   useSpy(desk, layout.flags.spy);
   useLevels(desk,layout);
@@ -201,7 +203,6 @@ function Workspace({market, owner, state, update, contracts, canPair}: {
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
   }, [change,desk,layout.hidden,layout.max]);
-  const g = grid(layout);
   const props = {desk,layout,change,account};
   const names: Record<Panel,string> = {Chart:"Chart", "Order book":layout.flow ? "Time & Sales" : "Order book",
     "Key levels":layout.flow ? "Footprint" : "Key levels", Analytics:"Analytics"};

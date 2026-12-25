@@ -24,10 +24,10 @@ _chain_reads = BoundedSemaphore(2)
 @router.get("/terminal")
 async def terminal_chain(contract: str = Query(max_length=40), source: Literal["qqq", "nq"] = "qqq",
                          scope: str = Query("auto", pattern=r"^(auto|today|next|week|all|\d{4}-\d{2}-\d{2})$"),
-                         user: str = Depends(market_data_user_id)):
+                         user: str = Depends(market_data_user_id), detail: bool = True, known: str | None = None):
     from .services.qqq_collector import collector
     from .services.qqq_levels import CONTRACT
-    from .services.terminal_options import qqq_detail, qqq_inputs
+    from .services.terminal_options import terminal_qqq, qqq_inputs
 
     match = CONTRACT.fullmatch(contract)
     if not match:
@@ -40,8 +40,9 @@ async def terminal_chain(contract: str = Query(max_length=40), source: Literal["
             raise HTTPException(429, "Options chain reader is busy.")
         try:
             # The native model always uses the corresponding MNQ delivery as its chart basis.
-            result = qqq_detail(*inputs) if inputs else snapshot(
-                store_path(owner), "CON.F.US.MNQ." + match[1], now, scope, terminal=True)
+            result = terminal_qqq(*inputs, contract=contract, scope=scope, detail=detail, known=known) if inputs else snapshot(
+                store_path(owner), "CON.F.US.MNQ." + match[1], now, scope, terminal=True,
+                detail=detail, known=known)
             return JSONResponse(result, headers={"Cache-Control": "private, no-store"})
         except (OSError, sqlite3.Error, ValueError) as exc:
             raise HTTPException(503, "Option chain unavailable.") from exc

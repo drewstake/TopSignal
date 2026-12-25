@@ -1,5 +1,6 @@
 """Ephemeral chain drill-down. No upstream requests, recording or bot state changes."""
 from datetime import date, datetime
+from hashlib import sha256
 
 from .qqq_intelligence import Intelligence, series
 from .qqq_levels import CONTRACT, MULTIPLIER, TRADING_TZ, calculate, expirations, mapped, trading
@@ -49,9 +50,28 @@ def qqq_inputs(collector, owner, contract, scope, now):
     return view, (data, chains, prior, tuple(map(date.fromisoformat, snap["expirations"])), None)
 
 
-def qqq_detail(view, inputs):
+def terminal_qqq(view, inputs, *, contract, scope, detail, known=None):
+    """Reuse only the same delivery, filter, projection and freshness state."""
+    if not inputs:
+        return qqq_detail(view, inputs, detail=detail)
+    data, _, _, days, problem = inputs
+    now = view["server_time"]
+    remaining = expirations(days, now)["all"]
+    key = (contract, scope, detail, data["contract"], data["model"], data["available"],
+           data["valued"], days, remaining, view["scope"], view.get("dates"), view.get("status"),
+           view.get("reason"), view.get("expires"), view.get("close"), problem, trading(now))
+    revision = sha256(repr(key).encode()).hexdigest()
+    if revision == known:
+        return dict(unchanged=True, publication=revision, server_time=now)
+    result = qqq_detail(view, inputs, detail=detail)
+    if result.get("snapshot") and ("series" in result or "overlay" in result):
+        result["publication"] = revision
+    return result
+
+
+def qqq_detail(view, inputs, *, detail=True):
     """Add the series behind a summary and flag expirations that have closed."""
-    view = join_series(view, inputs)
+    view = join_series(view, inputs, detail=detail)
     snap = view["snapshot"]
     if snap:
         days = list(map(date.fromisoformat, snap["expirations"]))
@@ -61,7 +81,7 @@ def qqq_detail(view, inputs):
     return view
 
 
-def join_series(view, inputs):
+def join_series(view, inputs, *, detail=True):
     if not inputs:
         return view
     data, chains, prior, days, problem = inputs
@@ -99,6 +119,13 @@ def join_series(view, inputs):
                 near[row.side]["expected"] += 1
                 near[row.side]["used"] += int(series(row) in observation[3])
     view["near_spot"] = near
+    if not detail:
+        # The ladder still needs every neighboring price and contract identity
+        # for midpoint zones, active selections and lost-leader checks.
+        view["overlay"] = [(r.side, mapped(r.strike, data["ratio"]), r.strike, r.day.isoformat(),
+                            r.oi, r.gamma*r.oi*MULTIPLIER*data["qqq"]**2*.01)
+                           for r in observation[3].values()]
+        return view
     view["series"] = [
         dict(side=r.side, strike=r.strike, price=mapped(r.strike, data["ratio"]), expiry=r.day.isoformat(),
              oi=r.oi, volume=r.volume, iv=r.iv, source=r.source, quoted=r.quoted,
