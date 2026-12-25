@@ -319,8 +319,8 @@ export class HeatmapHistoryStore {
 }
 
 /** Time actually backed by loaded recorder tiles (each up to its own sealed edge). */
-export function loadedSpans(tiles: readonly HistoryTile[], coverage: ReadonlyArray<readonly [number, number]>): Array<[number, number]> {
-  const spans = tiles.filter(tile => tile.frames && tile.through !== null)
+export function loadedSpans(tiles: readonly HistoryTile[], coverage: ReadonlyArray<readonly [number, number]>, trades = false): Array<[number, number]> {
+  const spans = tiles.filter(tile => (trades ? tile.trades && !tile.tradesTruncated : tile.frames) && tile.through !== null)
     .map(tile => [tile.start, Math.min(tile.end, tile.through!)] as [number, number]).filter(([s, e]) => e > s)
     .sort((a, b) => a[0] - b[0]);
   const merged: Array<[number, number]> = [];
@@ -338,6 +338,21 @@ export function loadedSpans(tiles: readonly HistoryTile[], coverage: ReadonlyArr
       if (end > start) result.push([start, end]);
     }
   }
+  return result;
+}
+
+/** Subtract half-open verified spans. Keep both tails and point losses outside them. */
+export function remainingGaps(gap: HeatmapGap, spans: ReadonlyArray<readonly [number,number]>) {
+  if (gap.start === gap.end) return isCovered(spans,gap.start) ? [] : [gap];
+  const result: HeatmapGap[] = [];
+  let start = gap.start;
+  for (const [lo,hi] of spans) {
+    if (hi <= start) continue;
+    if (lo >= gap.end) break;
+    if (lo > start) result.push({...gap,start,end:lo});
+    start = Math.max(start,hi);
+  }
+  if (start < gap.end) result.push({...gap,start});
   return result;
 }
 

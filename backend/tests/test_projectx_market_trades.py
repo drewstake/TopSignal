@@ -183,3 +183,26 @@ def test_authenticated_route_releases_db_scope_before_streaming(monkeypatch):
         await response.body_iterator.aclose()
         assert await session.is_idle()
     asyncio.run(scenario())
+
+
+def test_burst_drains_in_bounded_batches_accounting_for_every_print():
+    async def scenario():
+        queue = MarketTradeQueue(maxsize=512)
+        sub = SimpleNamespace(contract_id=CONTRACT, initial_events=[], queue=queue, close=AsyncMock())
+        stream = stream_market_trades(AsyncMock(is_disconnected=AsyncMock(return_value=False)), sub, interval_seconds=0)
+        count = 62_001
+        for i in range(count):
+            queue.offer(dict(event="trade", data=dict(id=i, timestamp="2026-12-21T14:37:30+00:00")))
+            assert queue.qsize() <= 512
+        received, lost = [], 0
+        while not queue.empty():
+            data = (await anext(stream))["data"]
+            assert len(data["trades"]) <= 256
+            received.extend(t["id"] for t in data["trades"])
+            lost += data["dropped"]
+        assert lost > 0 and received == list(range(lost, count))
+        assert len(received) + lost == count
+        await stream.aclose()
+        sub.close.assert_awaited_once()
+
+    asyncio.run(scenario())

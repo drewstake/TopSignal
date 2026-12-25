@@ -105,7 +105,9 @@ async def stream_market_trades(request, subscription, *, interval_seconds: float
             if first["event"] == "state":
                 yield first
                 continue
-            await asyncio.sleep(interval_seconds)
+            # A full batch is already ready under burst load. Yield to other
+            # subscribers without imposing another 100 ms on a full queue.
+            await asyncio.sleep(0 if subscription.queue.qsize() >= 255 else interval_seconds)
             pending = [first]
             for _ in range(min(255, subscription.queue.qsize())):
                 pending.append(subscription.queue.get_nowait())

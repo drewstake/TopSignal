@@ -43,8 +43,8 @@ export class HeatmapTradeBuffer {
     const last = this.gaps.at(-1);
     if (last && last.end === null) last.end = Math.max(last.start, at);
   }
-  private loss(at: number, reason: string) {
-    this.gaps.push({ start: at, end: at, reason });
+  private loss(at: number, reason: string, end = at) {
+    this.gaps.push({ start: at, end, reason });
     if (this.gaps.length > MAX_FEED_GAPS) this.gaps.shift();
   }
 
@@ -53,7 +53,11 @@ export class HeatmapTradeBuffer {
         !this.tickSize || !Number.isFinite(this.tickSize) || this.tickSize <= 0) return;
     this.prune(now);
     this.resume(now);
-    if (batch.dropped > 0) this.loss(now, `${batch.dropped} print${batch.dropped === 1 ? "" : "s"} dropped by the server queue`);
+    if (batch.dropped > 0 || batch.gap_from_ms !== undefined) {
+      const reason = batch.dropped ? `${batch.dropped} print${batch.dropped === 1 ? "" : "s"} dropped by the server queue`
+        : "Trade coverage interrupted";
+      this.loss(batch.gap_from_ms ?? now, reason, batch.gap_to_ms ?? now);
+    }
     for (const trade of batch.trades) {
       const time = Date.parse(trade.timestamp), tick = trade.price / this.tickSize;
       if (!Number.isFinite(time) || time < now - HEATMAP_HISTORY_MS || time > now + 1000 ||

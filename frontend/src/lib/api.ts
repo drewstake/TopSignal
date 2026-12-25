@@ -2220,8 +2220,8 @@ function parseMarketDepthState(value: unknown): ProjectXMarketDepthState | null 
 
 function depthQuality(candidate: Record<string, unknown>) {
   return {
-    bbo_observed_at: parseOptionalTimestamp(candidate.bbo_observed_at),
-    ordering_ambiguous: candidate.ordering_ambiguous === true || undefined,
+    ...(candidate.bbo_observed_at !== undefined && { bbo_observed_at: parseOptionalTimestamp(candidate.bbo_observed_at) }),
+    ...(candidate.ordering_ambiguous === true && { ordering_ambiguous: true }),
   };
 }
 

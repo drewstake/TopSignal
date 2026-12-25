@@ -164,6 +164,8 @@ export function FootprintPanel({ contract, intervalMs, label, active, streamsEna
           {book.partial(candle) && <span className="fp-partial" title={candle.limited ? "Price level limit reached."
             : "Collection began after the candle opened, was interrupted, or missed prints."}>Partial</span>}
         </div>
+        <div className="fp-caption">Observed Δ {candle.buy-candle.sell-candle.unknown} to {candle.buy-candle.sell+candle.unknown}
+          {book.partial(candle) && <span className="fp-partial">Missing prints · unbounded</span>}</div>
         <CandleDetail key={candle.start} candle={candle} />
       </div>
     </div> : <div className="fp-empty">{marketOpen ? `Waiting for the first ${symbol} trade.` : `Footprint collection resumes when ${symbol} reopens.`}</div>}

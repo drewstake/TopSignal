@@ -9,7 +9,7 @@ import { streamProjectXMarketTrades } from "../../lib/api";
 import { HeatmapTradeBuffer, type TradeBubbleView } from "./heatmapTrades";
 import { useStreamVisibility } from "./useStreamVisibility";
 import { ServerClock } from "./heatmapClock";
-import { HeatmapHistoryStore, INT32_NONE, isCovered, loadedSpans, sessionStartMs, TIER_MS, type HeatmapGap, type HistoryFetcher,
+import { HeatmapHistoryStore, INT32_NONE, remainingGaps, loadedSpans, sessionStartMs, TIER_MS, type HeatmapGap, type HistoryFetcher,
   type HistoryStatus } from "./heatmapHistory";
 import { chooseTier, clampTime, defaultViewport, fitPrice, followPrice, formatSpan, niceSaturation, panPrice, panTime, PRICE_RANGES,
   recenter, TIME_SPANS, viewEnd, zoomPrice, zoomTime, type HeatmapViewport } from "./heatmapViewport";
@@ -289,6 +289,7 @@ function HeatmapDisplay({ store, contractId, symbol, tickSize, demoMode = false,
   }, [expanded]);
 
   const historyShown = useMemo(() => loadedSpans(tiles, meta?.coverage ?? []), [tiles, meta?.coverage]);
+  const repaired = useMemo(() => loadedSpans(tiles, meta?.coverage ?? [], true), [tiles, meta?.coverage]);
   const lowTick = (viewport.centerTick ?? midTick ?? 0) - viewport.rangeTicks / 2;
   const highTick = lowTick + viewport.rangeTicks;
   const ready = Boolean(tickSize && (viewport.centerTick !== null || midTick !== null));
@@ -546,11 +547,12 @@ function HeatmapDisplay({ store, contractId, symbol, tickSize, demoMode = false,
       for (const gap of meta.gaps) if (gap.end - gap.start >= 5_000) items.push({ ...gap, source: "Depth" });
     }
     for (const gap of trades.gaps) {
-      const gapEnd = gap.end ?? now;
-      if (!meta || !isCovered(meta.coverage, gap.start)) items.push({ start: gap.start, end: gapEnd, reason: gap.reason, source: "Live trades" });
+      for (const rest of remainingGaps({...gap,end:gap.end ?? now},repaired)) {
+        items.push({...rest, source: "Live trades"});
+      }
     }
     return items.sort((a, b) => b.start - a.start);
-  }, [meta, trades.gaps, now]);
+  }, [meta, trades.gaps, now, repaired]);
   const shortGaps = (meta?.gaps.filter(gap => gap.end - gap.start < 5_000).length ?? 0);
   const legendTicks = [0, saturation / 2, saturation].map(value => ({ value, left: heatPosition(value, saturation) * 100 }));
   const truncated = tiles.some(tile => tile.tradesTruncated);
@@ -687,7 +689,7 @@ function HeatmapHelp({ id }: { id: string }) {
   return <div id={id} className="lh-help" role="tabpanel">
     <h3>Reading the map</h3>
     <ul>
-      <li><b>Heat</b> is resting limit-order size at each price (nearest 80 observed levels per side). Color is linear in contracts up to the saturation threshold shown in the legend; larger sizes share the top color. Zoomed out, a cell is the mean of the observed 500 ms samples in its 5 s or 60 s bucket.</li>
+      <li><b>Heat</b> shows the nearest 80 observed levels per side. In 5 s and 60 s history, color weights the mean size while present by the fraction of valid 500 ms samples showing that price. Missing samples are excluded. The tooltip shows the unweighted mean and sample counts. Overlapping cells use peak intensity.</li>
       <li><b>Lines</b> are best bid (green) and best ask (pink). <b>Bubbles</b> are executed prints grouped by price and provider-reported side (250 ms, or the bucket when zoomed out); area grows with volume. The side label is ProjectX&apos;s, not a verified exchange aggressor flag.</li>
       <li><b>Blank</b> means not observed — never zero. <b>Amber</b> bands are interrupted depth (disconnect, reset, stale or crossed book). <b>Hatched gray</b> means nothing was recorded; <b>hatched blue</b> at the right edge is recorder data not yet sealed (about once a minute).</li>
     </ul>

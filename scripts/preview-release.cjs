@@ -285,6 +285,14 @@ async function preview() {
     const legend = page.getByText("Faded depth · Cached", {exact:true});
     await legend.waitFor();
     assert.match(await page.locator(".tm-depth-key").first().innerText(), /Faded depth · Cached\s+up to \d+[ms]$/);
+    for (const name of ["Footprint","Order Flow","Heatmap"]) {
+      await page.getByRole("tab", {name,exact:true}).click();
+      if (name === "Footprint") await page.getByText(/Observed Δ/).first().waitFor();
+      if (name === "Order Flow") await page.getByText(/Observed delta range/).first().waitFor();
+      await page.waitForTimeout(600);
+      await capture(name.toLowerCase().replace(" ","-"));
+    }
+    await page.getByRole("tab", {name:"Options",exact:true}).click();
     if (!bars.length) {
       // On the deterministic MNQ fixture the lower quarter is beyond bid 100.
       const plot = await page.locator(".bot-chart-canvas canvas").evaluateAll(nodes => {

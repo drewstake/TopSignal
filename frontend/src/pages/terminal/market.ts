@@ -95,7 +95,7 @@ export function flowStats(rows: Print[], now: number, minutes: number) {
   }
   let delta = 0;
   for (const point of points) point.cvd = delta += point.buy-point.sell;
-  return { points, buy, sell, unknown, delta };
+  return { points, buy, sell, unknown, delta, lower:delta-unknown, upper:delta+unknown };
 }
 
 export class TradeTape {
@@ -103,6 +103,10 @@ export class TradeTape {
   private ids = new Set<string>();
   private bins = new Map<number, Bin>();
   private state: ProjectXMarketDepthState | null = null;
+  private gaps: [number,number][] = [];
+  private pausedAt: number | null = null;
+  private evictedThrough = -Infinity;
+  private lastEvidence = Date.now();
   private pending = false;
   private profileChanged = false;
   private start = sessionStartMs(Date.now());
@@ -125,21 +129,41 @@ export class TradeTape {
   };
   footprint = (contract: string, callbacks: MarketTradesStreamCallbacks) => {
     if (contract !== this.contract) return () => {};
-    // A newly opened footprint starts with the retained prints. If a gap occurred,
-    // conservatively label the replayed range partial instead of guessing coverage.
-    if (this.rows.length) {
-      const start = Math.max(this.since, this.rows[0].at);
-      callbacks.onState({contract_id:contract, state:"connected", observed_at_ms:start});
-      for (let i=0; i<this.rows.length; i+=256) {
-        callbacks.onTrades({contract_id:contract, trades:this.rows.slice(i,i+256), dropped:0,
-          ...(!i && (this.interrupted || this.dropped) ? {gap_from_ms:start,gap_to_ms:Date.now()} : {})});
-      }
+    // No event-loop turn between the boundary, retained evidence and live subscription.
+    const start = Math.max(this.since, this.evictedThrough+1);
+    callbacks.onTrades({contract_id:contract,trades:[],dropped:0,replay_start_ms:start});
+    for (const [from,to] of this.gaps) {
+      callbacks.onTrades({contract_id:contract,trades:[],dropped:0,gap_from_ms:from,gap_to_ms:to});
+    }
+    for (let i=0; i<this.rows.length; i+=256) {
+      callbacks.onTrades({contract_id:contract,trades:this.rows.slice(i,i+256),dropped:0});
     }
     return this.subscribe(contract,callbacks);
   };
+  private gap(from: number, to: number) {
+    this.interrupted = true;
+    this.gaps.push([Math.min(from,to),Math.max(from,to)]);
+    if (this.gaps.length > 128) {
+      const [lo,hi] = this.gaps.shift()!;
+      this.gaps[0] = [Math.min(lo,this.gaps[0][0]),Math.max(hi,this.gaps[0][1])];
+    }
+  }
+  missing(start:number, end:number) {
+    return start < this.since || start <= this.evictedThrough || (this.pausedAt !== null && this.pausedAt <= end)
+      || this.gaps.some(([lo,hi]) => lo <= end && hi >= start);
+  }
   status = (state: ProjectXMarketDepthState) => {
     if (state.contract_id !== this.contract) return;
-    if (state.state !== "connected" && this.state?.state === "connected") this.interrupted = true;
+    const at = state.observed_at_ms ?? Date.now();
+    if (state.state !== "connected" && this.state?.state === "connected") {
+      this.pausedAt = state.observed_at_ms ?? Math.min(this.lastEvidence,at);
+      this.interrupted = true;
+    } else if (state.state === "connected") {
+      if (this.pausedAt !== null) this.gap(this.pausedAt, Math.max(this.pausedAt,at-1));
+      else if (!this.state || this.state.state !== "connected") this.since = Math.max(this.since, at);
+      this.pausedAt = null;
+      this.lastEvidence = at;
+    }
     this.state = state;
     this.pending = true;
     this.listeners.forEach(listener => listener.onState(state));
@@ -155,6 +179,10 @@ export class TradeTape {
     this.rows = [];
     this.ids.clear();
     this.dropped = 0;
+    this.gaps = [];
+    this.evictedThrough = -Infinity;
+    this.pausedAt = this.connection === "connected" ? null : now;
+    this.lastEvidence = now;
     this.interrupted = this.limited = false;
     this.since = now;
     this.pending = this.profileChanged = true;
@@ -164,13 +192,21 @@ export class TradeTape {
     const now = Date.now();
     this.roll(now);
     this.dropped += batch.dropped;
-    if (batch.gap_from_ms != null) this.interrupted = true;
+    let from = batch.gap_from_ms, to = batch.gap_to_ms;
+    if (batch.dropped && (from == null || to == null)) {
+      from = this.lastEvidence;
+      to = now;
+    }
     const accepted: MarketTradePrint[] = [];
     let dropped = batch.dropped;
     for (const trade of batch.trades) {
       if (this.ids.has(trade.id)) continue;
       const at = Date.parse(trade.timestamp);
-      if (at < this.start || at > now + 5000 || !Number.isInteger(trade.price*4) || !Number.isSafeInteger(trade.volume)) {
+      if (!Number.isFinite(at) || at < this.start || at > now + 5000 || !Number.isSafeInteger(trade.price*4)
+          || trade.price <= 0 || !Number.isSafeInteger(trade.volume) || trade.volume <= 0) {
+        const lostAt = Number.isFinite(at) && at >= this.start && at <= now+5000 ? at : now;
+        from = Math.min(from ?? lostAt,lostAt);
+        to = Math.max(to ?? lostAt,lostAt);
         this.dropped++;
         dropped++;
         continue;
@@ -187,10 +223,15 @@ export class TradeTape {
       this.profileChanged = true;
     }
     if (this.rows.length > 62000) {
-      for (const r of this.rows.splice(0, this.rows.length-60000)) this.ids.delete(r.id);
+      for (const r of this.rows.splice(0, this.rows.length-60000)) {
+        this.ids.delete(r.id);
+        this.evictedThrough = Math.max(r.at,this.evictedThrough);
+      }
     }
+    if (from !== undefined && to !== undefined) this.gap(from,to);
+    this.lastEvidence = now;
     this.pending = true;
-    this.listeners.forEach(listener => listener.onTrades({ ...batch, trades: accepted, dropped }));
+    this.listeners.forEach(listener => listener.onTrades({ ...batch, trades: accepted, dropped, gap_from_ms:from, gap_to_ms:to }));
   };
   paint = () => {
     this.roll(Date.now());

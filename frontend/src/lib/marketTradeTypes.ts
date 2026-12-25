@@ -12,6 +12,8 @@ export interface MarketTradeBatch {
   dropped: number;
   gap_from_ms?: number;
   gap_to_ms?: number;
+  /** Local tape boundary only. Never populated from a network batch. */
+  replay_start_ms?: number;
 }
 
 export function parseMarketTradeBatch(value: unknown): MarketTradeBatch | null {

@@ -57,8 +57,8 @@ function Flow(props: Props) {
   const [recorded,set] = useState(false);
   const now = useRead(desk.now);
   const {tape} = desk;
-  const {points,buy,sell,unknown,delta} = flowStats(tape.rows, now, layout.minutes);
-  const partial = now-layout.minutes*60000 < Math.max(tape.since,tape.rows[0]?.at ?? now);
+  const {points,buy,sell,unknown,delta,lower,upper} = flowStats(tape.rows, now, layout.minutes);
+  const partial = tape.missing(now-layout.minutes*60000, now) || tape.connection !== "connected";
   const peak = Math.max(1,...points.map(r => Math.max(r.buy,r.sell)));
   const amplitude = Math.max(1,...points.map(r => Math.abs(r.cvd)));
   return <div className="tm-column">
@@ -82,7 +82,9 @@ function Flow(props: Props) {
           <polyline points={points.map((p,i) => (i*10+4)+","+(75-p.cvd*70/amplitude)).join(" ")} stroke="currentColor"
             strokeWidth="2" vectorEffect="non-scaling-stroke" fill="none"/>
         </svg> : <div className="tm-empty">No classified trades in window</div>}
-        <p>ProjectX sides estimate aggression. Bars show {layout.minutes}s volume · line shows CVD (±{count(amplitude)}).</p>
+        <p>Observed delta range {count(lower)} to {count(upper)} including unknown sides.
+          {partial && <strong className="tm-warn"> Missing prints · total delta unbounded.</strong>}
+          {" "}Bars show {layout.minutes}s volume · line shows CVD (±{count(amplitude)}).</p>
       </div><Tape {...props} large/></div>}
   </div>;
 }

@@ -14,12 +14,13 @@ type Select = (line: QqqLine) => void;
 
 function CacheLegend({desk}: {desk: Desk}) {
   const {resting, status} = useRead(desk.depth);
+  const now = useRead(desk.now);
   let oldest = Infinity;
   if (resting) for (const side of [resting.bids, resting.asks]) {
     for (const [, , stamp, live] of side) if (!live) oldest = Math.min(oldest, stamp);
   }
   if (!Number.isFinite(oldest)) return null;
-  const age = Math.max(0, Math.ceil((Date.now()-oldest)/1000));
+  const age = Math.max(0, Math.ceil((now-oldest)/1000));
   return <span className="tm-depth-key" title={"Oldest cached observation " + new Date(oldest).toISOString()}>
     {status} · <span>Faded depth · Cached</span> up to {age >= 120 ? Math.ceil(age/60)+"m" : age+"s"}
   </span>;

@@ -78,6 +78,18 @@ export class FootprintBook {
 
   add(batch: MarketTradeBatch, receivedAt: number) {
     if (batch.contract_id !== this.contract) return;
+    if (batch.replay_start_ms !== undefined) {
+      // Synchronous replacement from one retained snapshot. The rolling
+      // delivery-ID cache is only for adjacent stream retransmissions.
+      this.candles.clear();
+      this.ids.clear();
+      this.gaps = [];
+      this.evictedThrough = -Infinity;
+      this.interruptedAt = null;
+      this.startedAt = this.lastEvidence = batch.replay_start_ms;
+      this.state = "connected";
+      this.levelRevision++;
+    }
     const previousEvidence = this.lastEvidence ?? receivedAt;
     if (this.state !== "connected" && batch.trades.length) this.setState("connected", receivedAt);
     this.lastEvidence = receivedAt;

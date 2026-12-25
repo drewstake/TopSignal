@@ -93,7 +93,12 @@ export function heatmapLayout(width: number, height: number, profile: boolean, w
 export const liveVisible = (input: Pick<HeatmapRenderInput, "coverage" | "historyShown">, time: number) =>
   !isCovered(input.historyShown ?? input.coverage, time);
 
-interface Column { start: number; span: number; ticks: ArrayLike<number>; qty: ArrayLike<number>; from: number; count: number }
+interface Column { start: number; span: number; ticks: ArrayLike<number>; qty: ArrayLike<number>; from: number; count: number;
+  seen?: Uint16Array | null; valid?: number }
+
+export function occupancySize(mean: number, seen: number | undefined, valid: number | undefined) {
+  return seen === undefined || valid === undefined ? mean : valid > 0 ? mean * Math.min(seen,valid) / valid : -1;
+}
 
 /** Iterate every visible depth column (history frames/buckets, then uncovered live frames). */
 export function visibleColumns(input: HeatmapRenderInput, visit: (column: Column) => void) {
@@ -103,7 +108,8 @@ export function visibleColumns(input: HeatmapRenderInput, visit: (column: Column
     for (let i = 0; i < f.time.length; i++) {
       const t = f.time[i];
       if (t + f.span < input.start || t > input.end || !f.levelCount[i]) continue;
-      visit({ start: t, span: f.span, ticks: f.tick, qty: f.qty, from: f.levelStart[i], count: f.levelCount[i] });
+      if (f.valid[i]) visit({ start: t, span: f.span, ticks: f.tick, qty: f.qty, from: f.levelStart[i],
+        count: f.levelCount[i], seen: f.seen, valid: f.valid[i] });
     }
   }
   for (const frame of input.live) {
@@ -133,7 +139,7 @@ export function buildHeatGrid(input: HeatmapRenderInput, width: number, height: 
     for (let k = column.from; k < column.from + column.count; k++) {
       const tick = column.ticks[k];
       if (tick + 0.5 < input.lowTick || tick - 0.5 > input.highTick) continue;
-      const q = column.qty[k];
+      const q = occupancySize(column.qty[k],column.seen?.[k],column.valid);
       let y0 = Math.floor((input.highTick - tick - 0.5) * yScale);
       let y1 = Math.floor((input.highTick - tick + 0.5) * yScale);
       if (y1 <= y0) y1 = y0 + 1;
