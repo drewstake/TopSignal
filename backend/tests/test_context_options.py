@@ -284,6 +284,64 @@ def test_matched_changes_spx_reaction_and_vix_option_only_context():
     assert value["NDX"]["net_change"] == pytest.approx(90*.001*100*26500**2*.01)
 
 
+def test_rotating_expiries_cannot_flip_the_matched_ndx_change():
+    model = ContextOptions()
+    for i, extra, dominant in [(0, "261223", "C"), (60, "261224", "P")]:
+        at = AT+i
+        rolling = chain(at=at, expiry=extra)
+        for row in rolling:
+            if row["symbol"][-9] == dominant:
+                row["open_interest"] = 500
+        model.snapshots("NDX", chain(at=at)+rolling, at)
+        current = view(model, at, spots={"NDX": Quote(26500, at)})["NDX"]
+        if i == 0:
+            assert current["net"] > 0 and "matched" not in current
+    assert current["net"] < 0
+    matched = current["matched"]
+    assert matched["expirations"] == [str(DAY)] and matched["contracts"] == 10
+    assert matched["net"] == pytest.approx(0, abs=1e-6)
+    assert matched["change"] == current["net_change"] == 0
+    assert current["migration"] == dict(C=0, P=0)
+    # No common expiration, even at identical strike prices.
+    model.snapshots("NDX", chain(at=AT+120, expiry="261228"), AT+120)
+    unpaired = view(model, AT+120, spots={"NDX": Quote(26500, AT+120)})["NDX"]
+    assert "matched" not in unpaired and unpaired["net_change"] is None
+
+
+def test_snapshot_jump_is_an_estimate_and_cannot_create_individual_prints():
+    from app.services.qqq_intelligence import flow, series
+    model = ContextOptions()
+    code = "QQQ261222C00600000"
+    before = Option("C", DAY, 600, 200, .02, .2, AT, bid=1.8, ask=2, bid_at=AT, ask_at=AT,
+                    source="webull", volume=100, traded=AT-1)
+    after = replace(before, volume=200, last=2, traded=AT+1, quoted=AT+1)
+    estimate = flow([after], {series(before): before}, 600, AT+1, AT)
+    assert estimate["buys"] == 100 and estimate["premium"] == 20_000
+    model.snapshots("QQQ", {code: before}, AT)
+    model.snapshots("QQQ", {code: after}, AT+1)
+    assert view(model, AT+1)["QQQ"]["flow"] is None
+    ticks = [dict(time=int((AT+.5)*1000), price=1.8, volume=90),
+             dict(time=int((AT+1)*1000), price=2, volume=10)]
+    assert len(model.prints(code, ticks, AT+1.5)) == 2
+    observed = view(model, AT+1.5)["QQQ"]["flow"]
+    assert observed["contracts"] == 100 and observed["calls"] == 18_200
+    assert observed["sell"] == 16_200 and observed["buy"] == 2_000
+
+
+def test_shifted_wall_placebos_can_also_overlap_and_react():
+    from app.services.context_options import _project
+    from app.services.wall_reaction import reaction
+    levels = {"QQQ": [26000, 26040]}
+    assert [_project(25900+shift, 100, levels)["overlap"] for shift in (0, 20, 40)] == [["QQQ"], [], ["QQQ"]]
+    # Same path, no predictive assumption. Both the original and a displaced
+    # wall meet the touch/return rule, even in opposite directions.
+    path = [600.30, 599.90, 600.30, 599.90]
+    for shift in (0, .20):
+        samples = [(AT+i, AT+i, p, [("C", 600+shift)], "test") for i, p in enumerate(path)]
+        for direction, offset in ((1, 2), (-1, 3)):
+            assert reaction(samples[:offset+1], AT+offset, direction)["strike"] == 600+shift
+
+
 def test_trade_direction_multiplicity_and_potential_spread_legs():
     model = ContextOptions()
     raw = chain("SPY", AT, 600, 1)

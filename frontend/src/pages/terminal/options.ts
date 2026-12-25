@@ -38,6 +38,17 @@ export const filters: Record<string, string> = {
 };
 export const wallColor = { C: "#ff727e", P: "#37d9a0" };
 
+/** Only the expiration dates are comparable. Retain each model's own marks and units. */
+export function compareExpiries(view:OptionView, peer:OptionView) {
+  const usable = (v:OptionView) => !v.qqq?.expired &&
+    ["Live","Daily snapshot","Intraday estimate"].includes(v.status) && v.series.length;
+  if (!usable(view) || !usable(peer) || !view.target || view.target !== peer.target || view.source === peer.source) return null;
+  const dates = new Set(view.series.map(r=>r.expiry)), others = new Set(peer.series.map(r=>r.expiry));
+  const shared = new Set([...dates].filter(day=>others.has(day)).sort());
+  const net = view.series.reduce((sum,r)=>shared.has(r.expiry) ? sum+(r.side==="C"?r.exposure:-r.exposure) : sum,0);
+  return {dates:[...shared],matches:shared.size===dates.size && shared.size===others.size,net:shared.size ? net : null};
+}
+
 export function groupStrikes(series: Series[]) {
   const groups = new Map<number, Strike>();
   for (const r of series) {

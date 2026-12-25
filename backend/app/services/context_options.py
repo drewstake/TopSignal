@@ -280,7 +280,7 @@ def _positions(symbol, current, prior, today, basis, comparisons):
             strike = flip_level(_flip_inputs(valid, current.at), spot.price, current.at, gross, net)
             if strike is not None and min(signed) <= strike <= max(signed):
                 info["flip"] = _project(strike, basis, comparisons)
-    if prior:
+    if prior and (symbol != "NDX" or current.contract == prior.contract):
         keys = sorted(valid.keys() & _eligible(prior.rows).keys())
         latest, previous = (_rank({k: sample.rows[k] for k in keys}) for sample in (current, prior))
         if latest and previous:
@@ -288,6 +288,15 @@ def _positions(symbol, current, prior, today, basis, comparisons):
                                  for s in "CP"}
             now_g, old_g = (sum(g["C"].values())-sum(g["P"].values()) for g in (latest, previous))
             info["gamma_oi_change"] = now_g-old_g
+            if symbol == "NDX":
+                # Keep the rotating sample intact. Revalue the intersection at
+                # one common spot so composition and a new scale cannot move it.
+                info["matched"] = dict(
+                    version=1, contracts=len(keys), prior_at=prior.at,
+                    expirations=sorted({valid[k].day.isoformat() for k in keys}),
+                    gamma_oi=now_g, previous_gamma_oi=old_g,
+                    net=now_g*scale if scale else None,
+                    change=(now_g-old_g)*scale if scale else None)
             if scale and prior.spot and current.source == prior.source:
                 info["net_change"] = now_g*scale-old_g*prior.spot.price**2*.01
     return info

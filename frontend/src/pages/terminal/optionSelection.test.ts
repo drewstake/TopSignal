@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import {expect, it} from "vitest";
 import {createDesk} from "./market";
-import {groupStrikes,publishOptions,resolveOptionSelection,strikeLine,type OptionView,type Series} from "./options";
+import {compareExpiries,groupStrikes,publishOptions,resolveOptionSelection,strikeLine,type OptionView,type Series} from "./options";
 import type { Feed } from "../bot/qqqOverlay";
 
 const delivery = "CON.F.US.MNQ.H27";
@@ -34,6 +34,18 @@ it("re-resolves a non-wall strike on the latest publication and retires it perma
     publishOptions(desk,publication(110));
     expect(desk.selection.get()).toBeNull();
   }
+});
+
+it("compares only common expiry dates and keeps a broader native total out of the shared net",()=>{
+  const q = {...publication(),target:delivery};
+  const native:OptionView = {...q,source:"nq",qqq:undefined,status:"Daily snapshot"};
+  const later:Series = {...q.series[0],expiry:"2026-12-28",side:"P",exposure:1000};
+  expect(compareExpiries(q,native)).toMatchObject({matches:true,net:100});
+  native.series=[...q.series,later];
+  expect(compareExpiries(native,q)).toEqual({dates:["2026-12-21"],matches:false,net:100});
+  expect(compareExpiries(q,{...native,series:[later]})?.net).toBeNull();
+  expect(compareExpiries(q,{...native,status:"Stale"})).toBeNull();
+  expect(compareExpiries(q,{...native,target:"CON.F.US.MNQ.M27"})).toBeNull();
 });
 
 it("withholds a lost leading call, thin coverage and drift beyond the two-point recovery",()=>{

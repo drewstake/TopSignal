@@ -110,11 +110,11 @@ function SpyToggle({desk, enabled, toggle}: {desk: Desk; enabled: boolean; toggl
   const reclaim = signal?.direction === "reclaim";
   const side = signal?.side === "both" ? "Call + put" : signal?.side === "C" ? "Call" : "Put";
   const text = signal ? side+" $"+signal.strike+(reclaim ? " reclaimed" : " rejected")
-    : status === "Live" ? "No confirmation" : status;
-  return <button aria-label={desk.mes ? "SPY walls" : "SPY confirmation"} aria-pressed={enabled} onClick={toggle}
+    : status === "Live" ? "No recent reaction" : status;
+  return <button aria-label={desk.mes ? "SPY walls" : "SPY observations"} aria-pressed={enabled} onClick={toggle}
     title={desk.mes ? "SPY 0DTE walls · estimated MES prices" :
-      "Latest SPY 0DTE reaction in the last 10 seconds · 5¢ return after touching the wall · display only"}>
-    SPY{!desk.mes && enabled && <span className={signal ? reclaim ? "tm-up" : "tm-down" : ""}> · {text}</span>}
+      "Uncalibrated · "+text+" · SPY 0DTE · 5¢ return after a touch in the last 10 seconds"}>
+    SPY{!desk.mes && enabled && <span> · {status}</span>}
   </button>;
 }
 

@@ -43,8 +43,14 @@ def view(owner, contract, now):
     current = frame["contract"]
     if not current or CONTRACT.fullmatch(current)[1] != CONTRACT.fullmatch(contract)[1]:
         return dict(empty, health=health)
-    return dict(status="active", server_time=now, contract=contract, at=sampled,
-                health=health, options=frame["options"], participation=frame["participation"])
+    result = dict(status="active", server_time=now, contract=contract, at=sampled,
+                  health=health, options=frame["options"], participation=frame["participation"])
+    # A cash observation is independent of the option-IV comparison. In
+    # particular it must never scale VIX gamma across distinct expirations.
+    cash = frame.get("index_cash", {}).get("VIX")
+    if cash and 0 < cash["at"] <= sampled and now-cash["at"] < 4:
+        result["vix_cash"] = dict(at=cash["at"], price=cash["price"])
+    return result
 
 
 class Archive:

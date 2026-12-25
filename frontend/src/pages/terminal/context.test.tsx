@@ -31,15 +31,18 @@ beforeEach(() => { vi.useFakeTimers().setSystemTime(now*1000); });
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.useRealTimers(); localStorage.clear(); });
 
 describe("Terminal market context",() => {
-  it("requires exact delivery and live, unexpired basis and marks parity and overlaps explicitly",() => {
+  it("requires exact delivery and a live basis, with overlap confined to optional hover detail",() => {
     const read = (data:ContextFeed,contract=id) => contextView(data,contract,now,true);
     const view = read(feed);
     expect(view.lines.map(l => l.price)).toEqual([26037,26042,26047]);
-    expect(view.lines[0].label).toBe("NDX est. Put ◆");
+    expect(view.lines[0].label).toBe("NDX est. Put");
     expect(view.lines[0].source).toBe("Webull options");
     expect(view.lines[0].detail.join(" ")).toContain("parity estimate");
     expect(view.lines[0].detail.join(" ")).toContain("Within 5 pts of NQ");
-    expect(contextView(feed,id,now,false).lines[0].label).toBe("NDX est. Put");
+    const plain = contextView(feed,id,now,false).lines[0];
+    expect(plain.label).toBe("NDX est. Put");
+    expect(plain.color).toBe(view.lines[0].color);
+    expect(plain.detail.join(" ")).not.toContain("Within 5 pts");
     expect(view.options?.VIX?.iv).toBeUndefined();
     expect(view.options?.comparison?.vix).toBeNull();
     expect(view.options?.comparison?.spx).toBe("diverges");
@@ -61,7 +64,7 @@ describe("Terminal market context",() => {
       expirations:[{day:"2026-12-16",dte:0,calls:380,puts:590,net:40000,gamma_oi:370}]};
     const read = () => contextView({...feed,options:{...feed.options,NDX:cash,SPX:cash}},id,now,true);
     const view = read();
-    expect(view.lines[0]).toMatchObject({source:"Public + Webull options",label:"NDX Put ◆"});
+    expect(view.lines[0]).toMatchObject({source:"Public + Webull options",label:"NDX Put"});
     expect(view.lines[0].detail.join(" ")).toContain("Public NDX cash paired with MNQ · 10:00:57 ET");
     expect(view.expires).toBe(now+1);
     const single = (webull:number) => contextView({...feed,options:{NDX:{...cash,sources:{public:118-webull,webull}}}},id,now,true);
@@ -86,6 +89,31 @@ describe("Terminal market context",() => {
     vi.advanceTimersByTime(2000);
     expect(read().lines.map(l => l.price)).toEqual([26047]);
     expect(read().options?.NDX?.walls?.[0]).toMatchObject({price:null,exposure:null});
+  });
+
+  it("separates cash, option IV, matched NDX changes and incomplete equity samples",() => {
+    const desk = makeDesk();
+    const data:ContextFeed = {...feed, vix_cash:{at:now-3,price:17.25},
+      participation:{...feed.participation!,event:{...feed.participation!.event!,observed:6,divergent:null}},
+      options:{...feed.options,VIX:{...ndx,iv:.61,iv_change:null},NDX:{...ndx,spot_at:now-3,
+        net:1_754_000_000,matched:{version:1,contracts:10,prior_at:now-60,expirations:["2026-12-16"],
+          net:50000,change:0,gamma_oi:1,previous_gamma_oi:1}}}};
+    const current = () => contextView(data,id,now,true);
+    desk.context.set(current());
+    expect(current().options?.comparison?.vix).toBeNull();
+    const {container,getByRole} = render(<ContextPanel desk={desk} layout={layout} change={vi.fn()}/>);
+    expect(container.textContent).toContain("Cash VIX 17.25");
+    expect(container.textContent).toContain("Option IV 61.0%");
+    expect(container.textContent).toContain("Unavailable · 6/8 valid");
+    expect(container.textContent).not.toMatch(/◆|confirms|Breadth divergence/);
+    fireEvent.click(getByRole("button",{name:"Positioning"}));
+    expect(container.textContent).toContain("10 matched");
+    expect(container.textContent).toContain("Modeled GEX");
+    expect(container.textContent).not.toContain("1.75B");
+    vi.advanceTimersByTime(1001);
+    expect(current().vixCash).toBeUndefined();
+    expect(current().options?.VIX?.iv).toBe(.61);
+    expect(current().options?.NDX?.matched?.net).toBeNull();
   });
 
   it("shows only native VIX gamma by expiry and keeps Webull prints distinct",() => {

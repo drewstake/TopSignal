@@ -59,9 +59,10 @@ export function OptionsIntelligence({data, feed, now}: {data: QqqSnapshot; feed:
       </div>
     </div>
     {flow && <details>
-      <summary className="cursor-pointer text-app-text">Estimated flow {flow.seconds == null ? "· awaiting next sample" : "· "+flow.seconds+"s"}
-        {" "}· {compact(flow.contracts)} contracts · {money(flow.premium)} premium · {flow.unusual} unusual series</summary>
-      <p className="my-1">Buy / sell {compact(flow.buys)} / {compact(flow.sells)} · Priced {compact(flow.priced)} · Classified {compact(flow.signed)}
+      <summary className="cursor-pointer text-app-text">Snapshot estimate {flow.seconds == null ? "· awaiting next sample" : "· "+flow.seconds+"s"}
+        {" "}· {compact(flow.contracts)} contracts · {money(flow.premium)} inferred premium · {flow.unusual} unusual series</summary>
+      <p className="my-1">The last reported price and side estimate apply to the entire volume change. Individual executions can differ.</p>
+      <p className="my-1">Estimated buy / sell {compact(flow.buys)} / {compact(flow.sells)} · Priced {compact(flow.priced)} · Classified {compact(flow.signed)}
         {" "}· Gross gamma {money(flow.gamma)} · Signed gamma {money(flow.signed_gamma)} · {flow.compared} comparisons · {flow.resets} resets</p>
       {trends?.map(t => t.classified ? <p key={t.minutes}>{t.minutes}m · Estimated net buying {compact(t.signed_contracts)} of {compact(t.classified)} classified · Signed gamma {money(t.signed_gamma)}</p> : null)}
       <div className="overflow-x-auto"><table className="w-full whitespace-nowrap text-right">

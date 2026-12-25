@@ -171,3 +171,38 @@ def test_break_must_be_one_tick_and_reclaim_within_thirty_seconds():
         calc.update(t+i, book(t+i, 25102), {})
     result = calc.update(t+32, book(t+32, 25100), {})
     assert result["event"]["kind"] == "break" and result["event"]["divergent"] is None
+
+
+@pytest.mark.parametrize("delay", [0, 2, 5, 7])
+@pytest.mark.parametrize("sign", [1, -1])
+def test_eight_lockstep_breaks_use_the_last_mnq_sample_even_after_stocks_return(delay, sign):
+    calc = Participation()
+    at = NOW+315
+    for i in range(316):
+        now = NOW+i+delay
+        price = 100+sign if now == at else 100
+        result = calc.update(now, book(NOW+i-i%5, 25100+sign if i == 315 else 25100), stocks(now, price))
+    event = result["event"]
+    assert result["market"] == CONTRACT and result["mnq_age"] == delay
+    assert event["range_end"] == at-5 and event["mnq_at"] == at
+    assert event["samples"] == dict.fromkeys(SYMBOLS, at)
+    assert event["observed"] == 8 and event["held"] == 0
+    assert event["divergent"] is False and event["qqq_held"] is False
+    reclaimed = calc.update(now+1, book(at+1, 25100-sign), stocks(now+1))["event"]
+    assert reclaimed["kind"] == "reclaim" and reclaimed["held"] == 0
+    assert reclaimed["divergent"] is False
+
+
+def test_a_missing_break_mark_or_an_unbracketed_stock_cannot_vote_for_a_hold():
+    calc = warmed()
+    t = NOW+300
+    move = stocks(t, 101)
+    del move["NVDA"]
+    calc.update(t, book(t-5), move)
+    late = stocks(t+2)
+    late["AAPL"] = dict(at=t-1, price=100)
+    event = calc.update(t+2, book(t, 25101), late)["event"]
+    assert event["observed"] == 6 and event["held"] == 0
+    assert event["divergent"] is None
+    assert event["held_by_symbol"]["NVDA"] is event["held_by_symbol"]["AAPL"] is None
+    assert set(event["samples"]) == set(SYMBOLS)-{"NVDA","AAPL"}

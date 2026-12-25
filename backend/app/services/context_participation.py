@@ -12,6 +12,8 @@ SYMBOLS = (*STOCKS, "QQQ")
 LOOKBACK = 300
 MAX_AGE = 7
 MAX_GAP = 10
+EQUITY_AGE = 3
+ALIGNMENT = "mnq-provider-v2"
 
 
 def equity_session(now):
@@ -46,6 +48,7 @@ class _History:
     def __init__(self):
         self.rows = deque(maxlen=640)
         self.trades = deque(maxlen=160)
+        self.missing_at = 0
 
     def sample(self, now, mark):
         rows = self.rows
@@ -61,8 +64,9 @@ class _History:
         minute = _ago(rows, now, 60)
         momentum = round(1e4*(price/minute[1]["price"]-1), 4) if minute else None
         high = low = ceiling = floor = None
-        if _ago(rows, now, LOOKBACK):
-            prices = [row["price"] for t, row in rows if t >= now-LOOKBACK]
+        start = mark["at"]-LOOKBACK
+        if rows and rows[0][1]["at"] <= start:
+            prices = [row["price"] for _, row in rows if row["at"] >= start]
             ceiling, floor = max(prices), min(prices)
             if new:
                 high, low = price > ceiling, price < floor
@@ -72,6 +76,30 @@ class _History:
             return None
         return dict(at=mark["at"], price=price, momentum=momentum, high=high, low=low,
                     ceiling=ceiling, floor=floor)
+
+    def boundary(self, start, cutoff, sign):
+        """End the equity range at the previous distinct MNQ provider mark."""
+        if not self.rows or self.rows[0][1]["at"] > start or self.missing_at >= cutoff:
+            return None
+        prior = [m for _, m in self.rows if start <= m["at"] <= cutoff]
+        if not prior or cutoff-prior[-1]["at"] > EQUITY_AGE:
+            return None
+        return max(m["price"]*sign for m in prior)*sign
+
+    def crossed(self, cutoff, end, level, sign):
+        # Include excursions that ended before the delayed MNQ update arrived.
+        # A hold requires a fresh observation bracketing the endpoint. Never use
+        # the rest of the receipt-time path to decide a provider-time event.
+        observed = False
+        for _, mark in self.rows:
+            if mark["at"] <= cutoff:
+                continue
+            if mark["at"] > end+EQUITY_AGE:
+                break
+            observed |= (mark["price"]-level)*sign > 0
+            if mark["at"] >= end:
+                return observed, mark["at"]
+        return None, None
 
     def equity(self, now, symbol, mark, benchmark):
         sample = self.sample(now, mark)
@@ -133,26 +161,33 @@ def _summary(now, participation, options):
 
 class _Break:
     """Freeze all prior ranges at the break. Do not backfill missing stocks on a reclaim."""
-    def __init__(self, now, side, future, marks, history):
+    def __init__(self, now, side, future, cutoff, equities, history):
         self.at = now
         self.side = side
         self.sign = 1 if side == "high" else -1
         key = "ceiling" if side == "high" else "floor"
         self.level = future[key]
         self.extreme = future["price"]
-        self.levels = {s: m[key] for s, m in marks.items() if m[key] is not None}
+        self.cutoff = self.through = cutoff
+        self.levels = {s: level for s, h in equities.items()
+                       if (level := h.boundary(future["at"]-LOOKBACK, cutoff, self.sign)) is not None}
         self.held = {}
+        self.samples = {}
         prior = _ago(history, now, 15)
         self.before = prior[1] if prior and now-prior[0] <= 18 else None
 
-    def observe(self, price, marks):
+    def observe(self, future, marks, equities):
+        price = future["price"]
         if (price-self.extreme)*self.sign > 0:
             self.extreme = price
         for symbol, level in self.levels.items():
             if symbol not in marks:
                 self.held[symbol] = None
-            elif self.held.get(symbol, True):
-                self.held[symbol] = (marks[symbol]["price"]-level)*self.sign <= 0
+            elif future["at"] > self.through and self.held.get(symbol, True) is not None:
+                crossed, stamp = equities[symbol].crossed(self.through, future["at"], level, self.sign)
+                self.held[symbol] = None if crossed is None else self.held.get(symbol, True) and not crossed
+                self.samples[symbol] = stamp
+        self.through = future["at"]
 
     def event(self, now, kind, qqq, summary):
         tested = [self.held[s] for s in STOCKS if self.held.get(s) is not None]
@@ -163,6 +198,8 @@ class _Break:
             if buy is not None and sell is not None and 0 < buy+sell <= qqq["volume"]:
                 absorption = qqq["volume_ratio"] > 2 and (buy-sell)*self.sign > 0
         return dict(kind=kind, at=now, side=self.side, break_at=self.at, level=self.level,
+                    alignment=ALIGNMENT, range_end=self.cutoff, mnq_at=self.through, mnq_age=now-self.through,
+                    samples={s: self.samples[s] for s in SYMBOLS if self.held.get(s) is not None},
                     extreme=self.extreme, held=held, observed=len(tested), qqq_held=self.held.get("QQQ"),
                     held_by_symbol={s: self.held.get(s) for s in STOCKS},
                     divergent=held > len(STOCKS)/2 if len(tested) == len(STOCKS) else None,
@@ -199,13 +236,17 @@ class Participation:
         marks = {}
         for symbol in SYMBOLS:
             mark = equities.get(symbol)
-            if period != "closed" and _valid(mark, now, 3) and equity_session(mark["at"]) == period:
+            if period != "closed" and _valid(mark, now, EQUITY_AGE) and equity_session(mark["at"]) == period:
                 sample = self.equities[symbol].equity(now, symbol, mark, benchmark)
                 if sample:
                     marks[symbol] = sample
+            if symbol not in marks:
+                self.equities[symbol].missing_at = now
         stocks = [marks[s] for s in STOCKS if s in marks]
         movement = [s["momentum"] for s in stocks if s["momentum"] is not None]
         result = dict(at=now, session=period, up=sum(m > 0 for m in movement), down=sum(m < 0 for m in movement),
+                      alignment=ALIGNMENT, market=self.contract if mnq else None,
+                      mnq_age=now-mnq["at"] if mnq else None,
                       flat=movement.count(0), covered=len(movement), total=len(STOCKS),
                       momentum=round(fmean(movement), 4) if movement else None,
                       above_vwap=sum(s["above_vwap"] is True for s in stocks),
@@ -229,7 +270,7 @@ class Participation:
             self.pending = None
         if self.pending:
             pending = self.pending
-            pending.observe(mnq["price"], marks)
+            pending.observe(mnq, marks, self.equities)
             if (mnq["price"]-pending.level)*pending.sign <= -.25:
                 self.event = pending.event(now, "reclaim", marks.get("QQQ"), summary)
                 self.pending = None
@@ -240,6 +281,7 @@ class Participation:
             side = "low"
         else:
             return
-        self.pending = _Break(now, side, mnq, marks, self.summaries)
-        self.pending.observe(mnq["price"], marks)
+        cutoff = self.future.rows[-2][1]["at"]
+        self.pending = _Break(now, side, mnq, cutoff, self.equities, self.summaries)
+        self.pending.observe(mnq, marks, self.equities)
         self.event = self.pending.event(now, "break", marks.get("QQQ"), summary)

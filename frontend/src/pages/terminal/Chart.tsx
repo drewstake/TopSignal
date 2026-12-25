@@ -54,7 +54,7 @@ function Settings({layout: l, change, desk}: {layout: Layout; change: Change; de
       (paired && k === "profile") || (k === "sweeps" && !desk.id.includes(".MNQ.")) ||
       (mes && ["qqq","ndx","overlaps","secondary","flip","clusters","move","weighted"].includes(k)) ? null : <label key={k}>
       <input type="checkbox" checked={l.flags[k]} onChange={() => change({flags: {...l.flags, [k]: !l.flags[k]}})}/>
-      {k === "spy" && !mes ? "SPY confirmation" : layers[k]}</label>)}</div>
+      {k === "spy" && !mes ? "SPY observations" : layers[k]}</label>)}</div>
     <div className="tm-row">
       {!mes && <label>Walls per side<select value={l.count} onChange={e => change({ count: Number(e.target.value) })}>
         {[1,2,3,4,5].map(n => <option key={n}>{n}</option>)}</select></label>}
@@ -71,9 +71,9 @@ function Settings({layout: l, change, desk}: {layout: Layout; change: Change; de
     <p>Depth shows bids in green and asks in red. Faded, inset bars show the last size seen before a level left live coverage.
       Orders may have changed or been canceled. Hover for size, status and time. The cache resets at 18:00 ET.
       Liquidity levels mark the largest live bid and ask.</p>
-    {!mes && <p>NDX lines use a synchronized futures basis. “Est.” marks an index estimate from same-day options. ◆ marks a QQQ or NQ level within five points. These are modeled levels.</p>}
+    {!mes && <p>NDX lines use a synchronized futures basis. “Est.” marks an index estimate from same-day options. Nearby levels within five points can coincide by chance.</p>}
     <p>{mes ? "Dashed SPY lines show the primary 0DTE walls at estimated MES prices." :
-      "SPY confirmation shows the latest reclaim or rejection on SPY itself for up to 10 seconds. Wall zones extend halfway to neighboring strikes."} Hover for details. VWAP estimates use volume-weighted typical prices. The line uses loaded chart bars at the selected timeframe. The 5m session label resets at 18:00 ET. Hover the header for regular hours.{!paired && " Volume profile uses observed trades since connection."}</p>
+      "SPY shows feed status. Its tooltip describes uncalibrated SPY moves. Wall zones extend halfway to neighboring strikes."} Hover for details. VWAP estimates use volume-weighted typical prices. The line uses loaded chart bars at the selected timeframe. The 5m session label resets at 18:00 ET. Hover the header for regular hours.{!paired && " Volume profile uses observed trades since connection."}</p>
   </Popup>;
 }
 

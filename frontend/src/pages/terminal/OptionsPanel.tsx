@@ -4,7 +4,7 @@ import { marketClock } from "../bot/heatmapClock";
 import { age, usd, type QqqLine } from "../bot/qqqOverlay";
 import type { Change, Layout } from "./layout";
 import { count, direction, etDate, px, signed, useRead, type Desk } from "./market";
-import { filters, label, money, pct, resolveOptionSelection, strikeLine, type OptionView, type Series } from "./options";
+import { compareExpiries, filters, label, money, pct, resolveOptionSelection, strikeLine, type OptionView, type Series } from "./options";
 import { Tool } from "./controls";
 
 type Props = { desk: Desk; view: OptionView; select: (line: QqqLine) => void };
@@ -42,6 +42,9 @@ function Selection({desk, selected}: {desk: Desk; selected: QqqLine}) {
 function Status({desk, view}: Pick<Props,"desk"|"view">) {
   const now = useRead(desk.now)/1000+(marketClock.synced ? 0 : view.clockOffset);
   const q = view.qqq?.snapshot, nq = view.nq;
+  const peer = useRead(desk.options).find(other=>other.source!==view.source);
+  const comparison = useMemo(()=>peer && compareExpiries(view,peer),[view,peer]);
+  const elapsed = (stamp?:number|null)=>stamp && stamp <= now ? age(now-stamp) : "unknown";
   const quality = view.quality;
   const detail = q ? (q.expirations.length > 1 ? q.expirations.length+" expiries" : q.expirations[0])+
     " · $"+px(q.qqq)+" × "+q.ratio.toFixed(4) : nq?.coverage ? nq.coverage.included+"/"+nq.coverage.in_scope+" eligible · "+nq.basis_method : "";
@@ -52,6 +55,16 @@ function Status({desk, view}: Pick<Props,"desk"|"view">) {
     {view.at && view.status !== "Unavailable" && <span title={etDate.format(view.at*1000)+" ET"}>
       {nq ? "Valued" : view.name+" ·"} {age(now-view.at)} ago</span>}
     {detail && <span title={q?.expirations.join(", ") ?? nq?.mode_detail}>{detail}</span>}
+    {peer && <span className={comparison?.matches ? "" : "tm-warn"} title={[
+      "Only shared dates enter this figure. Full totals below retain each source’s scope.",
+      "Shared dates · "+(comparison?.dates.join(", ") || "—"),
+      q ? "QQQ age "+elapsed(q.qqq_at)+" · futures "+elapsed(q.future_at)+" · oldest option "+elapsed(q.oldest)+" · OI age unknown" :
+        "Mark age "+elapsed(nq?.mark?.market_at)+" · oldest OI "+elapsed(nq?.oi_oldest)+" · oldest IV "+elapsed(nq?.vol_oldest),
+      "Modeled exposure · long calls, short puts · marks and pricing methods differ",
+    ].join("\n")}>
+      {!comparison ? "Comparison unavailable" : !comparison.dates.length ? "No shared expiries" :
+        (comparison.matches ? "Same expiries" : "Different expiries")+" · "+comparison.dates.length+" shared · net "+money(comparison.net)}
+    </span>}
     {quality && <span className={quality.proposed ? "" : "tm-warn"} title={[
       "Observation only. Committed reclaim eligibility is separate.",
       quality.near ? "Within 2% of spot · calls "+quality.near.C.used+"/"+quality.near.C.expected+
@@ -144,7 +157,7 @@ function Overview({desk, view, select}: Props) {
         {metric("Delta", compact(model?.delta_shares), "Estimated shares of directional exposure.")}
         {metric("Vanna / IV pt", compact(model?.vanna_shares), "Modeled delta change per one volatility point.")}
         {metric("Charm / day", compact(model?.charm_shares), "Modeled delta change per elapsed day.")}
-        {metric("Flow · est.", compact(q?.flow?.contracts), "New option volume since comparable sweep. See Research for classified buying and selling.")}
+        {metric("Snapshot Δ vol", compact(q?.flow?.contracts), "Change in cumulative volume. Premium and direction in Research are inferred from the last trade.")}
         {metric("Unusual", q?.flow?.unusual ?? "—", "Series with at least 100 contracts and twice daily open interest.")}
       </div>
     </div>

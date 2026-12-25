@@ -7,6 +7,9 @@ import { count, direction, etClock, px, signed, useRead, type Desk } from "./mar
 import { money, pct } from "./options";
 
 const clock = (at?:number|null) => at ? etClock.format(at*1000) : "—";
+const age = (s?:number|null) => s == null ? "—" : s.toFixed(1)+"s";
+const movement = (comparison?:string|null) =>
+  comparison === "confirms" ? "same direction" : comparison === "diverges" ? "opposite" : "—";
 const bp = (value?:number|null) => value == null ? "—" : signed(value)+" bp";
 const points = (value?:number|null) => value == null ? "—" : signed(value*100)+" pp";
 const basis = (model?:Model) => model?.basis == null ? "No MNQ basis" : "MNQ "+signed(model.basis)+" pts";
@@ -19,7 +22,7 @@ const vixHint = "VIX gamma proxy per point by expiry. Matched calls minus puts, 
 const sourcesHint = "Fresh contracts by source. Each contract counts once across both feeds.";
 const units = (value?:number|null) => value == null ? "—" : count(Math.round(value));
 const flowHint = "Gross option premium from Webull trade prints sampled over 60 seconds. Trades can be spread legs. Calls and puts alone do not identify sentiment.";
-const eventHint = "Sampled MNQ midpoint beyond the prior five-minute range. A reclaim returns at least one tick inside within 30 seconds. Holds compare each equity with its own range.";
+const eventHint = "Sampled MNQ midpoint beyond the prior five-minute range. A reclaim returns at least one tick inside within 30 seconds. Equity ranges end at the preceding MNQ mark. Missing samples leave breadth unavailable.";
 const sweepHint = "A majority held their own high or low with full coverage. No prediction of a reversal.";
 const vwapHint = "Provider VWAP when available, otherwise the past minute of sampled executions with volume and turnover.";
 
@@ -40,9 +43,9 @@ function Controls({desk,layout,change}:Props) {
     <div className="tm-checks">
       {(["ndx","overlaps","sweeps"] as const).map((key,i) => key === "sweeps" && !desk.id.includes(".MNQ.") ? null :
         <label key={key}><input type="checkbox" checked={flags[key]} onChange={() => change({flags:{...flags,[key]:!flags[key]}})}/>
-          {["NDX gamma","Highlight overlaps","MNQ sweep markers"][i]}</label>)}
+          {["NDX gamma","Nearby levels on hover","MNQ sweep markers"][i]}</label>)}
     </div>
-    <p>NDX uses the matching MNQ delivery as the futures reference. Calls, Puts and Flip in the chart toolbar apply to NDX too. ◆ marks levels within five futures points of an independent QQQ or NQ model.</p>
+    <p>NDX uses the matching MNQ delivery. Nearby QQQ or NQ estimates within five points can coincide by chance. Enable hover details to inspect them.</p>
     <p>These controls change this workspace only. Research recording runs on the host.</p>
   </Popup>;
 }
@@ -56,7 +59,7 @@ function Breadth({p}:{p?:Participation}) {
       <i style={{width:p.down/p.total*100+"%"}}/>
     </div>
     <span>{p.covered}/{p.total} tracked · {bp(p.momentum)}</span>
-    <span>{p.mnq_momentum == null ? "No MNQ comparison" : p.divergent+" diverging vs MNQ"}</span>
+    <span>{p.mnq_momentum == null ? "No MNQ comparison" : "MNQ age "+age(p.mnq_age)+" · "+p.divergent+" opposite"}</span>
     <span>{p.vwap_count ? p.above_vwap+"/"+p.vwap_count+" above VWAP" : "VWAP unavailable"}</span>
   </>;
 }
@@ -79,10 +82,10 @@ function GammaSummary({model:m}:{model?:Model}) {
     <strong>{m.spot_source === "parity" && mapped ? "Est. · " : ""}{basis(m)}</strong>
     {m.walls?.map(w => <span key={w.side}>
       {w.side === "C" ? "Call" : "Put"} · {px(mapped ? w.price : w.strike)}
-      {!!w.overlap?.length && <b className="tm-warn"> ◆ {w.overlap.join(" + ")}</b>}
     </span>)}
     <span>Flip · {px(mapped ? m.flip?.price : m.flip?.strike)}</span>
     <span>{scale} · {clock(mapped ? m.basis_at ?? m.quoted : m.quoted)}</span>
+    <span>{m.matched ? count(m.matched.contracts)+" matched · 1m" : "Rotating sample"}</span>
   </>;
 }
 
@@ -104,19 +107,21 @@ function Summary({view,layout,open}:{view:ContextView; layout:Layout; open:(page
   return <><div className="tm-context-summary">
     {block("stocks","Stocks","Equal-weighted 60-second returns. Green is up, red is down, gray is flat. Missing stocks leave a blank segment.",<Breadth p={p}/>)}
     {block("event","Sweeps",eventHint,<EventSummary event={p?.event}/>)}
-    {block("gamma","Positioning",gammaHint+" Parity estimates use same-day options. ◆ denotes overlap within five futures points.",<GammaSummary model={o?.NDX}/>,"NDX")}
+    {block("gamma","Positioning",gammaHint+" Walls use the rotating sample. Parity estimates use same-day options.",<GammaSummary model={o?.NDX}/>,"NDX")}
     {block("confirmation","Positioning",comparisonHint,<>
       {(["SPX","SPY"] as const).map(s => <span key={s}>
-        <strong>{s}{o?.[s]?.spot_source === "parity" && o[s]?.spot != null && " est."} · {o?.comparison?.[s === "SPX" ? "spx" : "spy"] ?? (o?.[s]?.status === "live" ? "—" : o?.[s]?.status ?? "unavailable")}</strong>
-        <span>{reaction(o?.[s]) ?? (o?.[s]?.status === "live" ? "No reaction" : null)}</span>
+        <strong>{s}{o?.[s]?.spot_source === "parity" && o[s]?.spot != null && " est."} · {o?.[s]?.status === "live" ? movement(o.comparison?.[s === "SPX" ? "spx" : "spy"]) : o?.[s]?.status ?? "unavailable"}</strong>
       </span>)}
+      <span>1m return vs MNQ</span>
     </>,"SPX")}
-    {block("volatility","Positioning",ivHint+" "+comparisonHint+" "+vixHint,vix?.status === "live" ? <>
-      <strong>IV {pct(vix.iv)}</strong>
+    {block("volatility","Positioning",ivHint+" "+comparisonHint+" "+vixHint,<>
+      <span>Cash VIX {px(view.vixCash?.price)}{view.vixCash && " · "+clock(view.vixCash.at)}</span>
+      {vix?.status === "live" ? <>
+      <strong>Option IV {pct(vix.iv)}</strong>
       <span>Δ {points(vix.iv_change)} · 1m</span>
-      <span>vs MNQ · {o?.comparison?.vix ?? "—"}</span>
+      <span>Inverse IV · {movement(o?.comparison?.vix)}</span>
       <span>{vix.expirations?.some(x => x.gamma_oi != null) ? "γ proxy by expiry" : "Options IV only"}</span>
-    </> : <span>Options {vix?.status ?? "unavailable"}</span>,"VIX")}
+    </> : <span>Options {vix?.status ?? "unavailable"}</span>}</>,"VIX")}
     {block("premium","Flow",flowHint,flow.length ? <>
       <strong>{money(flow.reduce((sum,f) => sum+f.calls+f.puts,0))} · 1m</strong>
       <span>Calls · {money(flow.reduce((sum,f) => sum+f.calls,0))}</span>
@@ -140,18 +145,18 @@ function Stocks({p}:{p?:Participation}) {
   if (!p?.stocks.length && !p?.qqq) return <div className="tm-empty">{p?.session === "closed" ? "Equity session closed" : "Waiting for fresh equities"}</div>;
   return <>
     <div className="tm-row">
-      <strong>MNQ {bp(p.mnq_momentum)}</strong><span>{p.covered}/{p.total} stocks tracked · Equal weight {bp(p.momentum)}</span>
+      <strong>{p.market ?? "MNQ"} · {bp(p.mnq_momentum)} · sample age {age(p.mnq_age)}</strong><span>{p.covered}/{p.total} stocks tracked · Equal weight {bp(p.momentum)}</span>
       <span>QQQ shown separately · Sampled trades over 15s</span>
     </div>
     <table><thead><tr>
-      <th>Stock</th><th>ET</th><th>Price</th><th title="One-minute return in basis points">1m</th>
+      <th>Stock</th><th>ET</th><th title="Age on the recorder sample">Age</th><th>Price</th><th title="One-minute return in basis points">1m</th>
       <th title="One-minute return minus MNQ in basis points">vs MNQ</th><th title="Moves opposite MNQ over one minute">Diverges</th>
       <th title="Beyond the previous five-minute range">5m range</th><th title={vwapHint}>VWAP</th>
       <th>Volume</th><th title="Observed 15-second volume divided by the prior minute's average 15-second volume">Spike</th>
       <th>Buy est.</th><th>Sell est.</th>
     </tr></thead>
       <tbody>{[...p.stocks,...(p.qqq ? [p.qqq] : [])].map(s => <tr key={s.symbol}>
-        <td><b>{s.symbol}</b></td><td>{clock(s.at)}</td><td>{px(s.price)}</td><td className={direction(s.momentum ?? 0)}>{bp(s.momentum)}</td>
+        <td><b>{s.symbol}</b></td><td>{clock(s.at)}</td><td>{age(p.at && p.at-s.at)}</td><td>{px(s.price)}</td><td className={direction(s.momentum ?? 0)}>{bp(s.momentum)}</td>
         <td>{bp(s.relative)}</td><td className={s.divergent ? "tm-warn" : ""}>{s.divergent == null ? "—" : s.divergent ? "Yes" : "No"}</td>
         <td>{s.high ? "New high" : s.low ? "New low" : s.low == null ? "—" : "Inside"}</td>
         <td title={s.vwap_source === "sampled_60s" ? "Sampled · 60s" : vwapHint}>{s.above_vwap == null ? "—" : s.above_vwap ? "Above" : "At / below"}</td>
@@ -171,13 +176,15 @@ function EventReview({event:e}:{event?:Sweep|null}) {
       {e.absorption && <span title="QQQ volume more than twice its recent baseline with classified pressure toward the break at reclaim." className="tm-warn">Possible absorption</span>}
     </div>
     <table><thead><tr><th>Window</th><th>ET</th><th>Covered</th><th>Up</th><th>Down</th><th>QQQ 1m</th>
-      <th title={comparisonHint}>SPX</th><th title={comparisonHint}>VIX IV</th><th title={flowHint}>Premium · 1m</th></tr></thead>
+      <th title={comparisonHint}>SPX vs MNQ</th><th title={comparisonHint}>Inverse VIX IV vs MNQ</th><th title={flowHint}>Print premium · 1m</th></tr></thead>
       <tbody>{[e.before,e.during,e.after].map((s,i) => <tr key={i}>
         <td>{["−15s to break",e.kind === "break" ? "Break" : "Reclaim","+15s"][i]}</td>
         <td>{clock(s?.at)}</td><td>{count(s?.covered)}</td><td>{count(s?.up)}</td><td>{count(s?.down)}</td>
-        <td>{bp(s?.qqq)}</td><td>{s?.spx ?? "—"}</td><td>{s?.vix ?? "—"}</td><td>{money(s?.flow)}</td>
+        <td>{bp(s?.qqq)}</td><td>{movement(s?.spx)}</td><td>{movement(s?.vix)}</td><td>{money(s?.flow)}</td>
       </tr>)}</tbody></table>
-    <p>Range break at {clock(e.break_at)} ET. Samples can miss fast moves. A dash means pending or unavailable.</p>
+    <p>MNQ sample {clock(e.mnq_at)} ET · age at receipt {age(e.mnq_age)} · prior range ends {clock(e.range_end)} ET ·
+      Valid stocks {Object.keys(e.samples ?? {}).filter(s=>s!=="QQQ").join(", ") || "—"}</p>
+    <p>Range break received at {clock(e.break_at)} ET. Samples can miss fast moves. A dash means pending or unavailable.</p>
   </>;
 }
 
@@ -195,26 +202,24 @@ function Positioning({models,symbol,choose}:{models?:Models; symbol:Root; choose
           {index && m.spot_at ? " · "+clock(m.spot_at)+" ET" : ""}</span>}
         {symbol === "NDX" && <span>{basis(m)}{m.basis != null && m.spot == null && " · "+spot(m)+" "+clock(m.basis_at)+" ET"}</span>}
         <span title={ivHint}>IV {pct(m.iv)} · Δ {points(m.iv_change)}</span>
-        {reaction(m) && <strong>{reaction(m)} · {clock(m.reaction?.at)}</strong>}
+        {reaction(m) && <span title={reaction(m)+" · "+clock(m.reaction?.at)+" ET · predictive value unknown"}>Uncalibrated touch</span>}
       </>}
     </div>
     {live && <>
       {symbol !== "VIX" && <div className="tm-row">
-        {m.net == null ? <>
+        {symbol === "NDX" ? <MatchedPositioning model={m}/> : m.net == null ? <>
           <strong title={perPointHint}>Net γ / pt {units(m.net_gamma_oi)}</strong>
           <span title="One-minute change for matched contracts">Δ {units(m.gamma_oi_change)} · 1m</span>
         </> : <>
-          <strong title={gammaHint}>Net GEX {money(m.net)}</strong>
+          <strong title={gammaHint}>Modeled net GEX {money(m.net)}</strong>
           <span title="One-minute change for matched contracts">Δ {money(m.net_change)} · 1m</span>
         </>}
         {m.walls?.map(w => <span key={w.side} title={"Absolute gamma × OI × 100 · "+count(w.gamma_oi)+" per point · "+money(w.exposure)+" / 1%"}>
           {w.side === "C" ? "Call" : "Put"} {px(w.strike)}
           {w.price != null && symbol === "NDX" && " → "+px(w.price)}
-          {!!w.overlap?.length && <b className="tm-warn"> ◆ {w.overlap.join(" + ")}</b>}
           {m.migration?.[w.side] != null && " · Δ "+signed(m.migration[w.side])}
         </span>)}
-        <span>Flip {px(m.flip?.strike)}{m.flip?.price != null && symbol === "NDX" && " → "+px(m.flip.price)}
-          {!!m.flip?.overlap?.length && <b className="tm-warn"> ◆ {m.flip.overlap.join(" + ")}</b>}</span>
+        <span>Flip {px(m.flip?.strike)}{m.flip?.price != null && symbol === "NDX" && " → "+px(m.flip.price)}</span>
       </div>}
       <div className="tm-row">
         <span>Peak OI · {m.oi_peaks?.map(o => o.strike+o.side+" ("+count(o.oi)+")").join(" · ") || "—"}</span>
@@ -228,9 +233,22 @@ function Positioning({models,symbol,choose}:{models?:Models; symbol:Root; choose
           <td>{units(x.gamma_oi)}</td>{symbol !== "VIX" && <td>{money(x.net)}</td>}
         </tr>)}</tbody></table>
       <p>{symbol === "VIX" ? vixHint+" Index and futures prices are excluded." : gammaHint+" Wall shifts compare strikes one minute apart."}
-        {symbol === "NDX" && " Arrows use the matching MNQ delivery. ◆ marks overlap with QQQ or NQ within five points."}
+        {symbol === "NDX" && " Arrows use the matching MNQ delivery. Levels and expiry rows cover the rotating sample. The one-minute change uses only shared contracts, valued at the current index price."}
         {symbol !== "VIX" && m.spot_source === "parity" && (m.spot != null || m.basis != null) && " Index estimated from same-expiry options parity."}</p>
     </>}
+  </>;
+}
+
+function MatchedPositioning({model}:{model:Model}) {
+  const sample = model.matched;
+  if (!sample || sample.version !== 1) return <strong>Matched NDX change unavailable</strong>;
+  return <>
+    <strong title={sample.expirations.join(", ")+" · from "+clock(sample.prior_at)+" ET"}>
+      {count(sample.contracts)} matched · {sample.expirations.length} {sample.expirations.length===1 ? "expiry" : "expiries"}
+    </strong>
+    {sample.net == null ?
+      <span title={perPointHint}>Modeled γ / pt {units(sample.gamma_oi)} · Δ {units(sample.gamma_oi-sample.previous_gamma_oi)} · 1m</span> :
+      <span title={gammaHint}>Modeled GEX {money(sample.net)} · Δ {money(sample.change)} · 1m</span>}
   </>;
 }
 

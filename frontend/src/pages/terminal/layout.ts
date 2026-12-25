@@ -6,7 +6,7 @@ export const panels = ["Chart", "Order book", "Key levels", "Analytics"] as cons
 export type Panel = typeof panels[number];
 export const layers = {
   qqq: "QQQ walls", spy: "SPY walls · 0DTE",
-  ndx: "NDX gamma", overlaps: "Highlight overlaps", sweeps: "MNQ breaks & reclaims",
+  ndx: "NDX gamma", overlaps: "Nearby levels on hover", sweeps: "MNQ breaks & reclaims",
   calls: "Call walls", puts: "Put walls", secondary: "Secondary walls", flip: "Gamma flip",
   clusters: "Gamma concentrations", move: "Expected move", liquidity: "Liquidity levels", resting: "Resting orders",
   previous: "Previous high / low", overnight: "Overnight high / low", opening: "Opening range · 15m",
@@ -17,7 +17,7 @@ export const layers = {
 export type Layer = keyof typeof layers;
 export const contextSections = {
   stocks: "Nasdaq participation", event: "MNQ breaks & reclaims", gamma: "NDX positioning",
-  confirmation: "SPX & SPY", volatility: "VIX options", premium: "Options flow",
+  confirmation: "SPX & SPY", volatility: "VIX & option IV", premium: "Webull prints",
 };
 export type ContextSection = keyof typeof contextSections;
 export const overview = {
@@ -27,7 +27,7 @@ export const overview = {
   frame: "5m" as BotChartTimeframeId, depth: "20", count: 3, fast: 9, slow: 21,
   minSize: 1, minutes: 5, center: true, cachedDepth: true, cachedOpacity: 25,
   context: { stocks:true, event:true, gamma:true, confirmation:true, volatility:true, premium:true },
-  flags: { qqq: true, spy: true, ndx:false, overlaps:true, sweeps:false, calls: true, puts: true, secondary: false, flip: true, clusters: false, move: false, liquidity: false, resting: true,
+  flags: { qqq: true, spy: true, ndx:false, overlaps:false, sweeps:false, calls: true, puts: true, secondary: false, flip: true, clusters: false, move: false, liquidity: false, resting: true,
     previous: false, overnight: false, opening: false, session: false, vwap: true, vwapLabel: true, profile: false, averages: false,
     volume: true, weighted: true, grid: true, hollow: false, ema: true },
 };

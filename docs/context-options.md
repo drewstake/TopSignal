@@ -2,7 +2,7 @@
 
 Use **Terminal → Context → Positioning** to select NDX, QQQ, SPX, SPY or VIX.
 **Flow** shows the last minute of observed premium. **Customize** controls the
-NDX overlay and overlap markers. These are observational studies. They have no
+NDX overlay and optional nearby-level details on hover. These are observational studies. They have no
 order, risk, sizing or automatic filter path. Neither a gamma wall nor an
 execution measures resting MNQ liquidity.
 
@@ -84,6 +84,21 @@ Changes in net exposure and wall strikes compare only the intersection of
 eligible contracts now and 60 to 65 seconds ago. Changing coverage can still
 change a displayed wall without any corresponding shift on matched contracts.
 
+For NDX, the headline comparison (`matched` version 1) shows how many paired
+contracts qualify on both observations for the same futures delivery. Hover
+for the common expirations. Compare both sets of gamma weights at the current
+index scale. When the index ages out, use native gamma units per point. Fewer
+than three comparable paired strikes or missing weight on either side leaves
+the comparison unavailable. Retain the raw rotating view and its original
+change for research. Treat each visible expiry row, wall and flip as a sample.
+
+In **Options → Compare**, each side shows net modeled exposure for the dates
+present in both QQQ and native NQ, alongside its own full totals. Hover for
+the shared dates and available input ages. The same dates can still have
+different trading hours, delivery bases, coverage and pricing assumptions.
+An expired or stale input, a different delivery, or no common dates leaves
+the comparison unavailable.
+
 The estimated NDX or SPX flip uses the same fixed-strike IV, zero-carry
 crossing solver as the QQQ model. For AM series the model uses time to
 09:30 ET by adjusting the solver's volatility width, leaving reported IV
@@ -130,15 +145,15 @@ supplies this estimate.
   mark under seven seconds old. A contradictory synchronized pair or a missing
   current book suppresses the overlay. These checks bound disagreement and
   freshness. They cannot validate the estimate against an unavailable cash feed.
-- A diamond marks another eligible model's wall within five futures points.
+- The optional tooltip reports another model's wall within five futures points.
   The comparison sources are the existing mapped QQQ walls and eligible
   [native NQ daily walls](nasdaq-gex.md). The latter use dated inputs and a
   recorded mark. Missing sources stay unknown. The distance is a display
   tolerance with no calibrated predictive meaning.
 
-SPX and SPY stay on their own scales. Confirmation means their change has the
-same sign as the MNQ change over the sampled minute. Divergence means opposite
-signs. A flat or missing comparator yields neither. A wall reaction uses a
+SPX and SPY stay on their own scales. Compare the direction of each sampled
+one-minute return with MNQ. A flat or missing comparator yields neither
+direction. Hover to inspect uncalibrated touches. A wall reaction uses a
 30-second lookback. After approaching from above or below,
 the reference must reach or cross a known wall, then return at least 0.05
 native points to the original side. A reclaim returns above, a rejection below.
@@ -147,11 +162,33 @@ rule with a three-second maximum gap. For SPX, require three distinct sampled
 references from one source at the same wall with no more than 15 seconds
 between observations. Sparse snapshots can miss reactions entirely.
 
+### Shifted-level check
+
+On the isolated December 22, 2026 restore, join 44,279 regular-hours SPY
+quotes to their recorded wall publications. Use the published levels only
+while valid, reject provider ages over two seconds, and apply the same
+30-second reaction test to both directions. Count each non-overlapping
+30-second ET interval at most once if any eligible observation has a
+reaction. Shift both strikes together and keep quote history fixed.
+
+| Shift in SPY dollars | Intervals with a reaction out of 778 eligible |
+| ---: | ---: |
+| −1.00 | 36 |
+| −0.25 | 56 |
+| 0 | 66 |
+| +0.25 | 50 |
+| +1.00 | 31 |
+
+Nearby artificial levels also triggered frequently. This comparison counts
+labels, with no estimate of forward returns, trading costs or statistical
+significance. Keep reactions and nearby levels in optional detail only.
+
 VIX positioning uses **options only**. For each expiry, subtract put gamma ×
 OI × 100 from the corresponding call sum. Show this per-point proxy only
 with at least three matched strikes carrying weight and positive total
 weight on both sides. Treat each maturity separately because its forward
-can differ. VIX cash timestamps are diagnostic only. There is no pooled
+can differ. The overview shows a separate Public cash VIX reading for under
+four seconds. It cannot supply a missing IV comparison. There is no pooled
 VIX wall, dollar conversion, implied futures price or MNQ projection.
 VIX also reports sampled OI, volume, premium and option IV.
 Displayed IV is the median reported IV in the fresh sample. IV change is the
@@ -161,6 +198,13 @@ options. The VIX comparison tests the inverse sign against MNQ. The relationship
 is an exploratory hypothesis.
 
 ## Trade interpretation and replay
+
+The separate QQQ Research panel infers activity from changes in cumulative
+volume. Its last price and estimated side can apply to many unseen trades.
+In the 100-contract regression a final $2 ask implies $20,000 of buying.
+The individual print fixture has 90 contracts at a $1.80 bid and ten at a
+$2 ask, for $18,200 gross and $2,000 classified at the ask. The Context
+print table stays empty until it receives actual tick evidence.
 
 Gross premium equals execution price × contract volume × 100. The rolling
 60-second window groups by call or put, expiration and strike. Large means

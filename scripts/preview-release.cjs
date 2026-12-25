@@ -86,12 +86,16 @@ function contextFeed(status) {
   const index = {...model,sources:{public:62,webull:28},paired:78};
   const cash = {spot_source:"cash",spot_at:now-.5};
   return {status:status === "live" ? "active" : "stale", server_time:now,at:now-.2, contract:id,
-    participation:{session:"regular",covered:8,total:8,momentum:2.5,mnq_momentum:-3,up:6,down:1,flat:1,
+    vix_cash:{price:17.25,at:now-1},
+    participation:{at:now-.2,market:id,mnq_age:3.4,session:"regular",covered:8,total:8,momentum:2.5,mnq_momentum:-3,up:6,down:1,flat:1,
       above_vwap:5,vwap_count:8,divergent:6,qqq:stock("QQQ",2),
       stocks:["NVDA","AAPL","MSFT","AMZN","GOOGL","META","AVGO","TSLA"].map(stock),
       event:{at:now-18,break_at:now-23,kind:"reclaim",side:"low",level:26131,extreme:26129.75,held:7,observed:8,
+        alignment:"mnq-provider-v2",mnq_age:2,mnq_at:now-20,range_end:now-30,
+        samples:Object.fromEntries(["NVDA","AAPL","MSFT","AMZN","GOOGL","META","AVGO","TSLA"].map(s=>[s,now-20])),
         qqq_held:true,divergent:true,absorption:false,before:{...moment,at:now-38,up:5,down:3},during:moment,after:{...moment,at:now-3,up:7}}},
     options:{NDX:{...index,...cash,spot:26113,basis:30,basis_at:now-.5,basis_expires:now+3.5,net:29000000,
+        matched:{version:1,contracts:64,prior_at:now-60,expirations:[day],gamma_oi:3,previous_gamma_oi:3,net:20456663,change:0},
         walls:[{strike:26125,price:26155,side:"C",gamma_oi:52,exposure:350000000,oi:1100,overlap:["QQQ"]},
           {strike:26100,price:26130,side:"P",gamma_oi:32,exposure:212000000,oi:900,overlap:[]}],
         flip:{strike:26110,price:26140,overlap:[]}},
@@ -216,6 +220,15 @@ async function preview() {
           if (p.endsWith("/candles")) return json(candles(params, bars));
           if (p.endsWith("/nasdaq-gex/terminal")) {
             if (params.contract === mes.id) errors.push("Nasdaq chain requested for MES");
+            if (params.source === "nq") {
+              const now = Date.now()/1000, day = new Date().toISOString().slice(0,10);
+              const later = new Date(Date.now()+7*86400000).toISOString().slice(0,10);
+              const series = [day,later].flatMap(expiry=>["C","P"].map(side=>({
+                side,expiry,delivery:"NQH27",price:26150,strike:26150,oi:200,iv:.23,exposure:side==="C"?18000000:15000000,
+              })));
+              return json({series,source:"NQ",trade_date:day,mode:"daily",basis_method:"Same delivery",
+                as_of:now,valued_at:now-60,oi_oldest:now-86400,vol_oldest:now-86400,flips:[],major:[],reference:26145});
+            }
             return json(options(status, params.scope));
           }
           if (p.endsWith("/nasdaq-gex/terminal/context")) {
@@ -270,8 +283,12 @@ async function preview() {
     const spyPut = page.locator(".tm-level").filter({hasText: "SPY Put $730"});
     const qqqCall = page.locator(".tm-level").filter({hasText: "QQQ Call wall"}).first();
     const toggle = name => page.getByRole("button", {name: name+" walls", exact:true}).click();
-    const indicator = page.getByRole("button", {name:"SPY confirmation"});
-    await indicator.filter({hasText:"Call $731 rejected"}).waitFor();
+    const indicator = page.getByRole("button", {name:"SPY observations"});
+    const checkReaction = async text => {
+      await indicator.and(page.getByTitle("Uncalibrated · "+text)).waitFor();
+      assert.doesNotMatch(await indicator.innerText(), /rejected|reclaimed|confirmation/i);
+    };
+    await checkReaction("Call $731 rejected");
     assert.equal(await spyCall.count()+await spyPut.count(), 0);
     async function liveChart() {
       await page.keyboard.press("l");
@@ -344,7 +361,7 @@ async function preview() {
     await indicator.click();
     await toggle("QQQ");
     await qqqCall.waitFor({state:"detached"});
-    await indicator.filter({hasText:"Call $731 rejected"}).waitFor();
+    await checkReaction("Call $731 rejected");
     await toggle("QQQ");
     const symbol = page.getByRole("combobox", {name:"Active contract"});
     await symbol.selectOption(mes.id);
@@ -364,15 +381,17 @@ async function preview() {
     signal = {direction:"reclaim", side:"P", strike:730};
     await symbol.selectOption(id);
     await qqqCall.waitFor();
-    await indicator.filter({hasText:"Put $730 reclaimed"}).waitFor();
+    await checkReaction("Put $730 reclaimed");
     assert.equal(await spyCall.count()+await spyPut.count(), 0);
     await liveChart();
     await capture("spy-reclaim");
     signal = undefined;
-    await indicator.filter({hasText:"No confirmation"}).waitFor();
+    await checkReaction("No recent reaction");
     await page.getByRole("tab", {name:"Context",exact:true}).click();
     const contextPanel = page.locator(".tm-context");
     await contextPanel.getByText("Breadth divergence",{exact:true}).waitFor();
+    await contextPanel.getByText(/Cash VIX 17\.25/).waitFor();
+    assert.doesNotMatch(await contextPanel.innerText(), /◆|rejected|reclaimed|confirms/i);
     const ndx = page.locator(".tm-level").filter({hasText:"NDX Call"});
     const event = page.locator(".tm-level").filter({hasText:"Low reclaim"});
     const overlays = async () => {
@@ -387,6 +406,7 @@ async function preview() {
     await ndx.waitFor();
     await event.waitFor();
     assert.match(await ndx.innerText(), /26,155\.00/);
+    assert.doesNotMatch(await ndx.innerText(), /◆/);
     await capture("context");
     await page.setViewportSize({width:1366,height:768});
     await page.waitForTimeout(350);
@@ -403,6 +423,7 @@ async function preview() {
       }
       await capture("context-"+section.toLowerCase());
       if (section === "Positioning") {
+        await contextPanel.getByText(/64 matched/).waitFor();
         await contextPanel.getByText("Public 62 · Webull 28").waitFor();
         await contextPanel.getByText(/Public cash 26,113/).waitFor();
         await contextPanel.getByRole("button",{name:"SPX",exact:true}).click();
@@ -429,6 +450,13 @@ async function preview() {
     await page.getByRole("tab", { name: "GEX", exact: true }).click();
     await page.locator(".tm-strike").first().waitFor();
     await capture("gex");
+    const source = page.getByRole("combobox",{name:"Options source"});
+    await source.selectOption("compare");
+    await page.getByText(/Different expiries · 1 shared/).nth(1).waitFor();
+    await page.getByText(/Different expiries · 1 shared · net \$3M/).waitFor();
+    await capture("matched-expiries");
+    await source.selectOption("qqq");
+    await qqqCall.waitFor();
     const divider = page.getByRole("separator", { name: "Chart width" });
     const before = await divider.getAttribute("aria-valuenow");
     await divider.press("ArrowLeft");
@@ -481,7 +509,7 @@ async function preview() {
       await right.locator(".tm-wall-prices").filter({hasText:"7,308.00"}).waitFor();
       await left.locator(".tm-price").filter({hasText:"26,14"}).waitFor();
       await right.locator(".tm-price").filter({hasText:"7,30"}).waitFor();
-      await indicator.filter({hasText:"Put $730 reclaimed"}).waitFor();
+      await checkReaction("Put $730 reclaimed");
       await page.waitForFunction(() => window.fixtureStreams.size === 4);
       assert.deepEqual(await page.evaluate(() => [...window.fixtureStreams.values()].sort()),
         [id,mes.id].flatMap(c => [c+":market-price", c+":market-depth"]).sort());
@@ -491,7 +519,7 @@ async function preview() {
     await capture("paired-1920");
     await toggle("SPY");
     await right.locator(".tm-wall-prices button").first().waitFor({state:"detached"});
-    await indicator.filter({hasText:"Put $730 reclaimed"}).waitFor();
+    await checkReaction("Put $730 reclaimed");
     await toggle("SPY");
     await left.getByRole("button", {name:"Show 1m candles"}).click();
     await right.locator('[aria-label="Show 1m candles"][aria-pressed=true]').waitFor();

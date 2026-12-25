@@ -15,6 +15,19 @@ The study applies the existing equity calendar with the [OpenAPI extended sessio
 
 ## Event definitions
 
+From `mnq-provider-v2` onward, the sampled range starts five minutes before
+the MNQ provider time of the break. Freeze equity extremes at the last
+distinct MNQ provider timestamp **before** the break. Require a stock mark
+within three seconds before that cutoff. Check every subsequent observed
+equity price through the first mark at or after the new MNQ timestamp,
+allowing at most three seconds and only data already received. Preserve
+excursions that reversed while the MNQ update was in transit. An absent
+name, missing endpoint or stale input leaves the comparison unavailable.
+The event retains the cutoff, MNQ timestamp, age at receipt and qualifying
+stock timestamps. The Stocks view reports ages at the sample, with the
+recorder contract and QQQ separate. Keep earlier archived events under
+their original definition when comparing versions.
+
 A **break** requires a new MNQ midpoint at least one tick outside its prior five-minute range. The observer freezes the breached level and each equity's own high or low. A **reclaim** is a return at least one tick inside that level within 30 seconds. Only one break is tracked at a time. A missing MNQ mark, delivery change or disconnect invalidates the pending comparison. The underlying recorder normally publishes about every five seconds. The observer rejects marks older than seven seconds. It can miss fast sweeps, true highs and lows, and moves between publications.
 
 A stock **held** if it never went beyond its corresponding frozen extreme through the observed event. Missing names stay unknown. If MNQ breaks a low and seven of eight hold, the result is 7/8 and the breadth divergence flag is set. A strict majority with all eight observed is required. QQQ is measured independently. A reclaim with a QQQ volume ratio above two and more classified shares pushing toward the break than against it is marked as possible absorption. This proxy cannot identify resting orders, actual passive liquidity, or a tradeable reversal.

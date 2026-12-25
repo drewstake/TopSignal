@@ -16,11 +16,13 @@ interface Moment {
   spx:Confirmation; vix:Confirmation; flow:number|null;
 }
 export interface Sweep {
+  alignment?:string; range_end?:number; mnq_at?:number; mnq_age?:number; samples?:Record<string,number>;
   at:number; break_at:number; kind:"break"|"reclaim"; side:"high"|"low"; level:number; extreme:number;
   held:number; observed:number; qqq_held:boolean|null; divergent:boolean|null; absorption:boolean|null;
   before:Moment|null; during:Moment; after:Moment|null;
 }
 export interface Participation {
+  at?:number; market?:string|null; mnq_age?:number|null;
   session:string; up:number; down:number; flat:number; covered:number; total:number;
   momentum:number|null; mnq_momentum:number|null; above_vwap:number; vwap_count:number; divergent:number;
   stocks:Stock[]; qqq:Stock|null; event:Sweep|null;
@@ -36,6 +38,8 @@ interface OptionFlow {
   by_strike:{strike:number; premium:number}[]; by_expiry:{day:string; premium:number}[];
 }
 export interface Model {
+  matched?:{version:number; contracts:number; prior_at:number; expirations:string[];
+    gamma_oi:number; previous_gamma_oi:number; net:number|null; change:number|null};
   status:"live"|"stale"|"closed"|"unavailable"; quoted?:number|null; contracts?:number;
   sources?:{public:number; webull:number};
   spot?:number|null; spot_source?:"cash"|"parity"|null; spot_at?:number|null;
@@ -77,10 +81,12 @@ export interface Health {
   endpoints:Record<string,{rpm:number; target:number; limit:number; errors:number; throttles:number; retry:number; status:string; last_ok?:number}>;
 }
 export interface ContextFeed {
+  vix_cash?:{price:number; at:number};
   status:"active"|"unavailable"|"stale"; server_time:number; at?:number; contract?:string;
   participation?:Participation; options?:Models; health?:Health;
 }
 export interface ContextView {
+  vixCash?:ContextFeed["vix_cash"];
   status:string; lines:QqqLine[]; health?:Health; at?:number; expires?:number;
   participation?:Participation; options?:Models;
 }
@@ -89,7 +95,7 @@ export function eventName(e:Sweep) {
   return (e.side === "low" ? "Low" : "High")+(e.kind === "break" ? " break" : " reclaim");
 }
 export function held(e:Sweep) {
-  return e.observed ? e.held+"/"+e.observed+" held" : "No stock coverage";
+  return e.divergent == null ? "Unavailable · "+e.observed+"/8 valid" : e.held+"/"+e.observed+" held";
 }
 export function qqqHeld(e:Sweep) {
   return e.qqq_held == null ? "QQQ unavailable" : e.qqq_held ? "QQQ held" : "QQQ broke";
@@ -109,12 +115,12 @@ function ndxLines(model:Model, clockOffset:number, overlaps:boolean):QqqLine[] {
     const type = side === "C" ? "Call" : side === "P" ? "Put" : "Flip";
     lines.push({
       id:"ndx:"+side+":"+strike, price, quoted:model.quoted!, clockOffset,
-      label:(estimate ? "NDX est. " : "NDX ")+type+(overlap ? " ◆" : ""),
-      color:overlap ? "#efbf69" : side === "C" ? "#ff9997" : side === "P" ? "#62dac6" : "#be94ff",
+      label:(estimate ? "NDX est. " : "NDX ")+type,
+      color:side === "C" ? "#ff9997" : side === "P" ? "#62dac6" : "#be94ff",
       source:providers+" options", freshness:"Latest quote ", dashed:true, secondary:false, muted:false,
       detail:["NDX "+px(strike)+" · MNQ basis "+signed(model.basis!)+" pts",
         reference+" paired with MNQ"+(model.basis_at ? " · "+etClock.format(model.basis_at*1000)+" ET" : ""),
-        detail, ...(overlap ? ["Within 5 pts of "+overlap] : [])],
+        detail+" · rotating sample", ...(overlap ? ["Within 5 pts of "+overlap+" · uncalibrated"] : [])],
     });
   }
   for (const wall of model.walls ?? []) add(wall,wall.side,"Modeled wall · daily OI "+count(wall.oi));
@@ -136,6 +142,9 @@ export function contextView(feed:ContextFeed, contract:string, start:number, ove
   let deadline = at+8;
   if (!(now < deadline)) return stale;
   const options:Models = {};
+  const cash = feed.vix_cash;
+  const vixCash = cash && cash.price > 0 && cash.at <= server && cash.at+4 > now ? cash : undefined;
+  if (vixCash) deadline = Math.min(deadline,vixCash.at+4);
   const participation = feed.participation && {...feed.participation};
   const lines:QqqLine[] = [];
   for (const symbol of symbols) {
@@ -155,6 +164,7 @@ export function contextView(feed:ContextFeed, contract:string, start:number, ove
           deadline = Math.min(deadline,model.spot_at+4);
         } else {
           live.spot = live.net = live.net_change = live.flip = null;
+          if (live.matched) live.matched = {...live.matched,net:null,change:null};
           live.walls = model.walls?.map(w => ({...w,exposure:null}));
           live.expirations = model.expirations?.map(x => ({...x,net:null}));
           live.concentrations = model.concentrations?.map(c => ({...c,exposure:null}));
@@ -179,7 +189,7 @@ export function contextView(feed:ContextFeed, contract:string, start:number, ove
   if (comparison) options.comparison = {
     spx:options.SPX?.status === "live" && options.SPX.spot != null ? comparison.spx : null,
     spy:options.SPY?.status === "live" ? comparison.spy : null,
-    vix:options.VIX?.status === "live" ? comparison.vix : null,
+    vix:options.VIX?.status === "live" && options.VIX.iv_change != null ? comparison.vix : null,
   };
   const event = participation?.event;
   if (participation && event) {
@@ -196,7 +206,7 @@ export function contextView(feed:ContextFeed, contract:string, start:number, ove
       });
     }
   }
-  return {status:"Active", lines, health, at, expires:deadline-clockOffset, participation, options};
+  return {status:"Active", lines, health, at, expires:deadline-clockOffset, participation, options, vixCash};
 }
 
 export function useContextFeed(desk:Desk, layout:Layout) {

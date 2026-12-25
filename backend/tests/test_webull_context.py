@@ -121,6 +121,10 @@ def test_archive_and_authenticated_read_are_independent_of_user_activity(tmp_pat
         result = asyncio.run(terminal_context(response, contract=CASH, user="viewer"))
         assert response.headers["Cache-Control"] == "private, no-store"
         assert result["contract"] == CASH and result["status"] == "active"
+        frame["index_cash"]["VIX"] = dict(price=17.25, at=NOW)
+        assert study.view(OWNER, CONTRACT, NOW+1)["vix_cash"] == dict(at=NOW, price=17.25)
+        assert "vix_cash" not in study.view(OWNER, CONTRACT, NOW+4)
+        assert "vix_cash" not in study.view("another", CONTRACT, NOW+1)
         assert "health" not in asyncio.run(terminal_context(Response(), contract=CASH, user="another"))
         assert study.view(OWNER, CONTRACT.replace("H27", "M27"), NOW+1)["status"] == "unavailable"
         assert study.view(OWNER, CONTRACT, NOW+9)["status"] == "stale"
