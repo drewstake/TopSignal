@@ -143,7 +143,11 @@ it("keeps intelligence collapsed and requires explicit choices for extra overlay
   fireEvent.click(clockCheck);
   expect(screen.getByText(/Options close.*Gamma error 1.2%.*Delta MAE 0.0023/)).toBeTruthy();
   expect(screen.getByText(/Archive failures since start 2/)).toBeTruthy();
-  expect(screen.getByText(/20 contracts · — premium/)).toBeTruthy();
+  const estimate = screen.getByText(/Snapshot estimate.*20 contracts · — inferred premium/);
+  expect(estimate.closest("details")?.open).toBe(false);
+  fireEvent.click(estimate);
+  expect(screen.getByText(/Individual executions can differ/)).toBeTruthy();
+  expect(screen.getByText(/Estimated buy \/ sell — \/ — · Priced 0 · Classified 0/)).toBeTruthy();
   fireEvent.click(screen.getByText(/Webull comparison/));
   expect(screen.getByText(/85 ms this sweep/)).toBeTruthy();
   expect(screen.getByText(/5\/6 valid Webull responses · 3 synchronized/)).toBeTruthy();
