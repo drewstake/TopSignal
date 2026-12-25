@@ -108,6 +108,43 @@ def summarize(rows, contract, live):
     return dict(buckets=buckets, boundaries=boundaries, first=first, last=last)
 
 
+def open_cache(root, owner):
+    cache_dir = safe_path(root.parent/'session-orderflow-v1'/owner, root.parent)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    path = safe_path(cache_dir/'segments.sqlite3', root.parent)
+    if shutil.disk_usage(cache_dir).free < 1024**3:
+        return None
+    db = sqlite3.connect(path, timeout=.1)
+    try:
+        db.execute('PRAGMA journal_mode=DELETE')
+        size = db.execute('PRAGMA page_size').fetchone()[0]
+        if MAX_CACHE_BYTES < 3*size:
+            db.close()
+            return None
+        db.execute(f'PRAGMA max_page_count={MAX_CACHE_BYTES//size}')
+        db.execute('CREATE TABLE IF NOT EXISTS segments (key TEXT PRIMARY KEY, summary TEXT NOT NULL)')
+        return db
+    except Exception:
+        db.close()
+        raise
+
+
+def cache_summary(db, key, encoded):
+    for attempt in range(2):
+        try:
+            with db:
+                db.execute('INSERT OR REPLACE INTO segments VALUES (?,?)', (key, encoded))
+            return
+        except sqlite3.OperationalError as exc:
+            if attempt or getattr(exc, 'sqlite_errorcode', None) != sqlite3.SQLITE_FULL:
+                raise
+            # Bound the retry and evict only reproducible summaries.
+            with db:
+                db.execute('''DELETE FROM segments WHERE rowid IN
+                    (SELECT rowid FROM segments ORDER BY rowid LIMIT
+                        (SELECT max(1,count(*)/4) FROM segments))''')
+
+
 def flow_window(buckets, start, end):
     totals = empty_bucket()
     for at, values in buckets.items():
@@ -147,16 +184,10 @@ def read_session_flow(root, query, *, now=None, max_read_bytes=MAX_READ_BYTES, m
     validated_runs = set()
     try:
         if selected:
-            cache_dir = safe_path(root.parent/'session-orderflow-v1'/owner, root.parent)
-            cache_dir.mkdir(parents=True, exist_ok=True)
-            path = safe_path(cache_dir/'segments.sqlite3', root.parent)
-            if shutil.disk_usage(cache_dir).free < 1024**3:
-                raise ValueError('Insufficient free space for bounded derived summaries')
-            connection = sqlite3.connect(path, timeout=1)
-            connection.execute('PRAGMA journal_mode=DELETE')
-            size = connection.execute('PRAGMA page_size').fetchone()[0]
-            connection.execute(f'PRAGMA max_page_count={MAX_CACHE_BYTES//size}')
-            connection.execute('CREATE TABLE IF NOT EXISTS segments (key TEXT PRIMARY KEY, summary TEXT NOT NULL)')
+            try:
+                connection = open_cache(root, owner)
+            except (OSError, sqlite3.Error):
+                connection = None
         for offset, (first, last, marker, manifest) in enumerate(selected):
             if time.monotonic() >= deadline:
                 pending += len(selected) - offset
@@ -183,10 +214,16 @@ def read_session_flow(root, query, *, now=None, max_read_bytes=MAX_READ_BYTES, m
                 material = [CACHE_VERSION, root_identity, contract, live, manifest,
                             file_identity[3], file_identity[4], file_identity[1]]
                 key = hashlib.sha256(json.dumps(material, sort_keys=True).encode()).hexdigest()
-                cached = connection.execute('SELECT summary FROM segments WHERE key=?', (key,)).fetchone()
-                if cached:
-                    summary = json.loads(cached[0])
-                else:
+                summary = None
+                if connection:
+                    try:
+                        cached = connection.execute('SELECT summary FROM segments WHERE key=?', (key,)).fetchone()
+                        if cached:
+                            summary = json.loads(cached[0])
+                    except (sqlite3.Error, ValueError):
+                        connection.close()
+                        connection = None
+                if summary is None:
                     if read_bytes+manifest['uncompressed_bytes'] > max_read_bytes:
                         pending += 1
                         continue
@@ -195,8 +232,12 @@ def read_session_flow(root, query, *, now=None, max_read_bytes=MAX_READ_BYTES, m
                     encoded = json.dumps(summary, separators=(',', ':'), allow_nan=False)
                     if len(encoded) > 256*1024:
                         raise ValueError('Summary exceeds bound')
-                    connection.execute('INSERT INTO segments VALUES (?,?)', (key, encoded))
-                    connection.commit()
+                    if connection:
+                        try:
+                            cache_summary(connection, key, encoded)
+                        except sqlite3.Error:
+                            connection.close()
+                            connection = None
                 processed += 1
                 if not summary['first']:
                     continue  # Another delivery cannot suppress this delivery's observations.

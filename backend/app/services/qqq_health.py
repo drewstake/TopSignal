@@ -241,6 +241,8 @@ class Health:
         values.append(round(elapsed*1000))
         typical, p95 = distribution(values.copy())
         self.archives[name] = dict(ms=values[-1], pending=pending, median_ms=typical, p95_ms=p95,
+                                   state="degraded" if failed else "ok",
+                                   last_commit=prior.get("last_commit") if failed else time.time(),
                                    failures=prior.get("failures", 0)+int(failed))
 
     def view(self):

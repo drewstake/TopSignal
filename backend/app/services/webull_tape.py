@@ -230,6 +230,8 @@ class Batch:
         self.activity = {}
         self.pending = deque()
         self.latency = Latency()
+        self.retry_at = 0.
+        self.db = None
 
     def receive(self, client, userdata, msg):
         received = time.time_ns()
@@ -245,6 +247,7 @@ class Batch:
             row = decode(msg.topic, msg.payload, received)
             self.rows.append((self.capture, *row))
             self.activity["last_"+msg.topic+"_ns"] = received
+            self.health["last_data_ns"] = received
             telemetry.stream = {**telemetry.stream, msg.topic: received/1e9}
             if msg.topic == "quote":
                 quotes.append(self.owner, (row[9], row[11], row[2], received))
@@ -257,6 +260,17 @@ class Batch:
     def flush(self, db, rows):
         started = time.monotonic()
         try:
+            if isinstance(db, Path):
+                if started < self.retry_at:
+                    self.health["uncommitted"] += len(rows)
+                    return
+                if self.db is None:
+                    db.mkdir(parents=True, exist_ok=True)
+                    self.db = sqlite3.connect(db/"qqq.sqlite3", timeout=1, check_same_thread=False)
+                    prepare(self.db, db)
+                else:
+                    capacity(db)
+                db = self.db
             for attempt in range(2):
                 try:
                     with db:
@@ -268,28 +282,50 @@ class Batch:
                     if attempt or (getattr(exc, "sqlite_errorcode", 0) & 255) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
                         raise
                     time.sleep(.05)
-        except Exception:
+        except Exception as exc:
             self.health["uncommitted"] += len(rows)
+            self.health["archive_error"] = type(exc).__name__
             telemetry.archive("tape", time.monotonic()-started, len(self.pending), True)
-            raise
+            self.retry_at = time.monotonic()+30
+            self.close()
+            return
+        self.health.update(archive_error=None, last_commit=time.time())
         for _, at, kind, *_ in rows:
             self.health[kind] += 1
             self.health["last_"+kind+"_ns"] = at
         telemetry.archive("tape", time.monotonic()-started, len(self.pending))
 
+    def close(self):
+        if self.db is not None:
+            try:
+                self.db.close()
+            except sqlite3.Error:
+                self.health["archive_error"] = "close_failed"
+            self.db = None
+
     def submit(self, db, worker, *, drain=False):
         """One ordered writer, bounded queue. Only committed counts enter status."""
+        while self.pending and self.pending[0].done():
+            self.pending.popleft().result()
         if self.rows:
-            self.pending.append(worker.submit(self.flush, db, self.rows))
+            if len(self.pending) >= 16 and not drain:
+                self.health["uncommitted"] += len(self.rows)
+                self.health["archive_error"] = "backlog"
+                telemetry.archive("tape", 0, len(self.pending), True)
+            else:
+                self.pending.append(worker.submit(self.flush, db, self.rows))
             self.rows = []
-        while self.pending and (drain or len(self.pending) >= 16 or self.pending[0].done()):
+        while self.pending and (drain or self.pending[0].done()):
             self.pending.popleft().result()
 
 
 def report(folder, health, state):
     tmp = folder/"status.json.tmp"
-    tmp.write_text(json.dumps(dict(health, at=time.time(), state=state)), encoding="utf8")
-    tmp.replace(folder/"status.json")
+    try:
+        tmp.write_text(json.dumps(dict(health, at=time.time(), state=state)), encoding="utf8")
+        tmp.replace(folder/"status.json")
+    except OSError:
+        health["status_failures"] = health.get("status_failures", 0)+1
 
 
 def check_activity(health, subscribed, now):
@@ -348,9 +384,7 @@ def stream(stop, path, owner, folder, health):
     quotes.reset(owner)
     client = stream_client(cfg, batch.capture, batch.receive)
     health.update(capture=batch.capture, provider_drop=None, heartbeat=None, latency=batch.latency.snapshot())
-    with closing(sqlite3.connect(folder/"qqq.sqlite3", timeout=1, check_same_thread=False)) as db, \
-            ThreadPoolExecutor(max_workers=1, thread_name_prefix="qqq-tape-archive") as worker:
-        prepare(db, folder)
+    with closing(batch), ThreadPoolExecutor(max_workers=1, thread_name_prefix="qqq-tape-archive") as worker:
         try:
             report(folder, health, "connecting")
             if not connect(client, stop) or not enroll(stop, cfg, batch.capture):
@@ -365,10 +399,9 @@ def stream(stop, path, owner, folder, health):
                     raise FeedFailure("disconnected")
                 now = time.monotonic()
                 if now >= flush_at or len(batch.rows) >= 256:
-                    batch.submit(db, worker)
+                    batch.submit(folder, worker)
                     flush_at = now+1
                 if now >= check_at:
-                    capacity(folder)
                     if path.stat().st_mtime_ns != revision or owner_hash(folder.parent.parent) != owner:
                         raise FeedFailure("configuration_changed")
                     check_activity(batch.activity, subscribed, time.time())
@@ -387,7 +420,7 @@ def stream(stop, path, owner, folder, health):
                 client.disconnect()
             finally:
                 try:
-                    batch.submit(db, worker, drain=True)
+                    batch.submit(folder, worker, drain=True)
                 finally:
                     health["uncommitted"] += len(batch.rows)
 
@@ -408,7 +441,6 @@ def record(stop, path, root):
                 return  # fail closed until operator reviews the owner change
             previous = owner
             folder = root/PURPOSE/owner
-            folder.mkdir(parents=True, exist_ok=True)
             stream(stop, path, owner, folder, health)
             report(folder, health, "stopped")
         except Exception as exc:

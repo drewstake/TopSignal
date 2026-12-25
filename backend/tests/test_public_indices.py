@@ -271,3 +271,18 @@ def test_research_errors_are_private_and_yield_to_shared_retry_after(setup, monk
     else:
         assert not client.paused and not client.retry_at
         assert feed.rotation.select(NOW)[0] == "option-expirations"
+
+
+def test_public_snapshot_archive_failure_alone_does_not_stop_live_index_reads(setup, monkeypatch):
+    collector, client, feed = setup
+    collector.chain_warning = True
+    assert indices.room(collector, OWNER, NOW, time.monotonic())
+    feed.last_poll, feed.last_data = NOW, NOW-35
+    feed.publish("polling")
+    assert feed.status["state"] == "stale"
+    assert feed.status["last_poll"] > feed.status["last_data"]
+    feed.last_data = NOW
+    feed.publish("polling")
+    assert feed.status["state"] == "polling"
+    collector.storage_warning = True
+    assert not indices.room(collector, OWNER, NOW, time.monotonic())

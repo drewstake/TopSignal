@@ -481,3 +481,15 @@ def test_unreadable_closing_progress_falls_back_to_full_pass(tmp_path, payload):
     assert status == {"resume_failed": True}
     assert rotation.next(state, True) == [CODE, PUT]
     assert not state.pending and not state.webull
+
+
+def test_public_full_archive_continues_valuation_then_recovers(tmp_path, monkeypatch):
+    collector, client = sweep_fixture(monkeypatch)
+    monkeypatch.setattr(chain, "MAX_BYTES", 4096)
+    asyncio.run(collector.cycle(client, None, tmp_path, None))
+    assert collector.committed and collector.chain_warning
+    assert chain.book(OWNER, DAY).public[CODE] == PUBLIC
+    assert feed.health.archives["public"]["state"] == "degraded"
+    monkeypatch.setattr(chain, "MAX_BYTES", 1024**2)
+    asyncio.run(collector.cycle(client, None, tmp_path, None))
+    assert not collector.chain_warning and feed.health.archives["public"]["state"] == "ok"

@@ -189,12 +189,16 @@ class TotalsRecorder:
 
     def append(self, *args, **kwargs):
         event = self.raw.append(*args, **kwargs)
+        self.derive(event)
+        return event
+
+    def derive(self, event):
+        """Consume a raw receipt without taking ownership of its writer."""
         row = self.book.apply(event)
         if row is not None:
             self.totals.append(event['contract_id'], 'book_totals', row,
                                received_at=event['received_at'], monotonic_ns=event['monotonic_ns'])
             self.latest = dict(row, received_at=event['received_at'])
-        return event
 
     def tick(self):
         self.raw.tick()

@@ -266,6 +266,8 @@ class _ContractChannel:
     subscribers: set[asyncio.Queue[dict[str, Any]]] = field(default_factory=set)
     market_open: bool | None = None
     last_state: dict[str, Any] | None = None
+    last_depth_at: float | None = None
+    depth_expected_since: float | None = None
 
 
 class TimedDepthQueue(asyncio.Queue):
@@ -957,6 +959,22 @@ class ProjectXMarketDepthSession:
                 # Rebuild the shared connection from the contracts still open.
                 # Closed channels remain attached to SSE and receive no depth.
                 return
+            self._check_depth_activity(asyncio.get_running_loop().time())
+
+    def _check_depth_activity(self, now: float) -> None:
+        # Only MNQ has a steady depth expectation. Thin contracts and trade-only
+        # subscriptions must not reset other deliveries on the shared transport.
+        if self._stream_kind != "depth":
+            return
+        for contract, channel in self._channels.items():
+            if not contract.startswith("CON.F.US.MNQ.") or not channel.market_open:
+                continue
+            if channel.depth_expected_since is None:
+                channel.depth_expected_since = now
+            since = channel.last_depth_at if channel.last_depth_at is not None else channel.depth_expected_since
+            if now - since >= 30:
+                self._healthy_connection_generation = None
+                raise ConnectionError("MNQ depth silent during open session")
 
     async def _send_keepalives(self, websocket: Any, generation: int) -> None:
         while True:
@@ -1010,6 +1028,7 @@ class ProjectXMarketDepthSession:
             if event_data is None:
                 return
             if not event_data.get("reset"):
+                channel.last_depth_at = asyncio.get_running_loop().time()
                 self._healthy_connection_generation = self._connection_generation
             if event_data.get("reset"):
                 # Provider resets can reuse timestamps and level values. The
@@ -1025,6 +1044,7 @@ class ProjectXMarketDepthSession:
     async def _clear_books_for_reconnect(self) -> None:
         async with self._lock:
             for channel in self._channels.values():
+                channel.last_depth_at = channel.depth_expected_since = None
                 self._observe("capture_gap", contract_id=channel.book.contract_id, reason="connection_reset", source_epoch=self._observation_epoch)
                 snapshot = channel.book.clear_for_reconnect()
                 if snapshot is not None:
@@ -1324,6 +1344,8 @@ class ProjectXMarketDepthSession:
             "server_time": datetime.now(timezone.utc).isoformat(),
             "state": state,
             "upstream_idle_ms": upstream_idle_ms,
+            "depth_idle_ms": (None if not channel or channel.last_depth_at is None
+                              else max(0, round((now-channel.last_depth_at)*1000))),
             "connected_for_ms": connected_for_ms,
         }
 

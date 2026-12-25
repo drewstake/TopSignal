@@ -37,6 +37,8 @@ class HistoryIndex:
             raise OSError('History cache free-space reserve')
         self.db = sqlite3.connect(self.path, timeout=.1)
         page_size = self.db.execute('PRAGMA page_size').fetchone()[0]
+        if MAX_BYTES < 8*page_size:
+            raise OSError('Insufficient pages for optional history index')
         self.db.execute(f'PRAGMA max_page_count={MAX_BYTES // page_size}')
         self.db.execute('PRAGMA cache_size=-2048')
         self.db.executescript('''
@@ -63,15 +65,39 @@ class HistoryIndex:
         return {p: json.loads(m) for p, m in self.db.execute(
             'SELECT path,manifest FROM markers WHERE root=? AND run=?', (str(self.root), str(run)))}
 
-    def save_partial(self, run, manifests):
+    def evict(self, count):
+        # Remove only derived entries. Invalidate every affected signature
+        # before evicting any marker, so partial inventories are never hits.
         with self.db:
+            self.db.execute('''DELETE FROM runs WHERE (root,run) IN
+                (SELECT root,run FROM markers ORDER BY last,rowid LIMIT ?)''', (count,))
+            self.db.execute('''DELETE FROM markers WHERE rowid IN
+                (SELECT rowid FROM markers ORDER BY last,rowid LIMIT ?)''', (count,))
+
+    def save_partial(self, run, manifests):
+        if len(manifests) > MAX_MARKERS:
+            self.invalidate_run(run)
+            return False
+        try:
+            self._store(run, manifests)
+        except sqlite3.OperationalError as exc:
+            if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_FULL:
+                raise
+            self.evict(max(1, self.db.execute('SELECT count(*) FROM markers').fetchone()[0]//4))
+            return False
+        return True
+
+    def _store(self, run, manifests):
+        with self.db:
+            self.db.execute('DELETE FROM runs WHERE root=? AND run=?', (str(self.root), str(run)))
             self.db.executemany('''INSERT INTO markers VALUES(?,?,?,?,?,?,?)
                 ON CONFLICT(root,path) DO UPDATE SET owner=excluded.owner,first=excluded.first,
                     last=excluded.last,manifest=excluded.manifest WHERE manifest!=excluded.manifest''',
                 [(str(self.root), str(p), str(run), m.get('owner_hash'), m.get('first_received_at'),
                   m.get('last_received_at'), json.dumps(m)) for p, m in manifests])
-            if self.db.execute('SELECT count(*) FROM markers').fetchone()[0] > MAX_MARKERS:
-                raise OverflowError('History index capacity reached')
+            excess = self.db.execute('SELECT count(*) FROM markers').fetchone()[0] - MAX_MARKERS
+            if excess > 0:
+                self.evict(excess)
 
     def invalidate_run(self, run):
         with self.db:
@@ -80,22 +106,21 @@ class HistoryIndex:
 
     def save_run(self, run, before, manifests):
         # Directory changes during enumeration leave the run uncached for retry.
-        self.save_partial(run, manifests)
+        if not self.save_partial(run, manifests):
+            return
         after = signature(run)
         if before != after:
             return
         present = {str(p) for p, _ in manifests}
         with self.db:
-            for path in self.known(run):
+            known = self.known(run)
+            if not present.issubset(known):
+                return
+            for path in known:
                 if path not in present:
                     self.db.execute('DELETE FROM markers WHERE root=? AND path=?', (str(self.root), path))
             self.db.execute('INSERT OR REPLACE INTO runs VALUES(?,?,?)',
                 (str(self.root), str(run), json.dumps(after)))
-
-    def manifests(self, owner):
-        return [(Path(p), json.loads(m)) for p, m in self.db.execute(
-            'SELECT path,manifest FROM markers WHERE root=? AND owner=? ORDER BY first,path',
-            (str(self.root), owner))]
 
     def remove_missing_runs(self, present):
         rows = self.db.execute('SELECT run FROM runs WHERE root=?', (str(self.root),)).fetchall()

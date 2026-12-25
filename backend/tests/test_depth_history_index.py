@@ -136,3 +136,33 @@ def test_warm_points_recheck_raw_child_reparse_metadata(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, 'stat', altered)
     result = read(tmp_path)
     assert result['points'] == [] and result['skipped_segments'] == 1
+
+
+def test_tiny_index_limits_read_verified_sources_and_never_cache_a_partial_run(tmp_path, monkeypatch):
+    from tools import depth_history_index as cache
+    capture(tmp_path)
+    expected = reader.read_history(tmp_path/'totals', dict(owner_hash=OWNER))['points']
+    assert expected
+    monkeypatch.setattr(cache, "MAX_BYTES", 4096)
+    assert read(tmp_path)['points'] == expected
+    monkeypatch.setattr(cache, "MAX_BYTES", MAX_BYTES)
+    monkeypatch.setattr(cache, "MAX_MARKERS", 0)
+    for _ in range(2):
+        assert read(tmp_path)['points'] == expected
+    with sqlite3.connect(tmp_path/'index/history.sqlite3') as db:
+        assert db.execute('SELECT count(*) FROM markers').fetchone() == (0,)
+        assert db.execute('SELECT count(*) FROM runs').fetchone() == (0,)
+
+
+
+def test_point_eviction_still_bounds_derived_payload_bytes(tmp_path, monkeypatch):
+    from tools import depth_history_index as cache
+    monkeypatch.setattr(cache, "MAX_BYTES", 128*1024)
+    with cache.HistoryIndex(tmp_path/"index.sqlite3", tmp_path) as index:
+        import random
+        rng = random.Random(7)
+        for i in range(20):
+            index.save_points(str(i), "all", "v1", [rng.randbytes(4096).hex()])
+        assert index.load_points("0", "all", "v1") is None
+        assert index.load_points("19", "all", "v1")
+        assert index.db.execute("SELECT sum(length(payload)) FROM points").fetchone()[0] <= cache.MAX_BYTES//2

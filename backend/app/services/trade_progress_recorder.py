@@ -140,6 +140,40 @@ class AccountRecordingHub(ProjectXHubRunner):
         super()._dispatch_signalr_invocation(stream_kind,frame)
 
 
+class LifecycleQueue(Queue):
+    """One receipt order with space reserved for non-price callbacks."""
+    def __init__(self, quote_limit=20000, reserve=2048):
+        super().__init__(quote_limit + reserve)
+        self.quote_limit = quote_limit
+
+    def _put(self, item):
+        if item[0] == "quote" and self._qsize() >= self.quote_limit:
+            # At saturation a newer quote may supersede the tail, never
+            # a lifecycle observation or a price preceding one.
+            kind, previous, _ = self.queue[-1]
+            if kind == "quote" and previous.get("contractId") == item[1].get("contractId"):
+                self.queue[-1] = item
+            raise Full
+        super()._put(item)
+
+    def compact(self):
+        """Writer only. Retain the latest mark per delivery at its original position."""
+        with self.mutex:
+            prices = set()
+            keep = deque()
+            for event in reversed(self.queue):
+                if event[0] == "quote":
+                    contract = event[1].get("contractId")
+                    if contract in prices:
+                        continue
+                    prices.add(contract)
+                keep.appendleft(event)
+            removed = len(self.queue) - len(keep)
+            self.queue = keep
+            self.unfinished_tasks -= removed
+            return removed
+
+
 class AccountRecorder:
     def __init__(self, owner, account, points, client_factory, *, market=None, committer=None):
         from .projectx_streaming_runtime import StreamingRuntime
@@ -151,12 +185,14 @@ class AccountRecorder:
         self.stop_event = threading.Event()
         self.last_contract = _read_with_retry(self.stop_event, _last_contract, owner, account)
         self.committer = committer
-        self.queue = Queue(maxsize=20000)
+        self.queue = LifecycleQueue()
+        self.quiescing = threading.Event()
         self.overflow = threading.Event()
         self.refresh = threading.Event()
         self.metrics_lock = threading.Lock()
         self.metrics = dict(process_started_at=store.now(), queue_overflow_events=0,
             discarded_after_overflow=0, discarded_after_write_failure=0,
+            coalesced_quotes=0, lost_lifecycle_events=0, last_loss_at=None, first_loss_at=None,
             snapshot_failures=0, snapshot_successes=0, reconnects=0,
             commit_failures=0, commit_busy_retries=0, last_write_error=None,
             last_commit_seconds=None, max_commit_seconds=0,
@@ -177,12 +213,18 @@ class AccountRecorder:
             self.submit(topic,dict(payload))
 
     def submit(self, kind, payload):
+        if self.quiescing.is_set() and kind == "quote":
+            return
         try:
             self.queue.put_nowait((kind, payload, store.now()))
         except Full:
-            self.overflow.set()
             with self.metrics_lock:
                 self.metrics['queue_overflow_events'] += 1
+                self.metrics['coalesced_quotes' if kind == 'quote' else 'lost_lifecycle_events'] += 1
+                self.metrics['last_loss_at'] = store.now()
+                self.metrics['first_loss_at'] = self.metrics['first_loss_at'] or self.metrics['last_loss_at']
+            self.overflow.set()
+            self.refresh.set()
 
     def connection(self, stream, reason):
         if reason.startswith('connected'):
@@ -204,16 +246,23 @@ class AccountRecorder:
         self.snapshot_thread.start()
 
     def stop(self):
-        self.stop_event.set()
+        self.quiescing.set()
         self.refresh.set()
         stopped = self.runtime.stop()
         self.snapshot_thread.join(timeout=20)
+        if not stopped or self.snapshot_thread.is_alive():
+            return False
+        # Keep the writer alive until the last user callback and in-flight
+        # reconciliation have been admitted. The manager still owns the lock.
+        self.stop_event.set()
         self.thread.join(timeout=5)
         return stopped and not self.thread.is_alive() and not self.snapshot_thread.is_alive()
 
     def reconcile(self):
-        while not self.stop_event.is_set():
+        while not self.stop_event.is_set() and not self.quiescing.is_set():
             self.refresh.clear()
+            if self.quiescing.is_set():
+                return
             started = store.now()
             try:
                 rows = self.client_factory().search_open_positions(account_id=self.account)
@@ -253,9 +302,19 @@ class AccountRecorder:
         engine = None
         last_flush = last_disk = 0
         storage_error = False
-        while not self.stop_event.is_set():
+        stopping_failures = 0
+        retry_commit = None
+        while not self.stop_event.is_set() or not self.queue.empty() or retry_commit is not None:
             try:
                 at = store.now()
+                if retry_commit is not None:
+                    # The transaction rolled back. Retry the same engine buffers
+                    # before admitting more work or advancing receipt cursors.
+                    self.flush(engine, **retry_commit)
+                    retry_commit = None
+                    engine.gap("storage_failure", store.now())
+                    self.refresh.set()
+                    last_flush = 0
                 if engine is None or at-last_disk>=10:
                     _read_with_retry(self.stop_event, store.verify_destination)
                     last_disk = at
@@ -265,35 +324,27 @@ class AccountRecorder:
                         engine.shared_quote = self.market.quote_at
                     if storage_error:
                         engine.gap("storage_failure", at)
-                        # Events received during the failure cannot establish a continuous path.
-                        while True:
-                            try:
-                                self.queue.get_nowait()
-                                with self.metrics_lock:
-                                    self.metrics['discarded_after_write_failure'] += 1
-                            except Empty:
-                                break
+                        storage_error = False
                         self.refresh.set()
                     engine.connected = {k: v == "connected" for k,v in self.connection_states().items()}
                     for key in ("market", "user"):
                         engine.connected.setdefault(key, False)
-                if self.overflow.is_set():
+                if self.overflow.is_set() or (self.stop_event.is_set() and self.queue.qsize() > 2000):
                     self.overflow.clear()
+                    discarded = self.queue.compact()
+                    with self.metrics_lock:
+                        self.metrics["coalesced_quotes"] += discarded
+                        self.metrics["discarded_after_overflow"] += discarded
                     engine.gap("queue_overflow", at)
-                    while True:
-                        try:
-                            self.queue.get_nowait()
-                            with self.metrics_lock:
-                                self.metrics['discarded_after_overflow'] += 1
-                        except Empty:
-                            break
                     self.refresh.set()
                 # Bound each drain so prices never starve periodic sampling/commits.
+                critical = False
                 for _ in range(2000):
                     try:
                         kind, payload, received = self.queue.get_nowait()
                     except Empty:
                         break
+                    critical |= kind != "quote"
                     if kind == "connection":
                         engine.connection(*payload, received)
                     elif kind == "snapshot":
@@ -322,7 +373,7 @@ class AccountRecorder:
                 self.tracker.warm_only = self.tracker.contracts - engine.active.keys()
                 for contract in set(engine.books) - self.tracker.contracts:
                     engine.books.pop(contract,None)
-                if at-last_flush>=1:
+                if critical or at-last_flush>=1 or self.stop_event.is_set():
                     healthy = all(engine.connected.values()) and engine.reconciled and not self.overflow.is_set()
                     if healthy and any(engine.observation(s, store.now())["issue"] for s in engine.active.values()):
                         healthy = False
@@ -335,8 +386,11 @@ class AccountRecorder:
                             positions_without_fresh_mark=sum(bool(engine.observation(s,store.now())['issue']) for s in engine.active.values()),
                             coverage_ready=healthy)
                     began = monotonic()
+                    retry_commit = dict(error=None if healthy else "stream_or_position_coverage_unavailable",
+                                        diagnostics=diagnostics)
                     try:
-                        self.flush(engine, error=None if healthy else "stream_or_position_coverage_unavailable", diagnostics=diagnostics)
+                        self.flush(engine, **retry_commit)
+                        retry_commit = None
                     except Exception:
                         with self.metrics_lock:
                             self.metrics['commit_failures'] += 1
@@ -349,12 +403,17 @@ class AccountRecorder:
                     last_flush = store.now()
                 self.stop_event.wait(.05)
             except Exception as exc:
-                # Reload only committed state. A failed transaction never advances
-                # durable sampling cursors; the restart gap includes its lost tail.
                 logger.error("trade_progress_recording_failed error_type=%s sqlite_code=%s",
                              type(exc).__name__, getattr(exc, 'sqlite_errorcode', None))
-                storage_error = True
-                engine = None
+                if retry_commit is None:
+                    storage_error = True
+                    engine = None
+                if self.stop_event.is_set():
+                    stopping_failures += 1
+                    if stopping_failures >= 3:
+                        logger.error("trade_progress_shutdown_gap queued=%s pending_commit=%s at=%s",
+                                     self.queue.qsize(), retry_commit is not None, store.now())
+                        return
                 self.stop_event.wait(2)
         if engine is not None:
             try:

@@ -502,6 +502,62 @@ def test_write_failure_is_atomic_and_recovery_flags_lost_tail(local):
     assert recovered.samples[0]["gap_start"]==T
 
 
+def test_saturated_quotes_cannot_displace_lifecycle_or_shutdown_drain(local, monkeypatch):
+    from app.services import trade_progress_recorder as runtime
+    monkeypatch.setattr(store, "verify_destination", lambda: {})
+    clock = [T]
+    monkeypatch.setattr(store, "now", lambda: clock[0])
+    worker = runtime.AccountRecorder("owner", 1, {"MNQ": 2}, lambda: None)
+    worker.runtime.runner.stream_states = {"market": "connected", "user": "connected"}
+    order = dict(id=11, accountId=1, contractId=C, creationTimestamp=iso(T), status=1, price=100, size=2)
+    worker.submit("order", order)
+    for _ in range(20000):
+        worker.submit("quote", quote(100, T))
+    worker.submit("position", pos())
+    clock[0] += 1
+    worker.submit("fill", dict(order, id=12, creationTimestamp=iso(T+1), profitAndLoss=0))
+    worker.submit("order", dict(order, status=3, updateTimestamp=iso(T+1)))
+    for _ in range(500):
+        worker.submit("quote", quote(101, T+1))
+    clock[0] += 1
+    worker.submit("position", pos(0, 0, T+2))
+    original = worker.flush
+    attempts = []
+
+    def failed_once(engine, **kwargs):
+        attempts.append(len(engine.events))
+        if len(attempts) == 1:
+            raise sqlite3.OperationalError("injected failed commit")
+        return original(engine, **kwargs)
+
+    monkeypatch.setattr(worker, "flush", failed_once)
+    worker.stop_event.set()
+    worker.run()
+    assert worker.queue.empty() and worker.metrics["coalesced_quotes"] >= 20000
+    assert not worker.metrics["lost_lifecycle_events"]
+    assert attempts[:2] == [3, 3]
+    with store.connect() as db:
+        assert [tuple(r) for r in db.execute(
+            "SELECT kind,broker_id FROM trade_progress_execution_events ORDER BY rowid"
+        )] == [("order", "11"), ("fill", "12"), ("order", "11")]
+        assert db.execute("SELECT COUNT(*) FROM trade_progress_fills").fetchone()[0] == 1
+        assert [tuple(r) for r in db.execute("SELECT opened,ended FROM trade_progress_positions")] == [(T, T+2)]
+    assert not ProgressEngine("owner", 1, {"MNQ": 2}).active
+
+
+def test_exhausted_critical_capacity_marks_interval_and_keeps_admitted_events(local, monkeypatch):
+    from app.services import trade_progress_recorder as runtime
+    worker = runtime.AccountRecorder("owner", 1, {}, lambda: None)
+    worker.queue = runtime.LifecycleQueue(1, 1)
+    worker.submit("position", pos())
+    worker.submit("order", {"id": 1})
+    worker.submit("order", {"id": 2})
+    assert worker.overflow.is_set() and worker.refresh.is_set()
+    assert worker.metrics["lost_lifecycle_events"] == 1
+    assert worker.metrics["first_loss_at"] <= worker.metrics["last_loss_at"]
+    assert [worker.queue.get_nowait()[0] for _ in range(2)] == ["position", "order"]
+
+
 def test_callbacks_are_bounded_nonblocking_and_connection_is_observed(local):
     from queue import Queue
     from app.services.trade_progress_recorder import AccountRecorder

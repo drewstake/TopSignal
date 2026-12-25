@@ -301,3 +301,18 @@ def test_read_deadline_stops_optional_processing_and_exposes_pending(tmp_path, m
     assert result['coverage']['status'] == 'building'
     assert result['coverage']['processed_segments'] == 1
     assert result['coverage']['pending_segments'] == 2
+
+
+def test_full_or_failing_cache_keeps_verified_flow(tmp_path, monkeypatch):
+    import sqlite3
+    from tools import read_session_flow as flow
+    write(tmp_path, [(1, 'trade', dict(type=0, price=100, volume=10)), (30.1, 'quote', {})])
+    monkeypatch.setattr(flow, "MAX_CACHE_BYTES", 4096)
+    first = read(tmp_path)
+    assert not first["coverage"]["pending_segments"]
+    monkeypatch.setattr(flow, "MAX_CACHE_BYTES", 1024**2)
+    def failure(*args):
+        raise sqlite3.OperationalError("simulated commit failure")
+    monkeypatch.setattr(flow, "cache_summary", failure)
+    second = read(tmp_path)
+    assert second["session"] == first["session"] and second["coverage"] == first["coverage"]

@@ -276,8 +276,9 @@ def read_history(root, query, *, deadline=None, cache_path=None):
     try:
         with optional_index(cache_path, root) as index:
             return _read_history(root, query, deadline=deadline, index=index)
-    except sqlite3.Error as exc:
-        raise RuntimeError('History cache is busy or unavailable. Retry shortly.') from exc
+    except sqlite3.Error:
+        check_deadline(deadline)
+        return _read_history(root, query, deadline=deadline)
 
 
 def _read_history(root, query, *, deadline=None, index=None):
@@ -308,6 +309,18 @@ def _read_history(root, query, *, deadline=None, index=None):
                 check_deadline(deadline)
                 present_runs.add(str(run))
                 if index is not None and index.run_current(run):
+                    # A later run may evict these markers. Pin the validated
+                    # inventory in this request before allowing further writes.
+                    for path, m in index.known(run).items():
+                        if m.get('owner_hash') != owner:
+                            continue
+                        try:
+                            first, last = timestamp(m['first_received_at']), timestamp(m['last_received_at'])
+                            if m['schema'] != 'mnq-depth-segment-v1' or m['synthetic'] is not False or first > last:
+                                raise ValueError('Invalid indexed segment')
+                            manifests.append((first, last, Path(path), m))
+                        except (ValueError, KeyError, TypeError):
+                            errors += 1
                     continue
                 before = signature(run)
                 safe_path(run, root)
@@ -333,23 +346,13 @@ def _read_history(root, query, *, deadline=None, index=None):
                         first, last = timestamp(m['first_received_at']), timestamp(m['last_received_at'])
                         if first > last:
                             raise ValueError('Invalid segment range.')
-                        if index is None:
-                            manifests.append((first, last, marker, m))
+                        manifests.append((first, last, marker, m))
                     except (ValueError, KeyError, OSError, TypeError):
                         errors += 1
                 if index is not None:
                     index.save_run(run, before, found)
         if index is not None:
             index.remove_missing_runs(present_runs)
-            for marker, m in index.manifests(owner):
-                check_deadline(deadline)
-                try:
-                    first, last = timestamp(m['first_received_at']), timestamp(m['last_received_at'])
-                    if m['schema'] != 'mnq-depth-segment-v1' or m['synthetic'] is not False or first > last:
-                        raise ValueError('Invalid indexed segment')
-                    manifests.append((first, last, marker, m))
-                except (ValueError, KeyError, TypeError):
-                    errors += 1
     manifests.sort(key=lambda entry: (entry[0], str(entry[2])))
     earliest = min((v[0] for v in manifests), default=None)
     latest = max((v[1] for v in manifests), default=None)

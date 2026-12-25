@@ -8,6 +8,8 @@ from pathlib import Path
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from queue import Empty, Full, Queue
+from threading import Lock, Thread
 import shutil
 
 SUBSCRIPTION_TIMEOUT_SECONDS = 15
@@ -205,6 +207,196 @@ def load_context(config):
     return local_context(config)
 
 
+class OrderedCapture:
+    """One bounded FIFO per writer. Only the raw writer assigns receipt indexes."""
+    def __init__(self, raw, totals=None, *, limit=8192, byte_limit=16*1024**2):
+        self.raw, self.pair = raw, totals
+        self.events = Queue(limit)
+        self.byte_limit = byte_limit
+        self.queued_bytes = 0
+        self.lock = Lock()
+        self.failure = self.loss = self.totals_failure = None
+        self.dropped = self.skipped = 0
+        self.derived = Queue(512)
+        self.derive_thread = None
+        if totals:
+            self.derive_thread = Thread(target=self._derive, daemon=True)
+            self.derive_thread.start()
+        self.writer = Thread(target=self._write, daemon=True)
+        self.writer.start()
+
+    def _derive(self):
+        try:
+            while True:
+                try:
+                    event = self.derived.get(timeout=0.5)
+                except Empty:
+                    self.pair.totals.tick()
+                    continue
+                if event is None:
+                    break
+                self.pair.derive(event)
+        except Exception as exc:
+            self.totals_failure = type(exc).__name__
+            self.skipped += 1
+        finally:
+            try:
+                self.pair.totals.close()
+            except Exception as exc:
+                self.totals_failure = type(exc).__name__
+
+    def _write(self):
+        try:
+            while True:
+                try:
+                    item = self.events.get(timeout=0.5)
+                except Empty:
+                    self.raw.tick()
+                    continue
+                if item is None:
+                    break
+                if item == "seal":
+                    self.raw.seal()
+                    continue
+                args, stamps, size = item
+                with self.lock:
+                    self.queued_bytes -= size
+                before = self.raw.index
+                try:
+                    event = self.raw.append(*args, **stamps)
+                except ValueError:
+                    if self.raw.index != before:
+                        raise
+                    event = self.raw.append(args[0], "gap", {"reason": "invalid_or_oversized_payload"}, **stamps)
+                if self.pair:
+                    if not self.totals_failure:
+                        try:
+                            self.derived.put_nowait(event)
+                        except Full:
+                            # Do not join observations across a missing input.
+                            self.totals_failure = "totals_backlog"
+                    if self.totals_failure:
+                        self.skipped += 1
+            self.raw.close()
+        except Exception as exc:
+            self.failure = exc
+
+    def check(self):
+        if self.failure:
+            raise self.failure
+
+    def _put(self, item):
+        while True:
+            self.check()
+            try:
+                self.events.put(item, timeout=0.1)
+                return
+            except Full:
+                continue
+
+    def _gap(self, wait=False):
+        if self.loss:
+            contract, stamps, data = self.loss
+            item = ((contract, "gap", data), stamps, 0)
+            if wait:
+                self._put(item)
+            else:
+                self.events.put_nowait(item)
+            self.loss = None
+
+    def append(self, contract, kind, payload, *, received_at=None, monotonic_ns=None):
+        self.check()
+        stamps = dict(received_at=received_at or utc(),
+                      monotonic_ns=time.monotonic_ns() if monotonic_ns is None else monotonic_ns)
+        if kind in {"depth", "quote", "trade"} and payload.get("contractId", contract) != contract:
+            kind, payload = "gap", {"reason": "delivery_mismatch"}
+        size = len(json.dumps(payload, separators=(",", ":")))
+        if size > 70000:
+            kind, payload, size = "gap", {"reason": "invalid_or_oversized_payload"}, 0
+        try:
+            self._gap()
+            with self.lock:
+                if self.queued_bytes + size > self.byte_limit:
+                    raise Full
+                self.events.put_nowait(((contract, kind, payload), stamps, size))
+                self.queued_bytes += size
+        except Full:
+            self.dropped += 1
+            if not self.loss:
+                self.loss = (contract, stamps, dict(reason="raw_writer_backlog", lost=0))
+            self.loss[2].update(lost=self.loss[2]["lost"]+1, through=stamps["received_at"])
+
+    def seal(self):
+        self._gap(wait=True)
+        self._put("seal")
+
+    def close(self):
+        try:
+            if not self.failure:
+                self._gap(wait=True)
+                self._put(None)
+            self.writer.join()
+            self.check()
+        finally:
+            if self.derive_thread:
+                if self.derive_thread.is_alive():
+                    try:
+                        self.derived.put(None, timeout=1)
+                    except Full:
+                        self.totals_failure = "totals_shutdown_backlog"
+                self.derive_thread.join(timeout=2)
+                if self.derive_thread.is_alive():
+                    self.totals_failure = "totals_shutdown_timeout"
+
+    def status(self):
+        status = (self.pair or self.raw).status()
+        loss = self.loss
+        if self.pair and self.totals_failure:
+            status["contract_totals"].update(enabled=False, error=self.totals_failure, latest=None)
+        return dict(status, raw_backlog=self.events.qsize(), dropped_events=self.dropped,
+                    unresolved_loss=loss[2].copy() if loss else None,
+                    totals_backlog=self.derived.qsize(), skipped_derivations=self.skipped,
+                    writer_error=type(self.failure).__name__ if self.failure else None)
+
+
+class RollCheck:
+    """At most one outstanding lookup. A failed refresh never changes delivery."""
+    def __init__(self, client, select, contract, now):
+        self.client, self.select, self.contract = client, select, contract
+        self.due = now + 300
+        self.task = self.uncertain_since = None
+
+    def poll(self, now, recorder):
+        if self.task is None and now >= self.due:
+            self.task = asyncio.create_task(asyncio.to_thread(self.client.search_contracts,
+                                                              search_text="MNQ", live=False))
+        if not self.task:
+            return
+        if self.task.done():
+            task, self.task = self.task, None
+            try:
+                selected = self.select(task.result())
+            except Exception:
+                self.due = now + 30
+            else:
+                self.due = now + 300
+                if self.uncertain_since:
+                    recorder.append(self.contract, "gap", dict(reason="roll_reverified", delivery=selected))
+                self.uncertain_since = None
+                return selected
+        elif now < self.due + 5:
+            return
+        if not self.uncertain_since:
+            self.uncertain_since = utc()
+            recorder.append(self.contract, "gap", dict(reason="roll_unverified", since=self.uncertain_since))
+
+    def close(self):
+        if self.task:
+            self.task.cancel()
+            if self.task.done() and not self.task.cancelled():
+                self.task.exception()
+
+
 async def record(config,client,owner,root,*,seconds=0):
     from app.services.depth_capture import active_mnq
     from app.services.projectx_market_session import http_status, market_frame, market_token, reject_market_token, rejected_subscription
@@ -215,54 +407,80 @@ async def record(config,client,owner,root,*,seconds=0):
     started=time.monotonic();recorder=None;contract=None;connections=0;errors=0;failure_streak=0;last_error=None;acks={};connection_at=None;last_frame_at=None
     storage={};last_status=0.;state='starting';reason=None;capacity=None
     publisher=StatusPublisher()
+    health_pool=ThreadPoolExecutor(max_workers=1)
+    publishing=None
+    capacity_lock=Lock()
+    roll=None
+    raw=pair=None
     def written_bytes():
-        if recorder is None:return 0
-        if hasattr(recorder, 'totals'):return recorder.raw.raw_bytes + recorder.totals.raw_bytes
-        return recorder.raw_bytes
+        if raw is None:return 0
+        return raw.raw_bytes + (pair.totals.raw_bytes if pair else 0)
     def stopped():return stop.exists() or (seconds>0 and time.monotonic()-started>=seconds)
     def checkpoint(force=False):
+        nonlocal publishing
+        if publishing is not None:
+            if not force and not publishing.done():return
+            completed,publishing=publishing,None
+            completed.result()
+        if force:
+            publish()
+        elif time.monotonic()-last_status>=5:
+            publishing=health_pool.submit(publish)
+
+    def publish():
         nonlocal last_status,storage
         now=time.monotonic()
-        storage=capacity.check(written_bytes())
-        if force or now-last_status>=5:
-            publisher.write(status_path,dict(schema='mnq-depth-recorder-status-v1',at=utc(),pid=os.getpid(),state=state,reason=reason,
-                started_at=begin,contract_id=contract,data_live=False,paper_only=True,broker_mutation_calls=0,
-                connections=connections,reconnects=max(0,connections-1),errors=errors,last_error=last_error,
-                subscription_acknowledgements=acks,connection_started_at=connection_at,last_frame_at=last_frame_at,storage=storage,
-                recording=recorder.status() if recorder else None))
-            recording = recorder.status() if recorder else {}
-            totals = recorder.totals.status() if recorder and hasattr(recorder, 'totals') else {}
-            publisher.write(root/'recording-health.json',dict(owner_hash=owner,at=utc(),state=state,reason=reason,
-                last_write_at=recording.get('last_durable_at'),last_event_at=recording.get('last_event_at'),
-                last_totals_write_at=totals.get('last_durable_at'),
-                recorded_measurements=totals.get('received_events'),durable_measurement_index=totals.get('durable_event_index'),
-                pending_measurements=totals.get('received_events',0)-totals.get('durable_event_index',0),
-                pending_events=recording.get('received_events',0)-recording.get('durable_event_index',0),
-                rejected_events=recording.get('counts',{}).get('gap',0),dropped_measurements=None,
-                loss_accounting='Network omissions and process-crash losses are unknown; rejected envelopes are counted.',
-                reconnects=max(0,connections-1),last_error=last_error,capacity_scan_seconds=storage.get('scan_seconds'),
-                capacity_scan_age_seconds=storage.get('scan_age_seconds'),capacity_scan_stalled=storage.get('scan_stalled'),
-                capacity_scan_failures=storage.get('scan_failures'),storage_blocked_reason=storage.get('blocked_reason'),
-                recorded_bytes=storage.get('bytes'),disk_free_bytes=storage.get('free_bytes'),
-                pid=os.getpid(),started_at=begin,connection_started_at=connection_at))
-            last_status=now
+        with capacity_lock:
+            storage=capacity.check(written_bytes())
+        publisher.write(status_path,dict(schema='mnq-depth-recorder-status-v1',at=utc(),pid=os.getpid(),state=state,reason=reason,
+            started_at=begin,contract_id=contract,data_live=False,paper_only=True,broker_mutation_calls=0,
+            connections=connections,reconnects=max(0,connections-1),errors=errors,last_error=last_error,
+            subscription_acknowledgements=acks,connection_started_at=connection_at,last_frame_at=last_frame_at,storage=storage,
+            roll_uncertain_since=roll.uncertain_since if roll else None,
+            recording=recorder.status() if recorder else None))
+        recording = recorder.status() if recorder else {}
+        totals = pair.totals.status() if pair else {}
+        publisher.write(root/'recording-health.json',dict(owner_hash=owner,at=utc(),state=state,reason=reason,
+            last_write_at=recording.get('last_durable_at'),last_event_at=recording.get('last_event_at'),
+            last_totals_write_at=totals.get('last_durable_at'),
+            recorded_measurements=totals.get('received_events'),durable_measurement_index=totals.get('durable_event_index'),
+            pending_measurements=totals.get('received_events',0)-totals.get('durable_event_index',0),
+            pending_events=recording.get('received_events',0)-recording.get('durable_event_index',0)+recording.get('raw_backlog',0),
+            rejected_events=recording.get('counts',{}).get('gap',0),dropped_measurements=recording.get('skipped_derivations'),
+            dropped_events=recording.get('dropped_events'),roll_uncertain_since=roll.uncertain_since if roll else None,
+            totals_error=recorder.totals_failure if recorder else None,
+            loss_accounting='Network omissions and process-crash losses are unknown; rejected envelopes are counted.',
+            reconnects=max(0,connections-1),last_error=last_error,capacity_scan_seconds=storage.get('scan_seconds'),
+            capacity_scan_age_seconds=storage.get('scan_age_seconds'),capacity_scan_stalled=storage.get('scan_stalled'),
+            capacity_scan_failures=storage.get('scan_failures'),storage_blocked_reason=storage.get('blocked_reason'),
+            recorded_bytes=storage.get('bytes'),disk_free_bytes=storage.get('free_bytes'),
+            pid=os.getpid(),started_at=begin,connection_started_at=connection_at))
+        last_status=now
     begin=utc()
     def capacity_check():
         nonlocal storage
-        storage=capacity.check(written_bytes(), opening=True)
+        with capacity_lock:
+            storage=capacity.check(written_bytes(), opening=True)
         if storage['blocked_reason']:raise StorageLimit(storage['blocked_reason'])
     try:
         capacity=CapacityMonitor(root,config,cache=runtime/'capacity-cache.json')
         checkpoint(True)
         if storage['blocked_reason']:raise StorageLimit(storage['blocked_reason'])
-        recorder=SegmentRecorder(root,owner,segment_seconds=config['segment_seconds'],before_segment=capacity_check)
+        raw=SegmentRecorder(root,owner,segment_seconds=config['segment_seconds'],before_segment=capacity_check)
+        totals_error=None
         if config.get('record_contract_totals', False):
-            if __package__:
-                from .depth_totals import TotalsRecorder
-            else:
-                from depth_totals import TotalsRecorder
-            recorder=TotalsRecorder(recorder,before_segment=capacity_check)
+            try:
+                if __package__:
+                    from .depth_totals import TotalsRecorder
+                else:
+                    from depth_totals import TotalsRecorder
+                pair=TotalsRecorder(raw,before_segment=capacity_check)
+            except Exception as exc:
+                totals_error=type(exc).__name__
+        recorder=OrderedCapture(raw,pair)
+        recorder.totals_failure=totals_error
         while not stopped():
+            if roll:roll.close()
             checkpoint()
             if storage['blocked_reason']:raise StorageLimit(storage['blocked_reason'])
             token = None
@@ -282,10 +500,11 @@ async def record(config,client,owner,root,*,seconds=0):
                     for i,target in enumerate(targets):
                         await socket.send(json.dumps({'type':1,'invocationId':str(i),'target':target,'arguments':[contract]})+'\x1e')
                     connected=time.monotonic();last_frame=connected;last_frame_at=None
-                    next_ping=connected+10;next_roll=connected+300
+                    next_ping=connected+10
+                    roll=RollCheck(client,active_mnq,contract,connected)
                     checkpoint(True)
                     while not stopped():
-                        recorder.tick();checkpoint()
+                        recorder.check();checkpoint()
                         if storage['blocked_reason']:raise StorageLimit(storage['blocked_reason'])
                         if len(acks)<len(targets) and time.monotonic()-connected>=SUBSCRIPTION_TIMEOUT_SECONDS:
                             raise TimeoutError('Subscription acknowledgement timeout')
@@ -295,17 +514,15 @@ async def record(config,client,owner,root,*,seconds=0):
                             raise TimeoutError('Transport heartbeat timeout')
                         if time.monotonic()>=next_ping:
                             await socket.send('{"type":6}\x1e');next_ping=time.monotonic()+10
-                        if time.monotonic()>=next_roll:
-                            rows=await asyncio.to_thread(client.search_contracts,search_text='MNQ',live=False)
-                            next_roll=time.monotonic()+300
-                            if active_mnq(rows)!=contract:reason='active_contract_changed';break
+                        selected=roll.poll(time.monotonic(),recorder)
+                        if selected and selected!=contract:reason='active_contract_changed';break
                         if pending:
                             frames=pending;pending=[]
                         else:
-                            try:raw=await asyncio.wait_for(socket.recv(),timeout=1.)
+                            try:message=await asyncio.wait_for(socket.recv(),timeout=1.)
                             except asyncio.TimeoutError:continue
-                            if isinstance(raw,bytes):raw=raw.decode('utf-8')
-                            try:frames=[json.loads(s) for s in raw.split('\x1e') if s]
+                            if isinstance(message,bytes):message=message.decode('utf-8')
+                            try:frames=[json.loads(s) for s in message.split('\x1e') if s]
                             except (ValueError,TypeError):
                                 recorder.append(contract,'gap',{'reason':'malformed_frame'});raise ConnectionError('Malformed frame')
                         received=utc();mono=time.monotonic_ns();last_frame=time.monotonic();last_frame_at=received
@@ -334,7 +551,7 @@ async def record(config,client,owner,root,*,seconds=0):
                                 except ValueError:
                                     recorder.append(contract,'gap',{'reason':'invalid_or_oversized_payload'});raise ConnectionError('Invalid event')
                     recorder.append(contract,'disconnect',{'reason':reason or 'collector_stop'})
-                    recorder.seal()
+                    await asyncio.to_thread(recorder.seal)
             except StorageLimit:raise
             except Exception as exc:
                 # Exception strings may contain bearer tokens: persist type/code only.
@@ -343,7 +560,7 @@ async def record(config,client,owner,root,*,seconds=0):
                 if isinstance(exc,OSError) and getattr(exc,'errno',None) in {13,28,30}:raise
                 state='reconnecting';reason='provider_or_transport_error'
                 if contract:recorder.append(contract,'disconnect',{'reason':type(exc).__name__})
-                recorder.seal();checkpoint(True)
+                await asyncio.to_thread(recorder.seal);checkpoint(True)
                 # A revoked session may be replaced by another process before this retry.
                 if status in {401,403} and token is not None:
                     await asyncio.to_thread(reject_market_token, client, token, session_directory)
@@ -358,14 +575,22 @@ async def record(config,client,owner,root,*,seconds=0):
         state='failed';reason=type(exc).__name__
         raise
     finally:
-        if recorder:
-            if contract:
-                try:recorder.append(contract,'end',{'reason':reason or 'process_end'})
-                except StorageLimit:pass
-            recorder.close()
-        if capacity:
-            try:checkpoint(True)
-            finally:capacity.close()
+        if roll:roll.close()
+        try:
+            if recorder:
+                if contract and not recorder.failure:
+                    recorder.append(contract,'end',{'reason':reason or 'process_end'})
+                await asyncio.to_thread(recorder.close)
+        except StorageLimit as exc:
+            state='storage_blocked';reason=str(exc)
+        except Exception as exc:
+            state='failed';reason=type(exc).__name__
+            raise
+        finally:
+            health_pool.shutdown(wait=True)
+            if capacity:
+                try:checkpoint(True)
+                finally:capacity.close()
     return state
 
 

@@ -194,3 +194,27 @@ def test_disabled_off_host(monkeypatch, tmp_path):
     monkeypatch.setenv("TOPSIGNAL_ENV", "development")
     monkeypatch.setattr(tape, "record", lambda *_: pytest.fail("connected outside production"))
     asyncio.run(tape.supervise())
+
+
+def test_archive_page_limit_and_recovery_keep_live_delivery(tmp_path, monkeypatch):
+    health = dict(tick=0, quote=0, rejected=0, uncommitted=0)
+    batch = tape.Batch(health, OWNER)
+    quotes = []
+    monkeypatch.setattr(tape.quotes, "append", lambda _, row: quotes.append(row))
+    monkeypatch.setattr(tape, "MAX_BYTES", 4096)
+    with tape.ThreadPoolExecutor(max_workers=1) as worker:
+        for i in range(3):
+            if i == 2:
+                monkeypatch.setattr(tape, "MAX_BYTES", 2**20)
+                batch.retry_at = 0
+            batch.receive(None, None, message("quote", bids=[dict(price="611.01", size="100")],
+                                              asks=[dict(price="611.04", size="80")]))
+            batch.submit(tmp_path, worker, drain=True)
+            assert len(quotes) == i+1
+            if i < 2:
+                assert health["archive_error"] and health["quote"] == 0
+                assert health["last_data_ns"] and not health.get("last_commit")
+    batch.close()
+    assert health["quote"] == 1 and health["uncommitted"] == 2
+    assert not health["archive_error"] and health["last_commit"]
+    assert tape.telemetry.archives["tape"]["state"] == "ok"

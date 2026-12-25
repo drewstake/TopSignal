@@ -1821,3 +1821,19 @@ def test_keepalive_send_timeout_recovers_connection_during_open_market():
         await subscription.close()
         await session.close()
     asyncio.run(scenario())
+
+
+def test_only_ping_traffic_cannot_keep_an_open_mnq_depth_session_healthy():
+    from app.services.projectx_order_book import _ContractChannel
+    session = ProjectXMarketDepthSession(client=None)
+    channel = _ContractChannel(MarketByPriceBook(CONTRACT_MNQ), market_open=True)
+    session._channels[CONTRACT_MNQ] = channel
+    session._check_depth_activity(100)
+    session._last_upstream_frame_at = 130
+    with pytest.raises(ConnectionError, match="depth silent"):
+        session._check_depth_activity(130)
+    assert session._healthy_connection_generation is None
+    channel.last_depth_at = 131
+    session._check_depth_activity(132)
+    channel.market_open = False
+    session._check_depth_activity(170)

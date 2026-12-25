@@ -23,7 +23,7 @@ def room(collector, owner, now, clock):
     hours = session(datetime.fromtimestamp(now, TRADING_TZ).date())
     if (not hours or not hours[0] <= now < hours[1] or clock < diagnostics.pressure_until
             or collector.problem or collector.wide_problem or collector.storage_warning
-            or collector.wide_storage_warning or collector.chain_warning
+            or collector.wide_storage_warning
             or collector.public_writes or collector.public_retry > clock):
         return False
     for key in ("today", "all"):
@@ -123,6 +123,7 @@ class IndexFeed:
         self.latest = {}
         self.errors = self.yielded = self.dropped = 0
         self.backoff = self.degraded = 0.
+        self.last_poll = self.last_data = None
         self.status = dict(state="waiting", chains={}, cash={}, requests=0, errors=0,
                            throttles=0, yielded=0, dropped=0)
 
@@ -135,7 +136,10 @@ class IndexFeed:
                 visited = sum((symbol, day) in rotation.visited for day in days)
                 chains[symbol] = dict(visited=visited, listed=len(days), at=at, rows=count)
         stats = self.meter.snapshot(time.monotonic())
+        if state == "polling" and (not self.last_data or not 0 <= time.time()-self.last_data <= 30):
+            state = "stale" if self.last_data else "waiting"
         self.status = dict(state=state, requests=stats["total"], rpm=stats["rpm"], errors=self.errors,
+                           last_poll=self.last_poll, last_data=self.last_data,
                            throttles=stats["throttles"], yielded=self.yielded, dropped=self.dropped,
                            cash={s: q.at for s, q in self.cash.items()}, chains=chains)
 
@@ -155,6 +159,7 @@ class IndexFeed:
         if not self.rotation or self.rotation.day != today:
             self.rotation = Rotation(today)
             self.cash, self.latest = {}, {}
+            self.last_data = None
         client = collector.public_client
         if not client or collector.owner != self.owner or not client.token or not client.path:
             self.publish("waiting")
@@ -185,6 +190,7 @@ class IndexFeed:
                         and time.monotonic() < client.renew
                         and room(collector, self.owner, time.time(), time.monotonic()))
 
+            self.last_poll = time.time()
             answer = await client.request(path+route, payload, timed=True, research=self.meter,
                                           available=available)
             if answer is None:
@@ -207,6 +213,8 @@ class IndexFeed:
                 return .5
             if day:
                 self.latest[symbol] = received, len(value)
+                if value:
+                    self.last_data = received
                 try:
                     self.pending.put_nowait((symbol, day, received, value))
                 except Full:
@@ -218,6 +226,8 @@ class IndexFeed:
             else:
                 self.cash = {**self.cash, **{s: q for s, q in value.items()
                                            if s not in self.cash or q.at > self.cash[s].at}}
+                if value:
+                    self.last_data = max(self.last_data or 0, max(q.at for q in value.values()))
             self.rotation.complete(job, received, True)
             self.publish(state)
             return .02
