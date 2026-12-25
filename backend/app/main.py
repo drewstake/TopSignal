@@ -231,6 +231,7 @@ from .services.topbot import prepare_topbot, resolve_topbot_contract
 from .services.bot_service import (
     _looks_like_projectx_contract_id,
     AccountEmergencyLatchActiveError,
+    EmergencyIntentUnavailable,
     BotRunEvaluationError,
     create_bot_config,
     delete_bot_config,
@@ -3687,6 +3688,9 @@ def emergency_flatten_trading_bot(
         )
         # Persist the broker audit whether verification succeeded or failed.
         db.commit()
+    except EmergencyIntentUnavailable as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except LookupError as exc:
         db.rollback()
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -3759,6 +3763,9 @@ def emergency_flatten_projectx_account(
         # The service commits both the pre-mutation stop record and final
         # provider outcome; this harmless commit covers future route additions.
         db.commit()
+    except EmergencyIntentUnavailable as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except LookupError as exc:
         db.rollback()
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -3832,6 +3839,7 @@ def get_daily_stop_account(bot_config_id: int, response: Response, db: Session =
         BotOrderAttempt.user_id == owner, BotOrderAttempt.account_id == account_id,
         BotOrderAttempt.bot_config_id == bot_config_id, BotOrderAttempt.contract_id == contract_id,
         BotOrderAttempt.status == "submitted", plan["profit_stop_reason"].as_string() == state["trigger"],
+        plan["status"].as_string() == "pending",
         plan["position_observed_at"].as_string().is_not(None),
         plan["outcome"].as_string().is_distinct_from("verified_flat"),
     ).with_entities(BotOrderAttempt.id).first() is not None

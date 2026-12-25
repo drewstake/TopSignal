@@ -27,7 +27,7 @@ def test_instrument_pause_survives_new_worker_and_preserves_provider_probes(sess
     reads = []
     def accounts(**kw):
         reads.append(kw)
-        return [{"id": 101, "simulated": True, "can_trade": True, "status": "ACTIVE"}]
+        return [{"id": 101, "name":"Practice", "simulated": True, "can_trade": True, "status": "ACTIVE"}]
     monkeypatch.setattr(runtime, "_client_for_user", lambda _: SimpleNamespace(list_accounts=accounts))
     monkeypatch.setattr(worker, "_background_live_execution_enabled", lambda: True)
     protection_checks = []

@@ -12,17 +12,19 @@ from time import perf_counter
 from sqlalchemy import and_, column, select, text
 
 from ..models import BotOrderAttempt, BotRiskEvent
+from . import bot_exposure
 from .bot_execution_safety import live_execution_environment_enabled
 
 
 def _pending():
     return and_(
         BotOrderAttempt.execution_mode == "live",
-        BotOrderAttempt.raw_request["timeExit"]["status"].as_string() == "pending",
+        BotOrderAttempt.raw_request["timeExit"]["status"].as_string().in_(("pending", "accounting", "review")),
     )
 
 
 def pending_exits(db):
+    """All entry blockers. Only a pending obligation may manage exposure."""
     return db.query(BotOrderAttempt).filter(_pending())
 
 
@@ -126,8 +128,28 @@ def process_time_exit(db, *, entry_id, client, worker_lease_token, now=None):
     request = dict(entry.raw_request)
     plan = dict(request["timeExit"])
     is_runner = isinstance(plan.get("runner"), dict)
-    if is_runner:
-        from .topbot_audit import record, scope, client_for
+    from .topbot_audit import record, scope, client_for, exit_evidence
+    operation = f"exit:{entry.id}:{service._as_utc(entry.created_at).isoformat()}"
+    if plan["status"] == "review":
+        return False
+    if plan["status"] == "pending":
+        evidence, verified_at, close_id = exit_evidence(entry, operation)
+        if evidence == "flat_verified":
+            plan.update(outcome="verified_flat", completed_at=verified_at)
+            if close_id:
+                plan["audit"] = {"close_response": {"orderId": close_id}}
+        if plan.get("outcome") == "verified_flat" and plan.get("completed_at"):
+            plan["status"] = "accounting" if is_runner else "complete"
+        elif (evidence == "exit_check" or plan.get("completed_at") or plan.get("outcome") == "verified_flat"
+              or plan.get("last_error") == "Awaiting unambiguous broker exit fills"
+              or (plan.get("audit") or {}).get("remaining_order_ids") == []
+              and (plan.get("audit") or {}).get("position_after_close") == 0):
+            plan.update(status="review", last_error="Uncertain previous exit verification. Review broker history.")
+            db.add(BotRiskEvent(user_id=entry.user_id, bot_config_id=entry.bot_config_id,
+                bot_run_id=entry.bot_run_id, account_id=entry.account_id, severity="critical",
+                code="exit_review_required", message=plan["last_error"],
+                raw_payload={"entry_order_attempt_id": entry.id}))
+    if is_runner and plan["status"] == "pending":
         from .topbot_session import runner_window
         # Manage this entry using its saved hours, even after an account settings change.
         limits = (request.get("strategySnapshot") or {}).get("risk_limits") or {}
@@ -153,6 +175,32 @@ def process_time_exit(db, *, entry_id, client, worker_lease_token, now=None):
                    or plan.get("outcome") or plan.get("runner", {}).get("decision_reason")
                    or plan.get("runner", {}).get("management_status") or "Awaiting broker reconciliation",
                    retry_at=plan.get("retry_at"), cycle_duration_ms=round((perf_counter()-started)*1000, 3))
+
+    def account_fills():
+        from .topbot_runner import finalize
+        # If finalization fails halfway through, discard partial accounting
+        # changes. The independent fill journal deduplicates replay after rollback.
+        updated = deepcopy(plan)
+        try:
+            complete = finalize(entry, updated, client, now)
+            plan.update(updated)
+            if complete:
+                plan["status"] = "complete"
+                plan.pop("last_error", None)
+                plan.pop("retry_at", None)
+                return
+            plan["last_error"] = "Awaiting unambiguous broker exit fills"
+        except Exception as exc:
+            plan["last_error"] = service.sanitize_error(exc, max_length=180)
+        plan["retry_at"] = (now + timedelta(seconds=5)).isoformat()
+
+    if plan["status"] != "pending":
+        if plan["status"] == "accounting":
+            if plan.get("retry_at") and now < service._as_utc(datetime.fromisoformat(plan["retry_at"])):
+                return False
+            account_fills()
+        save()
+        return plan["status"] == "complete"
 
     if plan.get("profit_stop_reason") == "daily_profit_breakeven_stop":
         plan.pop("profit_stop_reason")
@@ -278,26 +326,39 @@ def process_time_exit(db, *, entry_id, client, worker_lease_token, now=None):
             if is_runner:
                 record(**scope(entry), kind="entry_terminal_verified", order_id=entry.provider_order_id,
                        terminal_status=terminal["status"])
+        positions = client.search_open_positions(account_id=entry.account_id)
         quantity = service._provider_contract_position_qty(
-            client.search_open_positions(account_id=entry.account_id),
+            positions,
             account_id=entry.account_id, contract_id=entry.contract_id,
         )
         expected_sign = 1 if entry.side == "BUY" else -1
-        if quantity * expected_sign < 0 or abs(quantity) > float(entry.size):
+        parent = bot_exposure.identifier(entry.provider_order_id)
+        if not parent or parent != plan.setdefault("entry_order_id", parent):
+            raise ValueError("Unverified entry order identity.")
+        position = bot_exposure.identity(positions, entry.account_id, entry.contract_id)
+        if (quantity * expected_sign < 0 or abs(quantity) > min(float(entry.size), plan.get("remaining", entry.size))
+                or (quantity and position != plan.setdefault("position_identity", position))):
             raise ValueError("Position differs from the bot entry; manual reconciliation is required.")
+        authority = bot_exposure.CloseAuthority(
+            entry.account_id, entry.contract_id, quantity, position or plan.get("position_identity"),
+            1 if expected_sign > 0 else 0, parent,
+        )
+        orders = []
+
+        def verify_balance(amount):
+            bot_exposure.verify_entry_balance(client, entry, plan, authority, amount,
+                                              max(now, datetime.now(timezone.utc)), orders)
         if quantity and (entry.status == "cancelled" or recovered_entry):
             original = (entry.raw_response or {}).get("provider_order", {})
             filled = service._finite_optional_float(original.get("fillVolume"))
             if filled is None or filled < abs(quantity) or filled > float(entry.size):
                 raise ValueError("Reconciled entry has no verified fill matching this exposure; manual reconciliation is required.")
-        if is_runner and not quantity:
-            from .topbot_runner import initialize
-            initialize(entry, plan, client, now)
         if quantity:
             from .topbot_runner import working_size
             two_contracts = is_runner and float(entry.size) == 2
             plan["position_observed_at"] = now.isoformat()
             orders = client.search_open_orders(account_id=entry.account_id)
+            verify_balance(quantity)
             opposite = 1 if entry.side == "BUY" else 0
             stops = [row for row in orders if row.get("account_id") == entry.account_id
                      and row.get("contract_id") == entry.contract_id
@@ -344,6 +405,8 @@ def process_time_exit(db, *, entry_id, client, worker_lease_token, now=None):
             save()
             return False
         db.flush()
+        if not quantity:
+            plan["remaining"] = 0
         fence = service._ProviderMutationFence(
             db=db, token=worker_lease_token, user_id=entry.user_id, account_id=entry.account_id,
         )
@@ -351,36 +414,42 @@ def process_time_exit(db, *, entry_id, client, worker_lease_token, now=None):
         if is_runner:
             record(**scope(entry), kind="flatten_decision", quantity=quantity,
                    reason=plan.get("runner_exit_reason") or "Reconcile flat position and remaining orders")
-        block = service._execute_verified_reduce_only_flatten(
-            client=client, account_id=entry.account_id, contract_id=entry.contract_id,
-            order_attempt=audit, before_provider_mutation=fence.require,
-        )
+        # An interrupted verification is never permission to manage again.
+        record(**scope(entry), kind="exit_check", operation=operation)
+        try:
+            block = service._execute_verified_reduce_only_flatten(
+                client=client, account_id=entry.account_id, contract_id=entry.contract_id,
+                authority=authority, verify_partial=verify_balance,
+                order_attempt=audit, before_provider_mutation=fence.require,
+            )
+        except service._ProviderMutationBlocked:
+            record(**scope(entry), kind="exit_unconfirmed", operation=operation, reason="mutation_withheld")
+            raise
         plan["audit"] = audit.raw_response
+        if audit.raw_response.get("position_after_close") == 0:
+            plan["remaining"] = 0
         if block is None:
-            if is_runner:
-                record(**scope(entry), kind="flat_verified", reason="Broker position flat and remaining working orders cleared")
             observed_flat = now + timedelta(seconds=max(0, perf_counter() - started))
-            plan.update(status="complete", outcome="verified_flat", completed_at=observed_flat.isoformat())
+            plan.update(status="accounting" if is_runner else "complete",
+                        outcome="verified_flat", completed_at=observed_flat.isoformat())
+            close = audit.raw_response.get("close_response") or {}
+            record(**scope(entry), kind="flat_verified", operation=operation,
+                   observed_at=plan["completed_at"], close_order_id=close.get("orderId", close.get("order_id")),
+                   reason="Broker position flat and remaining working orders cleared")
             plan["exit_observation_kind"] = "timed_close_verified" if quantity and now >= deadline else "protective_flatten_verified" if quantity else "already_flat_observed"
             plan["exit_drift_seconds"] = (observed_flat - deadline).total_seconds() if quantity and now >= deadline else None
             plan.pop("last_error", None)
             plan.pop("retry_at", None)
             if is_runner:
-                from .topbot_runner import finalize
-                if not finalize(entry, plan, client, observed_flat):
-                    # Keep the obligation until fills reconcile so a later
-                    # entry cannot contaminate this position's trade statistics.
-                    plan["status"] = "pending"
-                    plan["last_error"] = "Awaiting unambiguous broker exit fills"
+                account_fills()
         else:
+            record(**scope(entry), kind="exit_unconfirmed", operation=operation, reason=block.code)
             plan["last_error"] = block.code
     except Exception as exc:
         # Leave the durable obligation pending and block new entries. Retry
         # re-reads broker state; it never blindly repeats an entry/close order.
         plan["last_error"] = service.sanitize_error(exc, max_length=180)
         plan["audit"] = audit.raw_response
-        if is_runner:
-            plan["status"] = "pending"
     if plan.get("last_error"):
         delay = 5 if is_runner else min(300, 5 * 2 ** min(plan["attempts"], 6))
         plan["retry_at"] = (now + timedelta(seconds=delay)).isoformat()

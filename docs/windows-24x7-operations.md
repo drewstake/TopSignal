@@ -44,6 +44,32 @@ it for a Live Funded Account: Topstep's current
 prohibit automated ProjectX API strategies there. Begin with the Topstep
 Practice environment; API Access does not provide a separate sandbox.
 
+### Practice entry approval
+
+**New broker entries are denied by default.** An authorized operator must
+check the provider's actual account class, owner, account ID, original name,
+personal device and disconnected trade copier. Verify both leader and follower
+settings directly in TopstepX. The account search response may omit copier
+membership. An [Express Funded account](https://help.topstep.com/en/articles/8284215-express-funded-account-parameters)
+can be simulated. Neither a name nor a simulation flag establishes Practice.
+Historical recorder links do not establish current copier membership.
+
+The protected runtime setting `TOPSIGNAL_PRACTICE_APPROVALS` is a JSON array.
+Leave it empty unless that review is complete. Each record requires the
+exact application owner ID in `owner`, integer ProjectX `account_id`, original
+`provider_name`, device hostname in `host`, `personal_device` set to true,
+`account_type` set to `practice`, `copy_role` set to `none`, and timezone-aware
+ISO timestamps `reviewed_at` and `expires_at`. Keep identifiers out of Git.
+Use one review per account across owners. Stop entries and revoke the review
+before changing the account, host or copier. Apply protected environment
+changes to both the API and worker through the normal controlled restart.
+Approval alone never starts a bot.
+
+Start, recovery, rollover, manual test orders and final entry dispatch require
+fresh provider checks. Expired approvals, contradictory provider data and
+ambiguous identities block new entries. Existing authorized protection and
+reductions retain the ownership, broker, emergency and lease checks.
+
 ## 1. Prepare and build a release
 
 Use a dedicated personal laptop with Windows device encryption, automatic time
@@ -502,11 +528,11 @@ original OHLCV and Definition ZIPs, and rebuild the cache at its final paths on
 the new laptop. The saved OHLCV download can be reused without fetching it from
 Databento again.
 
-After ownership acquisition (process restart, reboot, or lease takeover), only
-dry-run continuous runs may automatically resume. Every provider-routing run,
-including practice execution, is disarmed with `worker_restart_requires_rearm`.
-The operator must reconcile account/orders/positions and explicitly start it
-again. Stopped, blocked, and errored runs never resurrect. Unresolved submissions
+On restart, reboot or lease takeover, provider routing defaults to disarmed
+with `worker_restart_requires_rearm`. Only an explicitly opted-in, previously
+confirmed continuous Practice run with a current review can await fresh
+provider verification for automatic recovery. Dry runs can resume. Stopped,
+blocked and errored runs never resurrect. Unresolved submissions
 are reconciled before another evaluation, and only one deployment-wide worker
 can hold the database lease. A process stop never proves the account is flat.
 
@@ -584,13 +610,35 @@ On Windows PowerShell 5.1, use `Invoke-WebRequest` inside `try/catch` and inspec
 
 ## 8. Emergency stop and verified flatten
 
-1. In the authenticated local UI, select the exact account/bot and click
-   **Stop Automation**. This stops later evaluations; it does not cancel or flatten.
-2. If exposure must be removed and provider connectivity is working, use the
-   separately confirmed **Emergency: Flatten Account …** control for that account. This is
-   an actual broker action requiring the operator's decision. Success requires
-   verified zero open orders and positions. A `409`, timeout, or unavailable
-   provider leaves flatness unverified; do not blindly retry.
+1. Select the exact account on **Bot** and click **Stop new entries**. Existing
+   positions stay open. Protection and management of outstanding exits continue.
+2. To exit the **entire selected ProjectX account**, choose **Emergency flatten**
+   on **Bot**. Verify the ID, type `FLATTEN <account ID>` and select **Flatten
+   account**. This stops all bots on that account and requests closure and order
+   cleanup across every delivery, including manual trades. Inspect any copied
+   accounts separately. Only a verified zero-position, zero-order result
+   confirms flatness at that time. Save the audit number.
+
+   If the control is absent, the request times out or the result is unconfirmed,
+   inspect the exact account in ProjectX immediately. Preserve protection while
+   positions remain. Check every delivery and working order before another
+   action. A lock failure before intent means the stop was never recorded.
+   A blocked local stop after intent leaves automation latched and allows a
+   fresh explicit request after the lock clears. Review a pending or ambiguous
+   broker action before retrying. Never assume cancellation based on a reply.
+
+   [TopstepX Auto-OCO](https://help.topstep.com/en/articles/14434175-topstepx)
+   describes sibling cancellation on fill per entry. The ProjectX
+   [close](https://gateway.docs.projectx.com/docs/api-reference/positions/close-positions/)
+   and [cancel](https://gateway.docs.projectx.com/docs/api-reference/order/order-cancel/)
+   calls are separate. The service keeps protection during a close, checks both
+   positions and orders after each mutation and leaves a partial close or a
+   racing fill for reconciliation. It never assumes atomic bracket cleanup.
+
+   A flat exit marked **awaiting fills** blocks entries while the worker reads
+   history. **Exit requires review** also blocks entries and disables broker
+   management for that obligation. Reconcile the original order, fills, account,
+   delivery and audit evidence. Never reset the exit to pending to force a retry.
 3. Stop all local automation and prevent reboot recovery using elevated PowerShell:
 
    ```powershell

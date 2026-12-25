@@ -149,12 +149,16 @@ def submit_manual_order_test(db: Session, *, user_id: str, account_id: int,
     contract = _contract(client)
     if payload.quantity * ((payload.stop_loss_ticks + 2) * contract["tick_value"] + 1.22) > MAX_STOP_RISK:
         raise ValueError("Manual tests allow at most $250 of planned stop risk, excluding fees and slippage.")
-    provider_account = next((a for a in client.list_accounts(only_active_accounts=False) if a["id"] == account_id), None)
+    from . import practice_accounts
+    started = monotonic()
+    accounts = client.list_accounts(only_active_accounts=False)
+    provider_account = next((a for a in accounts if a["id"] == account_id), None)
     if not provider_account or provider_account.get("can_trade") is not True or provider_account.get("is_visible") is not True:
         raise ValueError("ProjectX has not confirmed this account is active and tradable.")
     if provider_account.get("simulated") is not True:
         raise ValueError("Manual test orders require a provider-confirmed simulated account.")
-    deadline = monotonic() + 10
+    approval = practice_accounts.verify(user_id, account_id, accounts, started)
+    deadline = started + 10
     if client.search_open_positions(account_id=account_id) or client.search_open_orders(account_id=account_id):
         raise ValueError("This account already has a position or working orders. Close or cancel them before a new test.")
     with _serialize(db, user_id):
@@ -173,7 +177,7 @@ def submit_manual_order_test(db: Session, *, user_id: str, account_id: int,
         row.account_state = "ACTIVE"
         db.flush()
         _ProviderMutationFence(db=db, token=None, user_id=user_id, account_id=account_id,
-                               preflight_deadline=deadline).require()
+                               preflight_deadline=deadline).require(entry=approval)
         attempt = BotOrderAttempt(user_id=user_id, account_id=account_id, contract_id=contract["id"],
             execution_mode="live", correlation_id=request_id, idempotency_key=f"manual-test:{request_id}",
             side=payload.side, size=payload.quantity, order_type="market", status="pending",
@@ -193,12 +197,11 @@ def submit_manual_order_test(db: Session, *, user_id: str, account_id: int,
             _require_enabled()
             _require_idle(db, user_id, account_id, own_attempt_id=attempt_id)
             _ProviderMutationFence(db=db, token=None, user_id=user_id, account_id=account_id,
-                                   preflight_deadline=deadline).require()
+                                   preflight_deadline=deadline).require(entry=approval)
+            _submit_order_attempt(client=client, order_attempt=attempt, approval=approval)
         except (ValueError, _ProviderMutationBlocked) as exc:
             attempt.status = "blocked"
             attempt.rejection_reason = exc.block.message if isinstance(exc, _ProviderMutationBlocked) else str(exc)
-        else:
-            _submit_order_attempt(client=client, order_attempt=attempt)
         db.commit()
         return _result(attempt)
 

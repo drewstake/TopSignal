@@ -11,7 +11,7 @@ from time import monotonic
 
 from ..bot_diagnostics import event as diagnostic
 from ..models import BotConfig, BotDecision, BotOrderAttempt, BotRun
-from . import bot_service as service
+from . import bot_service as service, practice_accounts
 from .projectx_client import ProjectXClientError
 from .topbot_strategy import selected
 from .topbot_time_exit import pending_exits
@@ -40,17 +40,16 @@ def active_delivery(client) -> str | None:
     return row["id"]
 
 
-def _flat_practice(client, account_id):
-    rows = client.list_accounts(only_active_accounts=False)
-    matches = [row for row in rows if row.get("id") == account_id]
-    if len(matches) != 1:
-        return False
-    account = matches[0]
+def _flat_practice(client, owner, account_id):
+    try:
+        approval = practice_accounts.probe(client, owner, account_id)
+    except ValueError:
+        return None
     # Read working orders before positions so a fill between reads blocks the roll.
-    return (account.get("simulated") is True and account.get("can_trade") is True
-            and account.get("status") == "ACTIVE"
-            and client.search_open_orders(account_id=account_id) == []
-            and client.search_open_positions(account_id=account_id) == [])
+    if (client.search_open_orders(account_id=account_id) == []
+            and client.search_open_positions(account_id=account_id) == []):
+        return approval
+    return None
 
 
 @dataclass(frozen=True)
@@ -63,7 +62,7 @@ class RollTarget:
     version: tuple
 
 
-def _commit_roll(db, target, delivery, token, deadline, authorized):
+def _commit_roll(db, target, delivery, token, deadline, authorized, approval):
     config = db.query(BotConfig).filter_by(id=target.config_id).with_for_update().one_or_none()
     run = db.query(BotRun).filter_by(id=target.run_id).with_for_update().one_or_none()
     if (token is None or not config or not run or not authorized(run, config) or run.dry_run
@@ -83,7 +82,7 @@ def _commit_roll(db, target, delivery, token, deadline, authorized):
     # checks. No provider requests are made in this transaction.
     fence = service._ProviderMutationFence(db=db, token=token, user_id=target.owner,
         account_id=target.account_id, preflight_deadline=deadline)
-    fence.require()
+    fence.require(entry=approval)
     attempts = db.query(BotOrderAttempt.id).filter_by(account_id=target.account_id, execution_mode="live")
     if (attempts.filter(BotOrderAttempt.status.in_(("pending", "submission_unknown"))).first()
             or pending_exits(db).filter_by(account_id=target.account_id).first()
@@ -128,13 +127,13 @@ class DeliveryMonitor:
                 result = "current"
             elif delivery != next_delivery(target.contract):
                 result = "unexpected_delivery"
-            elif not _flat_practice(client, target.account_id):
+            elif (approval := _flat_practice(client, target.owner, target.account_id)) is None:
                 result = "awaiting_flat_practice_account"
             elif active_delivery(client) != delivery:
                 result = "delivery_changed"
             else:
                 with session_factory() as db:
-                    result = _commit_roll(db, target, delivery, token, deadline, authorized)
+                    result = _commit_roll(db, target, delivery, token, deadline, authorized, approval)
         except service._ProviderMutationBlocked as exc:
             result = exc.block.code
         except ProjectXClientError:

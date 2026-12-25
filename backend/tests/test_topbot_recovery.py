@@ -59,11 +59,13 @@ def test_recovery_never_resurrects_unauthorized_runs(session_factory, fault):
 
 
 @pytest.mark.parametrize("provider", [None, {"simulated": False}, {"simulated": None},
+                                     {"name": "XFA-101"}, {"accountType": "funded"}, {"copyRole": "leader"},
+                                     {"copyRole": "follower"}, {"name": "Different practice account"},
                                      {"can_trade": False}, {"status": "INACTIVE"}])
 def test_resume_requires_fresh_provider_verification(session_factory, provider):
     seed(session_factory)
     recover(session_factory)
-    rows = [] if provider is None else [dict(id=101, simulated=True, can_trade=True, status="ACTIVE") | provider]
+    rows = [] if provider is None else [dict(id=101, name="Practice", simulated=True, can_trade=True, status="ACTIVE") | provider]
     client = SimpleNamespace(list_accounts=lambda **kwargs: rows)
     runtime = _runtime(session_factory)
     with pytest.raises(ValueError, match="account_unverified"):
@@ -71,13 +73,38 @@ def test_resume_requires_fresh_provider_verification(session_factory, provider):
     with session_factory() as db:
         assert db.get(BotRun, 1).raw_state["practice_auto_resume_pending"] is True
     # A later successful probe recovers without an operator start or a new run.
-    client.list_accounts = lambda **kwargs: [dict(id=101, simulated=True, can_trade=True, status="ACTIVE")]
+    client.list_accounts = lambda **kwargs: [dict(id=101, name="Practice", simulated=True, can_trade=True, status="ACTIVE")]
     assert runtime._validate_practice_resume(1, "user-a", 101, client, datetime.now(timezone.utc))
     with session_factory() as db:
         run = db.get(BotRun, 1)
         assert not run.raw_state.get("practice_auto_resume_pending")
         assert run.raw_state["practice_auto_resumed_at"]
         assert db.query(Account).one().provider_simulated is True
+
+
+@pytest.mark.parametrize("case", ["missing", "stale", "owner", "copied", "host"])
+@pytest.mark.parametrize("boundary", ["restart", "resume"])
+def test_opt_in_never_replaces_practice_approval(session_factory, monkeypatch, practice_review, case, boundary):
+    seed(session_factory)
+    if boundary == "resume":
+        recover(session_factory)
+    changes = {"stale": {"expires_at": "2001-01-01T00:00:00Z"}, "owner": {"owner": "other"},
+               "copied": {"copy_role": "follower"}, "host": {"personal_device": False}}
+    if case == "missing":
+        monkeypatch.delenv("TOPSIGNAL_PRACTICE_APPROVALS")
+    else:
+        practice_review(**{**dict(owner="user-a", account_id=101, provider_name="Practice"), **changes[case]})
+    if boundary == "restart":
+        recover(session_factory)
+        with session_factory() as db:
+            assert db.get(BotRun, 1).status == "stopped"
+            assert not db.get(BotConfig, 1).enabled
+    else:
+        client = SimpleNamespace(list_accounts=lambda **kwargs: pytest.fail("No approval"))
+        with pytest.raises(ValueError, match="account_unverified"):
+            _runtime(session_factory)._validate_practice_resume(1, "user-a", 101, client, datetime.now(timezone.utc))
+        with session_factory() as db:
+            assert db.get(BotRun, 1).raw_state["practice_auto_resume_pending"] is True
 
 
 def test_manual_stop_during_provider_probe_wins(session_factory):
@@ -88,7 +115,7 @@ def test_manual_stop_during_provider_probe_wins(session_factory):
             worker.transition_bot_run(db.get(BotRun, 1), "stopped", reason="manual_stop")
             db.get(BotConfig, 1).enabled = False
             db.commit()
-        return [dict(id=101, simulated=True, can_trade=True, status="ACTIVE")]
+        return [dict(id=101, name="Practice", simulated=True, can_trade=True, status="ACTIVE")]
     assert not _runtime(session_factory)._validate_practice_resume(
         1, "user-a", 101, SimpleNamespace(list_accounts=probe), datetime.now(timezone.utc))
     with session_factory() as db:

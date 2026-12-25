@@ -42,6 +42,9 @@ def _clean_reason(text):
 
 def display_status(item, rejection_reason=None):
     """What actually happened to an attempt; blocked or failed attempts are not 'awaiting fill'."""
+    if item.get("exit_status") in {"accounting", "review"}:
+        label = "Flat · awaiting fills" if item["exit_status"] == "accounting" else "Exit requires review"
+        return {"kind": "reconciliation_required", "label": label, "reason": _clean_reason(item.get("exit_error"))}
     if item.get("entry_at"):
         status = item.get("stats_status")
         if status == "complete":
@@ -92,6 +95,8 @@ def exit_settings(db, owner, account, items, now=None):
                   "source": "Bot configuration, resolved by the same rule the entry path uses"}
     open_trades = []
     for item in items:
+        if item.get("exit_status") in {"accounting", "review"}:
+            continue
         if item.get("entry_at") and item.get("stats_status") in {"open", "awaiting_exit_fill"}:
             open_trades.append({k: item.get(k) for k in ("entry_id", "side", "entry_price", "exit_mode", "take_profit_points",
                                 "initial_stop_points", "activation_points", "trail_points", "confirmed_stop",

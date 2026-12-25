@@ -32,7 +32,8 @@ class Client:
         return [{"id": CONTRACT, "name": "MNQZ6", "active_contract": True, "tick_size": .25, "tick_value": .5}]
 
     def list_accounts(self, **kwargs):
-        return [{"id": 101, "simulated": self.simulated, "can_trade": self.can_trade, "is_visible": True}]
+        return [{"id": 101, "simulated": self.simulated, "can_trade": self.can_trade, "is_visible": True,
+                 "name": "Practice", "status": "ACTIVE"}]
 
     def search_open_positions(self, **kwargs):
         return self.positions
@@ -62,7 +63,8 @@ def empty_schema(tmp_path_factory):
 
 
 @pytest.fixture
-def db(tmp_path, monkeypatch, empty_schema):
+def db(tmp_path, monkeypatch, empty_schema, practice_review):
+    practice_review(USER, 101, "Practice")
     path = tmp_path / 'manual.sqlite3'
     shutil.copyfile(empty_schema, path)
     engine = create_engine(f"sqlite+pysqlite:///{path.as_posix()}")
@@ -125,6 +127,14 @@ def test_manual_entry_converts_distances_at_broker_boundary(db, side, stop_ticks
     assert result["take_profit_ticks"] == 40
     assert submit(db, client, request)["attempt_id"] == result["attempt_id"]
     assert len(sent) == 1
+
+
+def test_manual_test_entry_needs_its_own_approved_account(db, monkeypatch):
+    monkeypatch.delenv("TOPSIGNAL_PRACTICE_APPROVALS")
+    client = Client()
+    client.place_order = lambda **kw: pytest.fail("Unapproved practice order")
+    with pytest.raises(ValueError, match="Practice entry blocked"):
+        submit(db, client, payload())
 
 
 @pytest.mark.parametrize("field,value", [("quantity", 0), ("quantity", 11), ("quantity", 1.5),

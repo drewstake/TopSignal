@@ -1,5 +1,6 @@
 """Real-PostgreSQL acceptance checks; use a migrated disposable audit database."""
 import os
+from time import monotonic
 from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
 
@@ -68,3 +69,40 @@ def test_postgres_two_workers_exclude_each_other_and_fence_expired_owner(postgre
         with postgres_sessions() as db:
             db.execute(text("delete from bot_runtime_leases where lease_name = :name"), {"name": lease_name})
             db.commit()
+
+
+@pytest.mark.parametrize("table", ["accounts", "bot_configs"])
+def test_emergency_lock_timeout_before_and_after_durable_intent(postgres_sessions, table):
+    from app.models import AccountEmergencyAction
+    from app.services import bot_service
+    from test_bot_execution_safety import RecordingClient
+
+    owner = str(uuid4())
+    client = RecordingClient(positions=[dict(account_id=9001, contract_id="MNQ", signed_size=1)])
+    with postgres_sessions() as db, postgres_sessions() as blocker:
+        db.execute(text("INSERT INTO accounts(user_id,provider,external_id) VALUES (:u,'projectx','9001')"),
+                   {"u": owner})
+        db.execute(text("INSERT INTO bot_configs(user_id,account_id,name,contract_id,enabled) "
+                        "VALUES (:u,9001,'emergency','MNQ',true)"), {"u": owner})
+        db.commit()
+        blocker.execute(text(f"SELECT id FROM {table} WHERE user_id=:u FOR UPDATE"), {"u": owner}).one()
+        def invoke():
+            return bot_service.emergency_flatten_account(db, user_id=owner, account_id=9001,
+                client=client, confirm_broker_flatten=True)
+        started = monotonic()
+        if table == "accounts":
+            with pytest.raises(bot_service.EmergencyIntentUnavailable):
+                invoke()
+            assert db.query(AccountEmergencyAction).filter_by(user_id=owner).count() == 0
+        else:
+            failed = invoke()
+            assert not failed.confirmed_flat and failed.risk_block.code == "emergency_local_stop_blocked"
+            action = db.query(AccountEmergencyAction).filter_by(user_id=owner).one()
+            assert action.status == "pending" and action.result_payload["phase"] == "local_stop_blocked"
+        assert monotonic() - started >= 4.9
+        assert not client.close_position_calls and not client.cancel_order_calls
+        blocker.rollback()
+        recovered = invoke()
+        assert recovered.confirmed_flat and len(client.close_position_calls) == 1
+        if table == "bot_configs":
+            assert recovered.audit_id == failed.audit_id and recovered.audit["attempt_count"] == 2

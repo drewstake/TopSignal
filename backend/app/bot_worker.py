@@ -14,6 +14,7 @@ from typing import Any, Callable
 from uuid import uuid4
 
 from .bot_diagnostics import error_frames, event as diagnostic_event
+from .services import practice_accounts
 
 from sqlalchemy import case, func, or_
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
@@ -552,12 +553,17 @@ class BotWorkerRuntime:
         if _background_live_execution_enabled():
             from .services.topbot_time_exit import process_time_exit
             with self.session_factory() as db:
-                exits = [(row.id, row.user_id, row.account_id, row.status,
+                exits = [(row.id, row.user_id, row.account_id, row.raw_request["timeExit"]["status"],
                           row.raw_request["timeExit"]["deadline"])
                          for row in self._exit_scan.load(db)]
             for entry_id, user_id, account_id, status, deadline in exits:
                 if self._shutdown_requested.is_set():
                     break
+                if status == "review":
+                    blocked_accounts.add((user_id, account_id))
+                    errors += 1
+                    last_error_code = "exit_review_required"
+                    continue
                 try:
                     with self.session_factory() as db:
                         complete = process_time_exit(
@@ -575,7 +581,8 @@ class BotWorkerRuntime:
                         blocked_accounts.add((user_id, account_id))
                         if now >= _as_utc(datetime.fromisoformat(deadline)):
                             errors += 1
-                            last_error_code = "mathematical_time_exit_pending"
+                            last_error_code = ("exit_accounting_pending" if status == "accounting"
+                                               else "mathematical_time_exit_pending")
                             provider_status = "error"
                 except Exception as exc:
                     blocked_accounts.add((user_id, account_id))
@@ -1126,20 +1133,19 @@ class BotWorkerRuntime:
         return {"evaluated": True, "provider_ok": True, "lease_lost": False}
 
     def _validate_practice_resume(self, run_id, user_id, account_id, client, now):
+        from .services import bot_service
         # Network I/O occurs outside row locks. Unknown/unavailable classification
         # leaves recovery pending for the normal bounded retry path.
         from .services.topbot_audit import record
         record(user_id, account_id, "resume_verification_started", run_id=run_id)
         try:
-            rows = client.list_accounts(only_active_accounts=False)
+            approval = practice_accounts.probe(client, user_id, account_id)
+        except ValueError as exc:
+            record(user_id, account_id, "resume_blocked", run_id=run_id, reason=practice_accounts.DENIED)
+            raise ValueError("practice_auto_resume_account_unverified") from exc
         except Exception as exc:
             record(user_id, account_id, "resume_verification_error", run_id=run_id, error_type=type(exc).__name__)
             raise
-        provider = next((row for row in rows if row.get("id") == account_id), None)
-        if (provider is None or provider.get("simulated") is not True
-                or provider.get("can_trade") is not True or provider.get("status") != "ACTIVE"):
-            record(user_id, account_id, "resume_blocked", run_id=run_id, reason="Practice account not verified active and tradable")
-            raise ValueError("practice_auto_resume_account_unverified")
         with self.session_factory() as db:
             run = db.get(BotRun, run_id)
             if run is None:
@@ -1152,8 +1158,11 @@ class BotWorkerRuntime:
                 return False
             account = db.query(Account).filter_by(user_id=user_id, provider="projectx",
                                                  external_id=str(account_id)).with_for_update().one_or_none()
-            if account is None or account.trade_data_source != "projectx":
+            if (account is None or account.trade_data_source != "projectx" or account.archived_at is not None
+                    or account.name != approval.provider_name or not approval.current(user_id, account_id)
+                    or bot_service._shared_broker_account_block(db, user_id=user_id, account_id=account_id)):
                 raise ValueError("practice_auto_resume_account_unverified")
+            bot_service._require_account_emergency_latch_clear(db, user_id=user_id, account_id=account_id)
             account.provider_simulated = True
             account.provider_classification_observed_at = datetime.now(timezone.utc)
             state = dict(run.raw_state)
@@ -1955,7 +1964,8 @@ def _practice_auto_resume_authorized(run: BotRun, config: BotConfig) -> bool:
     return (not bool(run.dry_run) and _run_disarm_reason(run, config) is None
             and str(run.user_id) == str(config.user_id) and run.account_id == config.account_id
             and config.strategy_type == "topbot_adaptive" and selected(config.strategy_params)
-            and config.strategy_params.get("practice_auto_resume") is True)
+            and config.strategy_params.get("practice_auto_resume") is True
+            and practice_accounts.reviewed_name(run.user_id, run.account_id) is not None)
 
 
 def _disarm_recovered_live_runs(db: Session, *, now: datetime) -> None:

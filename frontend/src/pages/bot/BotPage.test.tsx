@@ -5,7 +5,7 @@ import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { botsApi } from "../../lib/api";
 import type { ManualOrderState } from "../../lib/manualOrderTypes";
-import type { BotActivity, BotConfig } from "../../lib/types";
+import type { AccountEmergencyFlattenResult, BotActivity, BotConfig } from "../../lib/types";
 import { BotPage } from "./BotPage";
 import { decisionIsStale } from "./topBotPresentation";
 
@@ -52,6 +52,54 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
 const botStatus = () => within(screen.getByRole("banner")).getByRole("status");
+
+it.each(["success", "residual", "timeout", "mismatch"])("confirms account-wide emergency action once (%s)", async scenario => {
+  let finish!: (value: AccountEmergencyFlattenResult) => void;
+  let fail!: (error: Error) => void;
+  const pending = new Promise<AccountEmergencyFlattenResult>((resolve, reject) => { finish = resolve; fail = reject; });
+  const flatten = vi.spyOn(botsApi, "emergencyFlattenAccount").mockReturnValue(pending);
+  const view = render(<MemoryRouter><BotPage /></MemoryRouter>);
+  await screen.findByText("Stop new entries");
+  fireEvent.click(screen.getByText("Emergency flatten"));
+  expect(screen.getByText(/including manual trades/)).toBeTruthy();
+  const submit = screen.getByRole<HTMLButtonElement>("button", { name: "Flatten account 1" });
+  const confirm = screen.getByRole("textbox", { name: /Type FLATTEN 1/ });
+  fireEvent.change(confirm, { target: { value: "FLATTEN 2" } });
+  expect(submit.disabled).toBe(true);
+  expect(flatten).not.toHaveBeenCalled();
+  fireEvent.change(confirm, { target: { value: "FLATTEN 1" } });
+  fireEvent.click(submit);
+  fireEvent.click(submit);
+  expect(flatten).toHaveBeenCalledTimes(1);
+  expect(flatten).toHaveBeenCalledWith(1, true);
+  expect(screen.getByText(/Waiting for broker verification/)).toBeTruthy();
+  const success = scenario !== "residual";
+  await act(async () => {
+    if (scenario === "timeout") fail(new Error("lost"));
+    else finish({ account_id: scenario === "mismatch" ? 2 : 1, audit_id: 71, confirmed_flat: success,
+      status: success ? "confirmed_account_flat" : "unconfirmed", risk_block: null, disabled_bot_config_ids: [],
+      stopped_bot_run_ids: [], audit: { scope: "entire_account", confirmed_flat: success, state_verified: true,
+        remaining_order_ids: [], positions_after_close: success ? {} : { MNQ: 1 }, protection_unverified: ["MNQ"] } });
+  });
+  if (scenario === "success") expect(screen.getByText(/Verified flat at.*Audit #71/)).toBeTruthy();
+  else expect(screen.getByText(/Flatness unconfirmed/)).toBeTruthy();
+  if (scenario === "residual") expect(screen.getByText(/Protection unverified on MNQ/)).toBeTruthy();
+  context.selectedAccountId = 2;
+  view.rerender(<MemoryRouter><BotPage /></MemoryRouter>);
+  expect(screen.queryByText(/Audit #71|Flatness unconfirmed/)).toBeNull();
+});
+
+it("clears emergency confirmation on an account change and hides it without a ProjectX account", () => {
+  const view = render(<MemoryRouter><BotPage /></MemoryRouter>);
+  fireEvent.click(screen.getByText("Emergency flatten"));
+  fireEvent.change(screen.getByRole("textbox", { name: /Type FLATTEN 1/ }), { target: { value: "FLATTEN 1" } });
+  context.selectedAccountId = 2;
+  view.rerender(<MemoryRouter><BotPage /></MemoryRouter>);
+  expect(screen.queryByText("Flatten account 1")).toBeNull();
+  context.selectedAccountId = 3;
+  view.rerender(<MemoryRouter><BotPage /></MemoryRouter>);
+  expect(screen.queryByText("Emergency flatten")).toBeNull();
+});
 
 it.each(["current", "legacy", "bot"])("labels the wall bot loss basis (%s)", async source => {
   const config = { ...bot, strategy_params: { revision: "qqq_wall_reclaim_v2" } };

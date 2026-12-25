@@ -51,6 +51,8 @@ def connection(owner):
           CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT, account INTEGER NOT NULL,
             at TEXT NOT NULL, kind TEXT NOT NULL, operation TEXT, payload TEXT NOT NULL);
           CREATE INDEX IF NOT EXISTS account_seq ON events(account,seq);
+          CREATE INDEX IF NOT EXISTS exit_evidence ON events(account,operation,seq)
+            WHERE kind IN ('flat_verified','exit_check','exit_unconfirmed');
           CREATE TABLE IF NOT EXISTS fill_identity(account INTEGER, kind TEXT, operation TEXT, event_seq INTEGER,
             PRIMARY KEY(account,kind,operation));
           CREATE TRIGGER IF NOT EXISTS no_event_update BEFORE UPDATE ON events BEGIN SELECT RAISE(ABORT,'append_only'); END;
@@ -89,6 +91,23 @@ def record(owner, account_id, kind, *, operation=None, **details):
         if deduplicate:
             db.execute('INSERT INTO fill_identity VALUES(?,?,?,?)', (int(account_id), kind, operation, cursor.lastrowid))
         return cursor.lastrowid
+
+
+def exit_evidence(entry, operation):
+    """Independent of the worker SQL transaction, including legacy unkeyed proofs."""
+    with connection(entry.user_id) as db:
+        rows = db.execute("""
+            SELECT kind, at, payload FROM events
+            WHERE account=? AND (operation=? OR operation IS NULL)
+              AND kind IN ('flat_verified','exit_check','exit_unconfirmed')
+            ORDER BY seq DESC
+        """, (entry.account_id, operation))
+        for kind, at, payload in rows:
+            details = json.loads(payload)
+            if all(details.get(k) == v for k, v in scope(entry).items() if k in
+                   ('entry_id', 'contract_id', 'run_id', 'config_id')):
+                return kind, details.get("observed_at", at), details.get("close_order_id")
+    return None, None, None
 
 
 def page(owner, account_id, *, before=None, limit=100):

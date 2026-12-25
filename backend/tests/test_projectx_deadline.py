@@ -220,7 +220,7 @@ def test_read_interrupted_by_deadline_is_a_timeout_even_on_a_coarse_clock(monkey
     assert caught.value.submission_outcome_unknown is True
 
 
-def test_actual_deadline_leaves_submission_unknown_for_reconciliation():
+def test_actual_deadline_leaves_submission_unknown_for_reconciliation(dispatch_approval):
     from app.services import bot_service
     attempt = SimpleNamespace(raw_request={
         "accountId": 9001, "contractId": "CON.F.US.MNQ.Z26", "type": 2,
@@ -232,7 +232,8 @@ def test_actual_deadline_leaves_submission_unknown_for_reconciliation():
         else:
             trickle(h, stop)
     with serve(respond) as (url, calls):
-        bot_service._submit_order_attempt(client=client_at(url), order_attempt=attempt)
+        attempt.user_id, attempt.account_id = dispatch_approval.owner, dispatch_approval.account_id
+        bot_service._submit_order_attempt(client=client_at(url), order_attempt=attempt, approval=dispatch_approval)
         assert calls == ["/api/Auth/loginKey", "/api/Order/place"]
         assert attempt.status == "submission_unknown"
         assert "requires reconciliation" in attempt.rejection_reason

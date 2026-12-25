@@ -3,6 +3,7 @@ import { useOutletContext, useSearchParams } from "react-router-dom";
 import type { AppShellOutletContext } from "../../app/AppShell";
 import { useDemoMode } from "../../lib/demoMode";
 import { getBotProviderAccountId } from "./botAccountIsolation";
+import { AccountEmergency, type EmergencyState } from "./AccountEmergency";
 import { Button } from "../../components/ui/Button";
 import { BotLogsPanel } from "./BotLogsPanel";
 import { BotSignalChart } from "./BotSignalChart";
@@ -39,9 +40,12 @@ export function BotPage() {
   const accountId = getBotProviderAccountId(accounts.find(account => account.id === selectedAccountId) ?? null);
   const [searchParams, setSearchParams] = useSearchParams();
   const logsSelected = searchParams.get("view") === "logs";
+  const [emergencies, setEmergencies] = useState<Record<number, EmergencyState>>({});
+  const emergencyId = demoMode || accountsLoading || accountsError ? null : accountId;
+  const emergency = emergencyId !== null ? emergencies[emergencyId] : undefined;
   return <div className="space-y-4">
     <div className="page-bar">{!logsSelected && <h1 className="text-2xl font-semibold">TopBot</h1>}
-    <nav aria-label="Bot views" className="flex gap-2">
+    <nav aria-label="Bot views" className="ml-auto flex gap-2">
       {(["overview", "logs"] as const).map(view => <Button key={view}
         variant={logsSelected === (view === "logs") ? "secondary" : "ghost"}
         aria-current={logsSelected === (view === "logs") ? "page" : undefined}
@@ -51,18 +55,27 @@ export function BotPage() {
           else next.delete("view");
           setSearchParams(next);
         }}>{view === "logs" ? "Logs" : "Overview"}</Button>)}
-    </nav></div>
+    </nav>
+    {emergencyId !== null && <AccountEmergency key={emergencyId} accountId={emergencyId} state={emergency}
+      onChange={next => setEmergencies(current => ({ ...current, [emergencyId]: next }))} />}
+    </div>
     {logsSelected
       ? <BotLogsPanel accountId={accountsLoading || accountsError ? null : accountId} demoMode={demoMode} />
       : <TopBotDashboard key={`${accountId}:${demoMode}:${accountsLoading}:${Boolean(accountsError)}`}
-          accountId={accountId} pending={accountsLoading} unavailable={Boolean(accountsError)} demoMode={demoMode} />}
+          accountId={accountId} pending={accountsLoading} unavailable={Boolean(accountsError)} demoMode={demoMode}
+          emergency={emergency} />}
   </div>;
 }
 
-function TopBotDashboard({ accountId, pending, unavailable, demoMode }: {
+function TopBotDashboard({ accountId, pending, unavailable, demoMode, emergency }: {
   accountId: number | null; pending: boolean; unavailable: boolean; demoMode: boolean;
+  emergency?: EmergencyState;
 }) {
   const monitor = useTopBotMonitor(accountId, pending, unavailable, demoMode);
+  const { refreshStatus } = monitor;
+  useEffect(() => {
+    if (emergency && emergency.phase !== "pending") refreshStatus();
+  }, [emergency, refreshStatus]);
   const reportAccount = demoMode || pending || unavailable ? null : accountId;
   const edge = useImbalanceReport(reportAccount);
   const [resolvedMarket, setResolvedMarket] = useState<BotChartMarket | null>(null);
@@ -131,7 +144,8 @@ function TopBotDashboard({ accountId, pending, unavailable, demoMode }: {
             <strong>{decision.action === "HOLD" ? "Hold" : decision.action}</strong> · {decision.reason}
           </> : waiting}</p>
         </div>
-        <BotRunControl accountId={reportAccount} stopId={monitor.stopId} startBlock={monitor.startBlock}
+        <BotRunControl accountId={reportAccount} stopId={monitor.stopId}
+          startBlock={emergency && emergency.phase !== "confirmed" ? "Emergency flatten pending or unconfirmed." : monitor.startBlock}
           demoMode={demoMode} onChanged={monitor.refreshStatus} />
       </div>
       {guard && (guard.trigger || guard.error || !guard.available) && <p role="alert" className="glance-warning">Daily trading guard · {guard.message || guard.error || lossStop || guard.trigger?.replaceAll("_", " ") || "Unavailable"}</p>}

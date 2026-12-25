@@ -1085,6 +1085,18 @@ def test_list_accounts_uses_search_endpoint_with_only_active_accounts_true():
     ]
 
 
+@pytest.mark.parametrize("extra", [{"copyRole": "leader"}, {"leaderAccountId": 42},
+                                   {"isCopyFollower": True}, {"accountType": "XFA"}])
+def test_account_search_preserves_restrictions_on_simulated_accounts(extra):
+    class Client(ProjectXClient):
+        def _request(self, *args, **kwargs):
+            return {"accounts": [dict(id=101, name="Practice", simulated=True,
+                                      canTrade=True, isVisible=True, **extra)]}
+
+    client = Client(base_url="https://test.invalid", username="test", api_key="test")
+    assert client.list_accounts()[0]["automation_restricted"] is True
+
+
 def test_list_accounts_can_request_all_accounts():
     class StubClient(ProjectXClient):
         def __init__(self):

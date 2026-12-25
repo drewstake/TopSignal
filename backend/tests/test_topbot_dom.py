@@ -214,6 +214,12 @@ def dom_entry(db_session, monkeypatch, open_exchange_session, request):
     expected = "blocked" if policy == "dispatch_reset" else "submitted"
     assert result.order_attempt.status == expected, [(r.code,r.message) for r in result.risk_events]
     db_session.commit()
+    if expected == "submitted":
+        entry = result.order_attempt
+        client.trades = [dict(account_id=9001, contract_id=CONTRACT_ID, order_id=entry.provider_order_id,
+                              side=entry.side, timestamp=bot_service._as_utc(entry.created_at),
+                              source_trade_id="entry", size=entry.size, price=20000, fees=0,
+                              commissions=0, voided=False, profit_and_loss=None)]
     return result, client, token
 
 
@@ -615,6 +621,66 @@ def test_runner_never_mutates_without_practice_and_lease(db_session,dom_entry,fa
         token=bot_service.BotWorkerLeaseToken(lease_name="test-time-exits",owner_id="wrong",lease_ttl_seconds=45)
     assert not process_time_exit(db_session,entry_id=entry.id,client=client,worker_lease_token=token)
     assert client.close_position_calls == [] and client.cancel_order_calls == []
+
+
+@pytest.mark.parametrize("restart", ["commit", "rollback", "fill_error", "legacy", "ambiguous"])
+def test_flat_obligation_never_manages_a_later_position(db_session, dom_entry, monkeypatch, restart):
+    from app.services import topbot_audit, topbot_runner
+    from app.services.topbot_time_exit import WorkerExitScan, pending_exits
+    from test_topbot_time_exit import lease
+    result, client, token = dom_entry
+    entry = result.order_attempt
+    entry_id = entry.id
+    at = datetime.now(timezone.utc) + timedelta(seconds=1)
+    plan = dict(entry.raw_request["timeExit"], position_observed_at=at.isoformat())
+    if restart in ("legacy", "ambiguous"):
+        plan["completed_at"] = at.isoformat()
+        if restart == "legacy":
+            plan["outcome"] = "verified_flat"
+    entry.raw_request = {**entry.raw_request, "timeExit": plan}
+    db_session.commit()
+    original = topbot_runner.finalize
+    if restart == "fill_error":
+        def unavailable(*args):
+            raise TimeoutError("History offline")
+        monkeypatch.setattr(topbot_runner, "finalize", unavailable)
+    assert not process_time_exit(db_session, entry_id=entry_id, client=client, worker_lease_token=token, now=at)
+    if restart == "rollback":
+        db_session.rollback()
+    else:
+        assert entry.raw_request["timeExit"]["status"] == ("review" if restart == "ambiguous" else "accounting")
+        db_session.commit()
+    db_session.expire_all()
+    assert [e.id for e in WorkerExitScan().load(db_session)] == [entry_id]
+    client.positions = [dict(account_id=9001, contract_id=CONTRACT_ID, signed_size=1, id="new")]
+    client.open_orders = [dict(account_id=9001, contract_id=CONTRACT_ID, order_id="new-stop")]
+    def forbidden(**kwargs):
+        pytest.fail("Accounting may read only historical broker data")
+    client.list_accounts = client.search_open_positions = client.search_open_orders = forbidden
+    client.close_position = client.cancel_order = client.modify_stop_order = client.place_order = forbidden
+    monkeypatch.setattr(topbot_runner, "finalize", original)
+    client.trades.append(dict(client.trades[0], side="SELL", source_trade_id="later",
+                              order_id="new-sale", timestamp=at+timedelta(seconds=2)))
+    token = lease(db_session)
+    assert not process_time_exit(db_session, entry_id=entry_id, client=client, worker_lease_token=token,
+                                 now=at+timedelta(seconds=10))
+    db_session.commit()
+    assert pending_exits(db_session).count() == 1
+    from app.services.topbot_study_report import display_status
+    status = display_status(topbot_runner.statistics_item(pending_exits(db_session).one()))
+    assert status["label"] == ("Exit requires review" if restart == "ambiguous" else "Flat · awaiting fills")
+    close = dict(client.trades[0], side="SELL", price=20010, source_trade_id="exit", order_id="old-stop",
+                 timestamp=at-timedelta(milliseconds=100))
+    client.trades.extend([close, dict(close)])
+    for delay in [20, 30]:
+        assert process_time_exit(db_session, entry_id=entry_id, client=client, worker_lease_token=token,
+                                 now=at+timedelta(seconds=delay)) is (restart != "ambiguous")
+        db_session.commit()
+    fills = [e for e in topbot_audit.page(USER_A, 9001)["items"] if e["kind"] == "exit_fill_verified"]
+    assert len(fills) == (0 if restart == "ambiguous" else 1)
+    if fills:
+        assert fills[0]["details"]["fill_id"] == "exit"
+        assert not pending_exits(db_session).count()
 
 
 def test_stats_scoped_to_owner_and_account(db_session,dom_entry):

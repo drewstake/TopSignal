@@ -3,6 +3,36 @@ import os
 import pytest
 
 
+@pytest.fixture
+def practice_review(monkeypatch):
+    """Only explicit synthetic owner/account pairs are eligible in routing tests."""
+    from datetime import datetime, timedelta, timezone
+    import json
+    import socket
+    from app.services import practice_accounts
+
+    def approve(owner="00000000-0000-0000-0000-000000000001", account_id=9001,
+                provider_name="Practice 9001", **changes):
+        now = datetime.now(timezone.utc)
+        row = dict(owner=owner, account_id=account_id, provider_name=provider_name,
+                   host=socket.gethostname(), personal_device=True, account_type="practice", copy_role="none",
+                   reviewed_at=(now-timedelta(minutes=5)).isoformat(), expires_at=(now+timedelta(hours=1)).isoformat())
+        monkeypatch.setenv(practice_accounts.SETTING, json.dumps([{**row, **changes}]))
+        return row
+
+    approve()
+    return approve
+
+
+@pytest.fixture
+def dispatch_approval(practice_review):
+    from app.services import practice_accounts
+    row = practice_review()
+    return practice_accounts.verify(row["owner"], 9001, [
+        dict(id=9001, name=row["provider_name"], status="ACTIVE", can_trade=True, simulated=True)
+    ], practice_accounts.monotonic())
+
+
 if os.name == "nt":
     @pytest.fixture
     def tmp_path(tmp_path_factory):
@@ -34,3 +64,4 @@ for name in ("TOPSIGNAL_LIVE_EXECUTION_ENABLED", "TOPSIGNAL_BOT_WORKER_ENABLED",
 # Existing strategy characterization tests deliberately exercise the opt-in
 # legacy implementation. Retirement-gate tests explicitly turn this off.
 os.environ["TOPSIGNAL_ENABLE_LEGACY_STRATEGIES"] = "true"
+os.environ.pop("TOPSIGNAL_PRACTICE_APPROVALS", None)

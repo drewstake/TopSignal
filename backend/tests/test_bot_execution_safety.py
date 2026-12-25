@@ -58,7 +58,7 @@ def open_exchange_session(monkeypatch):
 
 
 @pytest.fixture
-def db_session():
+def db_session(practice_review):
     engine = create_engine(
         "sqlite+pysqlite:///:memory:",
         connect_args={"check_same_thread": False},
@@ -113,7 +113,7 @@ class RecordingClient:
 
     def search_open_positions(self, *, account_id):
         del account_id
-        return list(self.positions)
+        return [{"id": "fixture-position", **row} for row in self.positions]
 
     def search_open_orders(self, *, account_id):
         del account_id
@@ -1642,7 +1642,28 @@ def test_live_risk_blocks_while_provider_order_is_working(db_session, monkeypatc
     assert client.place_order_calls == []
 
 
-def test_reducing_exit_cancels_working_order_then_uses_verified_close(
+def test_strategy_exit_cannot_close_replacement_after_final_risk_check(db_session, monkeypatch):
+    _, config = _add_account_and_config(db_session, execution_mode="live")
+    db_session.commit()
+    _patch_actionable_signal(monkeypatch, action="SELL")
+    _enable_live_test_routing(monkeypatch)
+    client = RecordingClient(positions=[dict(account_id=9001, contract_id=CONTRACT_ID,
+                                             signed_size=1, id="original")])
+    check = bot_service.evaluate_risk_gates
+    def race(*args, **kwargs):
+        blocks = check(*args, **kwargs)
+        if kwargs.get("dispatch") and kwargs["dispatch"].close:
+            client.positions[0]["id"] = "replacement"
+        return blocks
+    monkeypatch.setattr(bot_service, "evaluate_risk_gates", race)
+    result = evaluate_bot_config(db_session, user_id=USER_A, config=config, account=None, client=client,
+                                 dry_run=False, confirm_live_order_routing=True)
+    assert client.positions[0]["id"] == "replacement"
+    assert not client.close_position_calls and not client.cancel_order_calls and not client.place_order_calls
+    assert any(event.severity == "critical" for event in result.risk_events)
+
+
+def test_reducing_exit_cleans_up_owned_working_order_after_verified_close(
     db_session,
     monkeypatch,
 ):
@@ -1662,6 +1683,7 @@ def test_reducing_exit_cancels_working_order_then_uses_verified_close(
         open_orders=[
             {
                 "order_id": "protective-sell",
+                "order_type": 4, "side": 1, "raw_payload": {"positionId": "fixture-position"},
                 "account_id": 9001,
                 "contract_id": CONTRACT_ID,
                 "status": 1,
@@ -2301,7 +2323,7 @@ def test_missing_tick_metadata_does_not_block_valid_dry_run(db_session, monkeypa
     assert "instrument_tick_metadata_missing" not in _risk_codes(result)
 
 
-def test_network_timeout_marks_submission_unknown_for_reconciliation():
+def test_network_timeout_marks_submission_unknown_for_reconciliation(dispatch_approval):
     attempt = SimpleNamespace(
         raw_request={
             "accountId": 9001,
@@ -2324,7 +2346,8 @@ def test_network_timeout_marks_submission_unknown_for_reconciliation():
         )
     )
 
-    bot_service._submit_order_attempt(client=client, order_attempt=attempt)
+    attempt.user_id, attempt.account_id = dispatch_approval.owner, dispatch_approval.account_id
+    bot_service._submit_order_attempt(client=client, order_attempt=attempt, approval=dispatch_approval)
 
     assert attempt.status == "submission_unknown"
     assert "requires reconciliation" in attempt.rejection_reason
@@ -2332,7 +2355,7 @@ def test_network_timeout_marks_submission_unknown_for_reconciliation():
 
 
 @pytest.mark.parametrize("response", [None, [], "accepted", 1])
-def test_malformed_submission_response_remains_unknown(response):
+def test_malformed_submission_response_remains_unknown(response, dispatch_approval):
     attempt = SimpleNamespace(
         raw_request={"accountId": 9001, "contractId": CONTRACT_ID, "type": 2, "side": 0, "size": 1},
         status="pending", provider_order_id=None, rejection_reason=None, raw_response=None,
@@ -2344,18 +2367,20 @@ def test_malformed_submission_response_remains_unknown(response):
             return response
 
     client = MalformedClient()
-    bot_service._submit_order_attempt(client=client, order_attempt=attempt)
+    attempt.user_id, attempt.account_id = dispatch_approval.owner, dispatch_approval.account_id
+    bot_service._submit_order_attempt(client=client, order_attempt=attempt, approval=dispatch_approval)
     assert attempt.status == "submission_unknown"
     assert len(client.place_order_calls) == 1
 
 
-def test_typed_definite_rejection_does_not_claim_unknown_submission():
+def test_typed_definite_rejection_does_not_claim_unknown_submission(dispatch_approval):
     attempt = SimpleNamespace(
         raw_request={"accountId": 9001, "contractId": CONTRACT_ID, "type": 2, "side": 0, "size": 1},
         status="pending", provider_order_id=None, rejection_reason=None, raw_response=None,
     )
     client = RecordingClient(order_error=ProjectXClientError("Order rejected", status_code=400))
-    bot_service._submit_order_attempt(client=client, order_attempt=attempt)
+    attempt.user_id, attempt.account_id = dispatch_approval.owner, dispatch_approval.account_id
+    bot_service._submit_order_attempt(client=client, order_attempt=attempt, approval=dispatch_approval)
     assert attempt.status == "error"
     assert len(client.place_order_calls) == 1
 
@@ -2560,7 +2585,7 @@ def test_worker_shutdown_fences_mutation_before_and_after_database_lock(db_sessi
     assert client.place_order_calls == []
 
 
-def test_success_response_without_provider_order_id_is_not_marked_submitted():
+def test_success_response_without_provider_order_id_is_not_marked_submitted(dispatch_approval):
     attempt = SimpleNamespace(
         raw_request={
             "accountId": 9001,
@@ -2580,7 +2605,8 @@ def test_success_response_without_provider_order_id_is_not_marked_submitted():
         def place_order(self, **_kwargs):
             return {"order_id": None, "raw_payload": {"success": True}}
 
-    bot_service._submit_order_attempt(client=MissingIdClient(), order_attempt=attempt)
+    attempt.user_id, attempt.account_id = dispatch_approval.owner, dispatch_approval.account_id
+    bot_service._submit_order_attempt(client=MissingIdClient(), order_attempt=attempt, approval=dispatch_approval)
 
     assert attempt.status == "submission_unknown"
     assert "without a provider order ID" in attempt.rejection_reason
@@ -3062,6 +3088,7 @@ def test_full_exit_reconciles_ambiguous_protective_cancel_before_close(db_sessio
         open_orders=[
             {
                 "order_id": "201",
+                "order_type": 4, "side": 1, "raw_payload": {"positionId": "fixture-position"},
                 "account_id": 9001,
                 "contract_id": CONTRACT_ID,
                 "status": 1,
@@ -3476,82 +3503,94 @@ def test_provider_entry_fill_consumes_account_daily_trade_limit(db_session, monk
     assert client.place_order_calls == []
 
 
-def test_unknown_account_classification_keeps_continuous_live_run_armed(db_session, monkeypatch):
-    account, config = _add_account_and_config(
-        db_session,
-        enabled=False,
-        execution_mode="live",
-    )
-    account.provider_simulated = None
-    account.provider_classification_observed_at = None
+@pytest.mark.parametrize("case", ["practice", "absent", "invalid", "simulated_funded", "funded_name",
+                                  "live", "unknown", "stale", "reassigned", "other_device", "copied",
+                                  "leader", "follower", "duplicate", "changed_identity"])
+@pytest.mark.parametrize("boundary", ["start", "dispatch"])
+def test_entries_require_approved_practice_identity(db_session, monkeypatch, practice_review, case, boundary):
+    account, config = _add_account_and_config(db_session, enabled=boundary != "start", execution_mode="live")
     _add_mnq_tick_metadata(db_session)
     db_session.commit()
     _patch_actionable_signal(monkeypatch)
     _enable_live_test_routing(monkeypatch)
+    client = RecordingClient()
+    rows = client.list_accounts()
+    if case == "absent":
+        monkeypatch.delenv("TOPSIGNAL_PRACTICE_APPROVALS")
+    if case == "invalid":
+        monkeypatch.setenv("TOPSIGNAL_PRACTICE_APPROVALS", "{")
+    if case == "simulated_funded":
+        rows[0]["account_type"] = "Express Funded"
+    if case == "funded_name":
+        account.name = rows[0]["name"] = "XFA9001"
+        practice_review(provider_name="XFA9001")
+    if case == "live":
+        rows[0]["simulated"] = False
+    if case == "unknown":
+        rows[0]["simulated"] = None  # Even a fresh local True cannot replace this read.
+    if case == "stale":
+        practice_review(expires_at="2000-01-01T00:00:00+00:00")
+    if case == "reassigned":
+        practice_review(owner=USER_B)
+    if case == "other_device":
+        practice_review(host="other-device")
+    if case == "copied":
+        practice_review(copy_role="leader")
+    if case in {"leader", "follower"}:
+        rows[0]["copy_role"] = case
+    if case == "duplicate":
+        rows.append(dict(rows[0]))
+    if case == "changed_identity":
+        rows[0]["name"] = "Practice replacement"
+    client.list_accounts = lambda **kwargs: rows
+    options = dict(user_id=USER_A, client=client, dry_run=False, confirm_live_order_routing=True)
+    if boundary == "start":
+        def start():
+            return start_bot_run(db_session, bot_config_id=config.id, continuous=True, **options)
+        if case == "practice":
+            assert start().run.status == "running"
+        else:
+            with pytest.raises(ValueError, match="Practice entry blocked"):
+                start()
+            assert not config.enabled and not db_session.query(BotRun).count()
+    else:
+        result = evaluate_bot_config(db_session, config=config, account=None, **options)
+        assert result.status == ("submitted" if case == "practice" else "risk_blocked")
+        if case != "practice":
+            assert any(event.severity == "critical" for event in result.risk_events)
+    assert len(client.place_order_calls) == (case == "practice")
 
-    result = start_bot_run(
-        db_session,
-        user_id=USER_A,
-        bot_config_id=int(config.id),
-        client=RecordingClient(account_simulated=None),
-        dry_run=False,
-        confirm_live_order_routing=True,
-        continuous=True,
-    )
 
-    assert result.status == "risk_blocked"
-    assert _risk_codes(result) == {"account_automation_classification_unknown"}
-    assert result.run.status == "running"
-    assert result.config.enabled is True
-    assert result.run.raw_state["continuous"] is True
-    assert result.run.raw_state["live_routing_confirmed"] is True
-
-
-def test_fresh_gateway_account_classification_allows_live_entry(db_session, monkeypatch):
-    account, config = _add_account_and_config(db_session, execution_mode="live")
-    account.provider_simulated = True
-    account.provider_classification_observed_at = datetime.now(timezone.utc)
-    _add_mnq_tick_metadata(db_session)
+def test_dispatch_rechecks_approval_after_preflight(db_session, monkeypatch):
+    _, config = _add_account_and_config(db_session, execution_mode="live")
     db_session.commit()
     _patch_actionable_signal(monkeypatch)
     _enable_live_test_routing(monkeypatch)
-    client = RecordingClient(account_simulated=None)
+    client = RecordingClient()
+    submit = bot_service._submit_order_attempt
+    def revoke(**kwargs):
+        assert kwargs["approval"] is not None
+        monkeypatch.delenv("TOPSIGNAL_PRACTICE_APPROVALS")
+        return submit(**kwargs)
+    monkeypatch.setattr(bot_service, "_submit_order_attempt", revoke)
+    result = evaluate_bot_config(db_session, user_id=USER_A, config=config, account=None, client=client,
+                                 dry_run=False, confirm_live_order_routing=True)
+    assert _risk_codes(result) == {"practice_approval_required"}
+    assert not client.place_order_calls
 
-    result = evaluate_bot_config(
-        db_session,
-        user_id=USER_A,
-        config=config,
-        account=None,
-        client=client,
-        dry_run=False,
-        confirm_live_order_routing=True,
-    )
 
+def test_entry_review_does_not_strand_a_reduction(db_session, monkeypatch):
+    _, config = _add_account_and_config(db_session, execution_mode="live")
+    db_session.commit()
+    _patch_actionable_signal(monkeypatch, action="SELL")
+    _enable_live_test_routing(monkeypatch)
+    monkeypatch.delenv("TOPSIGNAL_PRACTICE_APPROVALS")
+    client = RecordingClient(positions=[dict(account_id=9001, contract_id=CONTRACT_ID, signed_size=1)])
+    result = evaluate_bot_config(db_session, user_id=USER_A, config=config, account=None, client=client,
+                                 dry_run=False, confirm_live_order_routing=True)
     assert result.status == "submitted"
-    assert len(client.place_order_calls) == 1
-
-
-def test_authoritative_non_simulated_account_is_terminal_for_continuous_run(db_session, monkeypatch):
-    _, config = _add_account_and_config(db_session, enabled=False, execution_mode="live")
-    _add_mnq_tick_metadata(db_session)
-    db_session.commit()
-    _patch_actionable_signal(monkeypatch)
-    _enable_live_test_routing(monkeypatch)
-
-    result = start_bot_run(
-        db_session,
-        user_id=USER_A,
-        bot_config_id=int(config.id),
-        client=RecordingClient(account_simulated=False),
-        dry_run=False,
-        confirm_live_order_routing=True,
-        continuous=True,
-    )
-
-    assert result.status == "risk_blocked"
-    assert "account_type_not_eligible_for_automation" in _risk_codes(result)
-    assert result.run.status == "blocked"
-    assert result.config.enabled is False
+    assert client.close_position_calls == [dict(account_id=9001, contract_id=CONTRACT_ID)]
+    assert not client.place_order_calls
 
 
 def test_retryable_pre_routing_outage_preserves_only_opted_in_continuous_run(db_session, monkeypatch):
@@ -3936,9 +3975,111 @@ def test_unconfirmed_emergency_flatten_leaves_ambiguous_attempt_unresolved(db_se
     assert result.confirmed_flat is False
     assert result.risk_block.code == "account_working_order_cancellation_unconfirmed"
     assert unresolved.status == "submission_unknown"
-    assert client.close_position_calls == []
+    assert client.close_position_calls == [dict(account_id=9001, contract_id=CONTRACT_ID)]
+    assert result.audit["remaining_order_ids"] == ["101"]
     assert result.run.status == "stopped"
     assert config.enabled is False
+
+
+@pytest.mark.parametrize("fault", ["partial", "timeout", "before", "after", "fill", "lost_ack",
+                                   "unrelated", "lease", "oco", "unknown"])
+def test_emergency_delivery_reconciliation(db_session, fault):
+    _add_account_and_config(db_session)
+    db_session.commit()
+    position = dict(account_id=9001, contract_id=CONTRACT_ID, signed_size=2)
+    stop = dict(account_id=9001, contract_id=CONTRACT_ID, order_type=4, order_id="stop", side=1,
+                signed_size=-2, status=1, parent_order_id="entry", raw_payload={"stopPrice": 90})
+    other = dict(stop, order_id="other", order_type=1, parent_order_id=None)
+    client = RecordingClient(positions=[position], open_orders=[stop, other])
+    close, cancel, read = client.close_position, client.cancel_order, client.search_open_positions
+    calls = []
+
+    def positions(**kwargs):
+        if fault == "before" or fault == "after" and calls:
+            raise TimeoutError("Position read failed")
+        return read(**kwargs)
+
+    def close_once(**kwargs):
+        calls.append("close")
+        assert stop in client.open_orders
+        if fault == "timeout":
+            raise TimeoutError()
+        result = close(**kwargs)
+        if fault in ("partial", "unknown"):
+            client.positions = [dict(position, signed_size=1)]
+            if fault == "unknown":
+                client.open_orders = [other]
+        if fault == "lease":
+            db_session.query(AccountEmergencyAction).one().lease_owner_id = "reclaimed"
+            db_session.commit()
+        if fault == "lost_ack":
+            raise TimeoutError()
+        return result
+
+    def cancel_once(**kwargs):
+        calls.append(kwargs["order_id"])
+        assert not client.positions
+        if fault == "unrelated" and kwargs["order_id"] == "other":
+            raise TimeoutError()
+        result = cancel(**kwargs)
+        if fault == "fill":
+            client.positions = [dict(position, signed_size=-1)]
+        if fault == "oco":
+            client.open_orders = []
+        if fault == "lost_ack":
+            raise TimeoutError()
+        return result
+
+    client.close_position, client.cancel_order, client.search_open_positions = close_once, cancel_once, positions
+    result = bot_service.emergency_flatten_account(db_session, user_id=USER_A, account_id=9001,
+        client=client, confirm_broker_flatten=True)
+    assert result.confirmed_flat is (fault in {"lost_ack", "oco"})
+    assert calls == ({"before": [], "fill": ["close", "stop"], "oco": ["close", "stop"],
+                      "lost_ack": ["close", "stop", "other"], "unrelated": ["close", "stop", "other"]}
+                     .get(fault, ["close"]))
+    saved = db_session.get(AccountEmergencyAction, result.audit_id)
+    if fault == "lease":
+        assert saved.status == "pending" and saved.result_payload["close_attempts"] == [CONTRACT_ID]
+    elif fault in {"before", "after"}:
+        assert not result.audit["state_verified"]
+    else:
+        assert result.audit["initial_orders"]["stop"] == dict(role="protective", linked=True, contract_id=CONTRACT_ID)
+        assert result.audit["remaining_order_ids"] == [row["order_id"] for row in client.open_orders]
+        if fault in ("fill", "unknown", "partial"):
+            assert result.audit["protection_unverified"] == [CONTRACT_ID]
+        if fault == "timeout":
+            assert result.audit["protection_unverified"] == []
+
+
+@pytest.mark.parametrize("phase", ["close", "final_verification"])
+def test_emergency_dispatch_requires_durable_audit_and_never_repeats_after_reclaim(db_session, phase):
+    from sqlalchemy.exc import SQLAlchemyError
+    _add_account_and_config(db_session)
+    db_session.commit()
+    client = RecordingClient(positions=[dict(account_id=9001, contract_id=CONTRACT_ID, signed_size=1)])
+    def fail_commit(session):
+        for row in session.dirty:
+            if isinstance(row, AccountEmergencyAction) and (row.result_payload or {}).get("phase") == phase:
+                raise SQLAlchemyError("audit offline")
+    event.listen(db_session, "before_commit", fail_commit)
+    def run():
+        return bot_service.emergency_flatten_account(db_session, user_id=USER_A, account_id=9001,
+                                                     client=client, confirm_broker_flatten=True)
+    with pytest.raises(SQLAlchemyError):
+        run()
+    event.remove(db_session, "before_commit", fail_commit)
+    db_session.rollback()
+    action = db_session.query(AccountEmergencyAction).one()
+    assert action.status == "pending"
+    assert len(client.close_position_calls) == (phase == "final_verification")
+    assert not run().confirmed_flat
+    if phase == "final_verification":
+        assert action.result_payload["close_attempts"] == [CONTRACT_ID]
+        client.positions = [dict(account_id=9001, contract_id=CONTRACT_ID, signed_size=1)]
+        action.lease_expires_at = datetime.now(timezone.utc)-timedelta(seconds=1)
+        db_session.commit()
+        assert not run().confirmed_flat
+        assert len(client.close_position_calls) == 1
 
 
 def test_emergency_client_factory_failure_still_persists_local_stop(db_session):

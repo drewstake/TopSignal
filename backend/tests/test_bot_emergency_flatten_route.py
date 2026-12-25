@@ -154,6 +154,20 @@ def test_account_emergency_flatten_does_not_require_a_bot_config(monkeypatch):
     assert db.rollbacks == 0
 
 
+def test_account_emergency_contention_does_not_claim_a_stop(monkeypatch):
+    from fastapi import HTTPException
+    db = _Db()
+    monkeypatch.setattr(main_module, "get_authenticated_user_id", lambda: "owner")
+    def blocked(*args, **kwargs):
+        raise main_module.EmergencyIntentUnavailable("Emergency stop was not recorded.")
+    monkeypatch.setattr(main_module, "emergency_flatten_account", blocked)
+    with pytest.raises(HTTPException) as response:
+        main_module.emergency_flatten_projectx_account(
+            3, BotEmergencyFlattenIn(confirm_broker_flatten=True), db)
+    assert response.value.status_code == 409 and "not recorded" in response.value.detail
+    assert db.rollbacks == 1 and db.commits == 0
+
+
 def test_account_emergency_flatten_unconfirmed_returns_structured_409(monkeypatch):
     db = _Db()
     monkeypatch.setattr(main_module, "get_authenticated_user_id", lambda: "user-a")

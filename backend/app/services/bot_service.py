@@ -40,6 +40,7 @@ from ..models import (
 )
 from .instruments import InstrumentSpec, load_instrument_specs, normalize_symbol_key
 from .bot_market_analysis import build_market_analysis as build_canonical_market_analysis
+from . import bot_exposure, practice_accounts
 from .bot_execution_safety import (
     EvaluationStatus,
     build_action_idempotency_key,
@@ -560,6 +561,15 @@ class LiveExecutionPreflight:
     observed_at: datetime
     latest_account_loss_at: datetime | None = None
     daily_fills: tuple[tuple[dict[str, Any], float | None], ...] = ()
+    positions: tuple[dict[str, Any], ...] = ()
+    provider_accounts: tuple[dict[str, Any], ...] = ()
+    provider_probe_started: float = 0
+
+
+@dataclass
+class _DispatchAuthority:
+    close: bot_exposure.CloseAuthority | None = None
+    entry: practice_accounts.PracticeApproval | None = None
 
 
 @dataclass(frozen=True)
@@ -714,6 +724,10 @@ class AccountEmergencyLatchActiveError(RuntimeError):
         super().__init__(self.code)
         self.action_id = int(action_id)
         self.status = str(status)
+
+
+class EmergencyIntentUnavailable(RuntimeError):
+    """The shared account lock failed before emergency intent insertion."""
 
 
 class _AccountEmergencyActionOwnershipLost(RuntimeError):
@@ -1048,6 +1062,11 @@ def start_bot_run(
         )
         if shared_account_block is not None:
             raise ValueError(shared_account_block.code)
+        if account.archived_at is not None or _looks_like_live_funded_account(account):
+            raise ValueError(practice_accounts.DENIED)
+        approval = practice_accounts.probe(client, user_id, int(config.account_id))
+        if account.name != approval.provider_name:
+            raise ValueError(practice_accounts.DENIED)
     now = datetime.now(timezone.utc)
     config.enabled = True
     config.updated_at = now
@@ -1822,8 +1841,10 @@ def _evaluate_bot_config_impl(
                             account_id=int(config.account_id),
                             preflight_deadline=preflight_started_at + _LIVE_PREFLIGHT_MAX_DURATION_SECONDS,
                         )
+                        dispatch = _DispatchAuthority()
                         final_blocks = evaluate_risk_gates(
                             db,
+                            dispatch=dispatch,
                             user_id=user_id,
                             config=config,
                             account=resolved_account,
@@ -1860,6 +1881,7 @@ def _evaluate_bot_config_impl(
                             try:
                                 flatten_block = _execute_verified_reduce_only_flatten(
                                     client=client,
+                                    authority=dispatch.close,
                                     account_id=int(config.account_id),
                                     contract_id=execution_contract_id,
                                     order_attempt=order_attempt,
@@ -1882,8 +1904,9 @@ def _evaluate_bot_config_impl(
                                 # Order/place.  The lease and freshly-read account
                                 # rows remain locked until the caller commits the
                                 # provider outcome and audit writeback.
-                                mutation_fence.require()
-                                _submit_order_attempt(client=client, order_attempt=order_attempt, decision=decision)
+                                mutation_fence.require(entry=dispatch.entry)
+                                _submit_order_attempt(client=client, order_attempt=order_attempt, decision=decision,
+                                                      approval=dispatch.entry)
                             except _ProviderMutationBlocked as exc:
                                 final_blocks = [exc.block]
                         if final_blocks:
@@ -2156,13 +2179,17 @@ def emergency_flatten_account(
     # order only at its final mutation boundary, so either its provider call
     # linearizes first or it observes this kill intent; long preflight work does
     # not delay the emergency latch.
-    account = _require_owned_account(
-        db,
-        user_id=user_id,
-        account_id=int(account_id),
-        lock_for_update=True,
-        refresh_from_database=True,
-    )
+    try:
+        account = _require_owned_account(
+            db,
+            user_id=user_id,
+            account_id=int(account_id),
+            lock_for_update=True,
+            refresh_from_database=True,
+        )
+    except SQLAlchemyError as exc:
+        db.rollback()
+        raise EmergencyIntentUnavailable("Account lock unavailable. Emergency stop was not recorded.") from exc
     if account.trade_data_source != TRADE_DATA_SOURCE_PROJECTX:
         raise ValueError("csv_import_accounts_cannot_be_emergency_flattened")
 
@@ -2306,7 +2333,7 @@ def emergency_flatten_account(
         request: dict[str, Any] = {
             "accountId": int(account_id),
             "scope": "entire_account",
-            "providerAction": "cancel_all_orders_then_close_all_contracts",
+            "providerAction": "close_then_reconcile_by_delivery",
             "explicitConfirmation": True,
             "correlationId": correlation_id,
             "attemptNumber": attempt_number,
@@ -2316,8 +2343,12 @@ def emergency_flatten_account(
             "stoppedAccountRunIds": [],
         }
         if recovered:
+            previous = pending_action.result_payload or {}
             request.update(
                 {
+                    "priorCloseAttempts": previous.get("close_attempts", prior_request.get("priorCloseAttempts", [])),
+                    "priorCancelAttempts": previous.get("cancel_attempts", prior_request.get("priorCancelAttempts", [])),
+                    "previousPhase": previous.get("phase", prior_request.get("phase")),
                     "recoveredStalePending": True,
                     "recoveryClaimedAt": intent_at.isoformat(),
                     "previousCorrelationId": previous_correlation_id,
@@ -2407,6 +2438,8 @@ def emergency_flatten_account(
             .filter(AccountEmergencyAction.account_id == int(account_id))
             .filter(AccountEmergencyAction.status == "pending")
             .filter(AccountEmergencyAction.lease_owner_id == lease_owner_id)
+            .filter(AccountEmergencyAction.lease_expires_at > progress_at)
+            .populate_existing()
             .with_for_update()
             .one_or_none()
         )
@@ -2419,6 +2452,8 @@ def emergency_flatten_account(
             progress_at + _ACCOUNT_EMERGENCY_ACTION_LEASE_DURATION
         )
         owned_action.updated_at = progress_at
+        if attempt.raw_response is not None:
+            owned_action.result_payload = deepcopy(attempt.raw_response)
         # Keep the progress lease crash-safe.  There are no broker mutations in
         # this transaction, and the account remains latched by its pending row.
         db.commit()
@@ -2459,75 +2494,94 @@ def emergency_flatten_account(
     # Now acquire locks in the same config/account/action order as execution,
     # revalidate ownership/source, and durably stop local automation before any
     # emergency provider read or mutation.
-    account_configs = (
-        db.query(BotConfig)
-        .filter(BotConfig.user_id == user_id)
-        .filter(BotConfig.account_id == int(account_id))
-        .order_by(BotConfig.id.asc())
-        .with_for_update()
-        .all()
-    )
-    account = _require_owned_account(
-        db,
-        user_id=user_id,
-        account_id=int(account_id),
-        lock_for_update=True,
-        refresh_from_database=True,
-    )
-    if account.trade_data_source != TRADE_DATA_SOURCE_PROJECTX:
-        raise ValueError("csv_import_accounts_cannot_be_emergency_flattened")
-    owned_action = (
-        db.query(AccountEmergencyAction)
-        .filter(AccountEmergencyAction.id == audit_id)
-        .filter(AccountEmergencyAction.user_id == user_id)
-        .filter(AccountEmergencyAction.account_id == int(account_id))
-        .filter(AccountEmergencyAction.status == "pending")
-        .filter(AccountEmergencyAction.lease_owner_id == lease_owner_id)
-        .with_for_update()
-        .one_or_none()
-    )
-    if owned_action is None:
-        return ownership_lost_result()
-
-    stopped_at = datetime.now(timezone.utc)
-    account_bot_config_ids.extend(int(row.id) for row in account_configs)
-    for account_config in account_configs:
-        if bool(account_config.enabled):
-            disabled_account_config_ids.append(int(account_config.id))
-        account_config.enabled = False
-        account_config.updated_at = stopped_at
-    raced_account_runs = (
-        db.query(BotRun)
-        .filter(BotRun.user_id == user_id)
-        .filter(BotRun.account_id == int(account_id))
-        .filter(BotRun.status == "running")
-        .order_by(BotRun.id.asc())
-        .with_for_update()
-        .all()
-    )
-    for raced_run in raced_account_runs:
-        transition_bot_run(
-            raced_run,
-            "stopped",
-            reason=f"{reason}_account_wide",
+    try:
+        account_configs = (
+            db.query(BotConfig)
+            .filter(BotConfig.user_id == user_id)
+            .filter(BotConfig.account_id == int(account_id))
+            .order_by(BotConfig.id.asc())
+            .with_for_update()
+            .all()
         )
-        stopped_account_run_ids.append(int(raced_run.id))
+        account = _require_owned_account(
+            db,
+            user_id=user_id,
+            account_id=int(account_id),
+            lock_for_update=True,
+            refresh_from_database=True,
+        )
+        if account.trade_data_source != TRADE_DATA_SOURCE_PROJECTX:
+            raise ValueError("csv_import_accounts_cannot_be_emergency_flattened")
+        owned_action = (
+            db.query(AccountEmergencyAction)
+            .filter(AccountEmergencyAction.id == audit_id)
+            .filter(AccountEmergencyAction.user_id == user_id)
+            .filter(AccountEmergencyAction.account_id == int(account_id))
+            .filter(AccountEmergencyAction.status == "pending")
+            .filter(AccountEmergencyAction.lease_owner_id == lease_owner_id)
+            .with_for_update()
+            .one_or_none()
+        )
+        if owned_action is None:
+            return ownership_lost_result()
 
-    raw_request.update(
-        {
-            "phase": "local_stops_committed",
-            "accountBotConfigIds": account_bot_config_ids,
-            "disabledAccountConfigIds": disabled_account_config_ids,
-            "stoppedAccountRunIds": stopped_account_run_ids,
-        }
-    )
-    attempt = _BrokerActionAuditAttempt(raw_request=raw_request)
-    owned_action.request_payload = dict(raw_request)
-    owned_action.lease_expires_at = stopped_at + _ACCOUNT_EMERGENCY_ACTION_LEASE_DURATION
-    owned_action.updated_at = stopped_at
-    # Secondary safety boundary: local stops and complete request audit precede
-    # client construction and all emergency provider operations.
-    db.commit()
+        stopped_at = datetime.now(timezone.utc)
+        account_bot_config_ids.extend(int(row.id) for row in account_configs)
+        for account_config in account_configs:
+            if bool(account_config.enabled):
+                disabled_account_config_ids.append(int(account_config.id))
+            account_config.enabled = False
+            account_config.updated_at = stopped_at
+        raced_account_runs = (
+            db.query(BotRun)
+            .filter(BotRun.user_id == user_id)
+            .filter(BotRun.account_id == int(account_id))
+            .filter(BotRun.status == "running")
+            .order_by(BotRun.id.asc())
+            .with_for_update()
+            .all()
+        )
+        for raced_run in raced_account_runs:
+            transition_bot_run(
+                raced_run,
+                "stopped",
+                reason=f"{reason}_account_wide",
+            )
+            stopped_account_run_ids.append(int(raced_run.id))
+
+        raw_request.update(
+            {
+                "phase": "local_stops_committed",
+                "accountBotConfigIds": account_bot_config_ids,
+                "disabledAccountConfigIds": disabled_account_config_ids,
+                "stoppedAccountRunIds": stopped_account_run_ids,
+            }
+        )
+        attempt = _BrokerActionAuditAttempt(raw_request=raw_request)
+        owned_action.request_payload = dict(raw_request)
+        owned_action.lease_expires_at = stopped_at + _ACCOUNT_EMERGENCY_ACTION_LEASE_DURATION
+        owned_action.updated_at = stopped_at
+        # Secondary safety boundary: local stops and complete request audit precede
+        # client construction and all emergency provider operations.
+        db.commit()
+
+    except SQLAlchemyError:
+        # No provider call is possible before this boundary. Keep the durable
+        # latch, but allow immediate takeover only under this exact owner.
+        db.rollback()
+        blocked = (db.query(AccountEmergencyAction).filter_by(id=audit_id, user_id=user_id,
+                   account_id=account_id, status="pending", lease_owner_id=lease_owner_id)
+                   .with_for_update().one_or_none())
+        if blocked is None:
+            return ownership_lost_result()
+        block = RiskBlock(code="emergency_local_stop_blocked", severity="critical",
+                          message="Emergency intent recorded. Local stops are unverified. No broker request sent.")
+        evidence = {"phase": "local_stop_blocked", "confirmed_flat": False,
+                    "scope": "entire_account", "risk_block": block.__dict__}
+        blocked.result_payload = evidence
+        blocked.lease_expires_at = datetime.now(timezone.utc)
+        db.commit()
+        return AccountEmergencyFlattenResult(account_id, audit_id, False, "unconfirmed", block, evidence, (), ())
 
     block: RiskBlock | None = None
     try:
@@ -2548,7 +2602,7 @@ def emergency_flatten_account(
         attempt.status = "submission_unknown"
         attempt.rejection_reason = safe_error
         attempt.raw_response = {
-            "broker_action": "cancel_all_orders_then_close_all_contracts",
+            "broker_action": "close_then_reconcile_by_delivery",
             "scope": "entire_account",
             "account_id": int(account_id),
             "client_error": safe_error,
@@ -2593,6 +2647,13 @@ def emergency_flatten_account(
         }
     )
 
+    # Lock obligations before the latch, in worker order. Retire management
+    # in the same commit that releases the latch after account-wide flatness.
+    if confirmed_flat:
+        from .topbot_time_exit import pending_exits
+        exits = (pending_exits(db).filter_by(user_id=user_id, account_id=account_id)
+                 .order_by(BotOrderAttempt.id).populate_existing().with_for_update().all())
+
     # Only the current lease owner may terminalize the shared audit.  This lock
     # also prevents a stale-takeover request from racing the final audit write.
     action = (
@@ -2602,6 +2663,7 @@ def emergency_flatten_account(
         .filter(AccountEmergencyAction.account_id == int(account_id))
         .filter(AccountEmergencyAction.status == "pending")
         .filter(AccountEmergencyAction.lease_owner_id == lease_owner_id)
+        .filter(AccountEmergencyAction.lease_expires_at > datetime.now(timezone.utc))
         .with_for_update()
         .one_or_none()
     )
@@ -2619,6 +2681,19 @@ def emergency_flatten_account(
             .all()
         )
         recovered_at = datetime.now(timezone.utc)
+        for entry in exits:
+            plan = dict(entry.raw_request["timeExit"])
+            if plan["status"] != "pending":
+                continue
+            if entry.status in {"pending", "submission_unknown"}:
+                plan.update(status="review", last_error="Emergency flat verified. Original submission is unknown.")
+            elif entry.status in {"submitted", "cancelled"}:
+                plan.update(status="accounting" if isinstance(plan.get("runner"), dict) else "complete",
+                            outcome="verified_flat", completed_at=recovered_at.isoformat(), remaining=0,
+                            emergency_audit_id=audit_id)
+                plan.pop("last_error", None)
+                plan.pop("retry_at", None)
+            entry.raw_request = {**entry.raw_request, "timeExit": plan}
         for recovered_attempt in recovered_attempts:
             prior_response = (
                 dict(recovered_attempt.raw_response)
@@ -11157,6 +11232,7 @@ def evaluate_risk_gates(
     perform_live_preflight: bool = True,
     reconcile_live_submissions: bool = True,
     observe_daily_guard: bool = True,
+    dispatch: _DispatchAuthority | None = None,
     now: datetime | None = None,
 ) -> list[RiskBlock]:
     # Explicit clocks remain deterministic for replay/tests. Live DOM must read
@@ -11389,6 +11465,17 @@ def evaluate_risk_gates(
                     decision.raw_payload = payload
             if position_reducing and adjustment_block is None:
                 if abs(resulting_position_qty) <= 1e-9:
+                    if dispatch is not None:
+                        try:
+                            position = bot_exposure.identity(preflight.positions, int(config.account_id), contract_id)
+                            dispatch.close = bot_exposure.CloseAuthority(
+                                int(config.account_id), contract_id, preflight.current_position_qty,
+                                position, 1 if preflight.current_position_qty > 0 else 0,
+                            )
+                        except ValueError as exc:
+                            additional_blocks.append(RiskBlock(
+                                code="position_ownership_unverified", message=str(exc), severity="critical",
+                            ))
                     additional_blocks.append(
                         RiskBlock(
                             code=(
@@ -11569,6 +11656,16 @@ def evaluate_risk_gates(
     authoritative_entry_risk_required = bool(
         live_preflight_required and perform_live_preflight and preflight is not None
     )
+    if authoritative_entry_risk_required and not position_reducing and account_automation_eligible is True:
+        try:
+            approval = practice_accounts.verify(user_id, int(config.account_id), preflight.provider_accounts,
+                                                preflight.provider_probe_started)
+            if account.name != approval.provider_name or account.archived_at is not None:
+                raise ValueError(practice_accounts.DENIED)
+            if dispatch is not None:
+                dispatch.entry = approval
+        except ValueError:
+            additional_blocks.append(_practice_entry_block())
     bot_loss_pnl = None
     if not dry_run and not position_reducing and dom_strategy:
         from . import topbot_profit_guard as profit_guard
@@ -11886,6 +11983,7 @@ def _fetch_live_execution_preflight(
     now: datetime | None = None,
 ) -> LiveExecutionPreflight:
     observed_at = _as_utc(now or datetime.now(timezone.utc))
+    provider_probe_started = practice_accounts.monotonic()
     accounts = client.list_accounts(only_active_accounts=False)
     provider_account = next(
         (
@@ -12044,6 +12142,9 @@ def _fetch_live_execution_preflight(
         observed_at=observed_at,
         latest_account_loss_at=latest_account_loss_at,
         daily_fills=tuple(daily_fills),
+        positions=tuple(positions),
+        provider_accounts=tuple(accounts),
+        provider_probe_started=provider_probe_started,
     )
 
 
@@ -12664,6 +12765,10 @@ def _claim_order_attempt(
         return None, winner
 
 
+def _practice_entry_block():
+    return RiskBlock(code="practice_approval_required", message=practice_accounts.DENIED, severity="critical")
+
+
 class _ProviderMutationFence:
     """Final database fence for live bot provider mutations.
 
@@ -12692,7 +12797,7 @@ class _ProviderMutationFence:
         self.preflight_deadline = preflight_deadline
         self._locked_lease: BotRuntimeLease | None = None
 
-    def require(self) -> None:
+    def require(self, *, entry: practice_accounts.PracticeApproval | None = None) -> None:
         self._require_worker_mutation_allowed()
         self._require_preflight_fresh()
         # This SELECT FOR UPDATE occurs after remote preflight, not before it.
@@ -12709,6 +12814,9 @@ class _ProviderMutationFence:
             refresh_from_database=True,
         )
         _require_projectx_trade_data_source(account)
+        if entry is not None and (not entry.current(self.user_id, self.account_id)
+                or account.archived_at is not None or account.name != entry.provider_name):
+            raise _ProviderMutationBlocked(_practice_entry_block())
         shared_account_block = _shared_broker_account_block(
             self.db, user_id=self.user_id, account_id=self.account_id
         )
@@ -13122,10 +13230,17 @@ def _create_order_attempt(
     return row
 
 
-def _submit_order_attempt(*, client: ProjectXClient, order_attempt: BotOrderAttempt, decision=None) -> None:
+def _submit_order_attempt(*, client: ProjectXClient, order_attempt: BotOrderAttempt,
+                          approval: practice_accounts.PracticeApproval | None, decision=None) -> None:
     from .projectx_client import OrderWindowClosed
     from .topbot_audit import EntrySignalExpired, client_for
     request_payload = order_attempt.raw_request or {}
+    def permitted():
+        return (approval is not None and order_attempt.account_id == request_payload.get("accountId")
+                and approval.current(order_attempt.user_id, order_attempt.account_id))
+
+    if not permitted():
+        raise _ProviderMutationBlocked(_practice_entry_block())
     submission_options = {}
     if isinstance(request_payload.get("timeExit", {}).get("runner"), dict):
         from .topbot_depth import feed
@@ -13163,6 +13278,8 @@ def _submit_order_attempt(*, client: ProjectXClient, order_attempt: BotOrderAtte
                     failures.extend(f"{stage}_{failure}" for failure in failed)
             if datetime.now(timezone.utc) >= submission_options["submit_before"]:
                 failures.append("outside_session")
+            if not permitted():
+                failures.append("practice_approval_required")
             check = {key: depth.get(key) for key in ("checked_at", "observed_at", "ready", "episode_at",
                                                       "imbalance", "persistence_seconds", "bid", "ask")}
             ref = depth.get("evidence") or {}
@@ -13209,6 +13326,8 @@ def _submit_order_attempt(*, client: ProjectXClient, order_attempt: BotOrderAtte
         order_attempt.raw_response = response.get("raw_payload")
     except (EntrySignalExpired, OrderWindowClosed) as exc:
         order_attempt.status = "blocked"
+        if isinstance(exc, EntrySignalExpired) and "practice_approval_required" in client.last_entry_check["failed_checks"]:
+            raise _ProviderMutationBlocked(_practice_entry_block()) from exc
         if isinstance(exc, OrderWindowClosed) or "outside_session" in client.last_entry_check["failed_checks"]:
             raise _ProviderMutationBlocked(RiskBlock(code="outside_session",
                 message="TopBot's entry window closed before broker dispatch.")) from exc
@@ -13252,6 +13371,8 @@ def _submit_order_attempt(*, client: ProjectXClient, order_attempt: BotOrderAtte
 
 def _execute_verified_reduce_only_flatten(
     *, client: ProjectXClient, account_id: int, contract_id: str,
+    authority: bot_exposure.CloseAuthority | None,
+    verify_partial: Callable[[float], None] | None = None,
     order_attempt: BotOrderAttempt | _BrokerActionAuditAttempt,
     before_provider_mutation: Callable[[], None] | None = None,
 ) -> RiskBlock | None:
@@ -13276,9 +13397,15 @@ def _execute_verified_reduce_only_flatten(
         if before_provider_mutation is not None:
             before_provider_mutation()
 
-    def quantity() -> float:
-        return _provider_contract_position_qty(client.search_open_positions(account_id=int(account_id)),
-                                               account_id=int(account_id), contract_id=contract_id)
+    def exposure():
+        rows = client.search_open_positions(account_id=int(account_id))
+        return rows, _provider_contract_position_qty(rows, account_id=int(account_id), contract_id=contract_id)
+
+    def quantity():
+        rows, amount = exposure()
+        if not amount and bot_exposure.identity(rows, account_id, contract_id):
+            raise ValueError("Ambiguous zero balance during close verification.")
+        return amount
 
     def working() -> list[dict]:
         rows = client.search_open_orders(account_id=int(account_id))
@@ -13288,8 +13415,23 @@ def _execute_verified_reduce_only_flatten(
 
     try:
         # Validate the read before any mutation, without removing protection.
-        working()
-        before = quantity()
+        if authority is None or (authority.account_id, authority.contract_id) != (account_id, contract_id):
+            raise ValueError("Missing authorization for this delivery.")
+        audit["authorized_position"] = authority.position
+        audit["authorized_quantity"] = authority.quantity
+        audit["entry_order_id"] = authority.entry_order_id
+        children = {str(r["order_id"]) for r in working() if authority.owns_child(r)}
+        rows, before = exposure()
+        if not authority.matches(rows, before):
+            raise ValueError("Position identity, direction or size changed before close.")
+        if before and before != authority.quantity:
+            if verify_partial is None:
+                raise ValueError("Unverified partial fill before close.")
+            verify_partial(before)
+            rows, latest = exposure()
+            if not authority.matches(rows, latest) or latest not in (0, before):
+                raise ValueError("Exposure changed during fill verification.")
+            before = latest
     except Exception as exc:
         audit["preflight_error"] = sanitize_error(exc, max_length=180)
         return unresolved("position_reconciliation_unavailable", "Unable to verify exposure before flatten.")
@@ -13319,6 +13461,17 @@ def _execute_verified_reduce_only_flatten(
         audit["order_verification_error"] = sanitize_error(exc, max_length=180)
         return unresolved("working_order_reconciliation_unavailable", "Flat position observed; residual orders are unverified.")
     for row in remaining:
+        if str(row.get("order_id")) not in children or not authority.owns_child(row):
+            continue
+        try:
+            current = [r for r in working() if r.get("order_id") == row["order_id"]]
+            if not current:
+                continue
+            if len(current) != 1 or not authority.owns_child(current[0]) or quantity():
+                raise ValueError("Position or order ownership changed during cleanup.")
+        except Exception as exc:
+            audit["cleanup_error"] = sanitize_error(exc, max_length=180)
+            return unresolved("broker_flatten_unconfirmed", "Residual order ownership or flatness is unconfirmed.")
         fence()
         try:
             response = client.cancel_order(account_id=int(account_id), order_id=row.get("order_id"))
@@ -13354,175 +13507,126 @@ def _execute_verified_account_flatten(
     order_attempt: _BrokerActionAuditAttempt,
     progress_heartbeat: Callable[[], None] | None = None,
 ) -> RiskBlock | None:
-    """Cancel every account order, close every contract, then verify zero exposure.
+    """Close each exposed delivery once with protection intact, then clean up.
 
-    Cancel and close mutations are intentionally issued at most once.  Provider
-    exceptions are reconciled by authoritative reads; only a completely empty
-    account is reported as successful.
+    ProjectX closes by account and contract. An acknowledgement does not prove
+    flatness, bracket removal, or cancellation. Never cancel against an open
+    delivery, including a position that appeared during cleanup.
     """
-
-    audit: dict[str, Any] = {
-        "broker_action": "cancel_all_orders_then_close_all_contracts",
-        "scope": "entire_account",
-        "account_id": int(account_id),
-        "cancelled_order_ids": [],
-        "cancel_errors": [],
-        "close_contract_ids": [],
-        "close_errors": [],
+    audit = order_attempt.raw_response = {
+        "broker_action": "close_then_reconcile_by_delivery", "scope": "entire_account",
+        "account_id": account_id, "cancelled_order_ids": [], "cancel_errors": [],
+        "close_contract_ids": [], "close_errors": [],
+        "close_attempts": list(order_attempt.raw_request.get("priorCloseAttempts", [])),
+        "cancel_attempts": list(order_attempt.raw_request.get("priorCancelAttempts", [])),
+        "phase": "initial_read",
     }
 
-    def unresolved(*, code: str, message: str) -> RiskBlock:
+    def unresolved(code, message):
         order_attempt.status = "submission_unknown"
         order_attempt.rejection_reason = message
-        order_attempt.raw_response = audit
         return RiskBlock(code=code, message=message, severity="critical")
 
-    def provider_call(callback: Callable[[], Any]) -> Any:
-        # Renew before and after every bounded broker call.  If a worker stalls
-        # beyond the lease and another request reclaims the action, the old
-        # worker detects ownership loss before issuing its next mutation.
-        if progress_heartbeat is not None:
+    def checkpoint():
+        if progress_heartbeat:
             progress_heartbeat()
+
+    def read(callback):
+        checkpoint()
         try:
-            return callback()
+            return callback(account_id=account_id)
         finally:
-            if progress_heartbeat is not None:
-                progress_heartbeat()
+            checkpoint()
 
-    try:
-        initial_orders = _validated_account_open_orders(
-            provider_call(
-                lambda: client.search_open_orders(account_id=int(account_id))
-            ),
-            account_id=int(account_id),
-        )
-    except _AccountEmergencyActionOwnershipLost:
-        raise
-    except Exception as exc:
-        audit["initial_order_reconciliation_error"] = sanitize_error(exc, max_length=180)
-        return unresolved(
-            code="account_working_order_reconciliation_unavailable",
-            message="The account working-order set could not be verified before emergency flattening.",
-        )
+    def snapshot():
+        audit["state_verified"] = False
+        orders = _validated_account_open_orders(read(client.search_open_orders), account_id=account_id)
+        positions = _provider_account_position_quantities(read(client.search_open_positions), account_id=account_id)
+        current = {str(r["order_id"]): r for r in orders}
+        if len(current) != len(orders):
+            raise ValueError("Duplicate broker order identity.")
+        classes = {}
+        protected = {}
+        for key, order in current.items():
+            contract = order["contract_id"]
+            quantity = positions.get(contract, 0)
+            size = _finite_optional_float(order.get("signed_size"))
+            raw = order.get("raw_payload") or {}
+            linked = bool(order.get("parent_order_id") or raw.get("linkedOrderId") or raw.get("ocoId"))
+            role = "linked" if linked else "unknown"
+            if size and not linked and (not quantity or size * quantity > 0):
+                role = "increasing"
+            if size and size * quantity < 0 and order.get("order_type") == 4 and order.get("status") == 1:
+                filled = _finite_optional_float(raw.get("fillVolume", 0))
+                price = _finite_optional_float(raw.get("stopPrice"))
+                if (filled is not None and 0 <= filled < abs(size) and price and price > 0
+                        and order.get("side") == (1 if quantity > 0 else 0)):
+                    role = "protective"
+                    protected[contract] = protected.get(contract, 0) + abs(size) - filled
+            classes[key] = dict(contract_id=contract, role=role, linked=linked)
+        audit.update(remaining_order_ids=list(current), positions_after_close=positions,
+                     orders=classes, state_verified=True,
+                     protection_unverified=[c for c, q in positions.items() if protected.get(c) != abs(q)])
+        return current, positions
 
-    audit["initial_order_ids"] = [str(row.get("order_id")) for row in initial_orders]
-    for row in initial_orders:
-        order_id = row.get("order_id")
+    def mutate(kind, key):
+        # Commit the exact dispatch intent under this lease before the call.
+        # A reclaimed request can reconcile it, never send it a second time.
+        audit["phase"] = kind
+        audit[kind + "_attempts"].append(key)
+        checkpoint()
         try:
-            response = provider_call(
-                lambda order_id=order_id: client.cancel_order(
-                    account_id=int(account_id),
-                    order_id=order_id,
-                )
-            )
-            audit["cancelled_order_ids"].append(str(order_id))
-            audit.setdefault("cancel_responses", []).append(response.get("raw_payload"))
-        except _AccountEmergencyActionOwnershipLost:
-            raise
+            if kind == "close":
+                client.close_position(account_id=account_id, contract_id=key)
+                audit["close_contract_ids"].append(key)
+            else:
+                client.cancel_order(account_id=account_id, order_id=key)
+                audit["cancelled_order_ids"].append(key)
         except Exception as exc:
-            audit["cancel_errors"].append(
-                {"order_id": str(order_id), "error": sanitize_error(exc, max_length=180)}
-            )
+            audit[kind + "_errors"].append({"id": key, "error": sanitize_error(exc, max_length=180)})
+        audit["state_verified"] = False
+        checkpoint()
+        return snapshot()
 
     try:
-        remaining_orders = _validated_account_open_orders(
-            provider_call(
-                lambda: client.search_open_orders(account_id=int(account_id))
-            ),
-            account_id=int(account_id),
-        )
-    except _AccountEmergencyActionOwnershipLost:
+        orders, positions = snapshot()
+        audit.update(initial_order_ids=list(orders), positions_before_close=positions,
+                     initial_orders=audit["orders"], initial_protection_unverified=audit["protection_unverified"])
+        for contract in sorted(positions):
+            if contract in positions and contract not in audit["close_attempts"]:
+                orders, positions = mutate("close", contract)
+        # Limit cleanup to one observed set. Each readback supersedes that
+        # snapshot, including native sibling cancellation and racing fills.
+        for key, original in list(orders.items()):
+            current = orders.get(key)
+            if (current is None or key in audit["cancel_attempts"]
+                    or current["contract_id"] != original["contract_id"]
+                    or current["contract_id"] in positions):
+                continue
+            if positions and audit["orders"][key]["role"] != "increasing":
+                continue
+            orders, positions = mutate("cancel", key)
+        audit["phase"] = "final_verification"
+        orders, positions = snapshot()
+    except (_AccountEmergencyActionOwnershipLost, SQLAlchemyError):
         raise
     except Exception as exc:
-        audit["order_verification_error"] = sanitize_error(exc, max_length=180)
-        return unresolved(
-            code="account_working_order_cancellation_unconfirmed",
-            message="Account-wide working-order cancellation could not be verified.",
-        )
-    if remaining_orders:
-        audit["remaining_order_ids"] = [str(row.get("order_id")) for row in remaining_orders]
-        return unresolved(
-            code="account_working_order_cancellation_unconfirmed",
-            message="One or more account working orders remain; positions were not closed.",
-        )
+        audit.update(state_verified=False, reconciliation_error=sanitize_error(exc, max_length=180))
+        return unresolved("broker_account_flatten_unconfirmed",
+                          "Broker state unknown. Verify exposure and protection directly with ProjectX.")
 
-    try:
-        before_positions = _provider_account_position_quantities(
-            provider_call(
-                lambda: client.search_open_positions(account_id=int(account_id))
-            ),
-            account_id=int(account_id),
-        )
-    except _AccountEmergencyActionOwnershipLost:
-        raise
-    except Exception as exc:
-        audit["position_verification_error"] = sanitize_error(exc, max_length=180)
-        return unresolved(
-            code="account_position_reconciliation_unavailable",
-            message="Account positions could not be verified after cancelling working orders.",
-        )
-
-    audit["positions_before_close"] = before_positions
-    for contract_id in sorted(before_positions):
-        try:
-            response = provider_call(
-                lambda contract_id=contract_id: client.close_position(
-                    account_id=int(account_id),
-                    contract_id=contract_id,
-                )
-            )
-            audit["close_contract_ids"].append(contract_id)
-            audit.setdefault("close_responses", []).append(response.get("raw_payload"))
-        except _AccountEmergencyActionOwnershipLost:
-            raise
-        except Exception as exc:
-            audit["close_errors"].append(
-                {"contract_id": contract_id, "error": sanitize_error(exc, max_length=180)}
-            )
-
-    try:
-        final_orders = _validated_account_open_orders(
-            provider_call(
-                lambda: client.search_open_orders(account_id=int(account_id))
-            ),
-            account_id=int(account_id),
-        )
-        final_positions = _provider_account_position_quantities(
-            provider_call(
-                lambda: client.search_open_positions(account_id=int(account_id))
-            ),
-            account_id=int(account_id),
-        )
-    except _AccountEmergencyActionOwnershipLost:
-        raise
-    except Exception as exc:
-        audit["final_verification_error"] = sanitize_error(exc, max_length=180)
-        return unresolved(
-            code="broker_account_flatten_unconfirmed",
-            message="The entire account could not be verified flat after broker mutations.",
-        )
-
-    audit["remaining_order_ids"] = [str(row.get("order_id")) for row in final_orders]
-    audit["positions_after_close"] = final_positions
     audit["reconciled_after_mutation_error"] = bool(
-        (audit["cancel_errors"] or audit["close_errors"])
-        and not final_orders
-        and not final_positions
-    )
-    if final_orders or final_positions:
-        return unresolved(
-            code="broker_account_flatten_unconfirmed",
-            message="The broker account still has an open order or position after emergency flattening.",
-        )
-
-    audit["reconciled_noop"] = not initial_orders and not before_positions
+        (audit["cancel_errors"] or audit["close_errors"]) and not positions and not orders)
+    if positions or orders:
+        message = f"Unresolved exposure on {len(positions)} deliveries and {len(orders)} working orders."
+        if audit["protection_unverified"]:
+            message += " Protective coverage unverified. Check ProjectX immediately."
+        return unresolved("broker_account_flatten_unconfirmed" if positions
+                          else "account_working_order_cancellation_unconfirmed", message)
+    audit["reconciled_noop"] = not audit["initial_order_ids"] and not audit["positions_before_close"]
     order_attempt.status = "submitted"
-    order_attempt.rejection_reason = None
-    order_attempt.raw_response = audit
-    request = dict(order_attempt.raw_request)
-    request["providerAction"] = "account_wide_emergency_flatten"
-    request["verifiedAccountFlat"] = True
-    order_attempt.raw_request = request
+    order_attempt.raw_request = dict(order_attempt.raw_request, providerAction="account_wide_emergency_flatten",
+                                     verifiedAccountFlat=True)
     return None
 
 
@@ -13535,8 +13639,8 @@ def _validated_account_open_orders(
     for row in rows:
         if not isinstance(row, dict) or int(row.get("account_id", -1)) != int(account_id):
             raise ProjectXClientError("ProjectX returned a working order for the wrong account.")
-        if _normalized_optional_text(row.get("order_id")) is None:
-            raise ProjectXClientError("ProjectX returned a working order without an order ID.")
+        if not _normalized_optional_text(row.get("order_id")) or not _normalized_optional_text(row.get("contract_id")):
+            raise ProjectXClientError("ProjectX returned a working order without an order or delivery ID.")
         validated.append(row)
     return validated
 
@@ -13552,7 +13656,7 @@ def _provider_account_position_quantities(
             raise ProjectXClientError("ProjectX returned a position for the wrong account.")
         contract_id = _normalized_optional_text(row.get("contract_id"))
         size = _finite_optional_float(row.get("signed_size"))
-        if contract_id is None or size is None:
+        if not contract_id or not size or not size.is_integer() or contract_id in totals:
             raise ProjectXClientError("ProjectX returned an invalid account position.")
         totals[contract_id] = totals.get(contract_id, 0.0) + size
     if any(not math.isfinite(size) for size in totals.values()):

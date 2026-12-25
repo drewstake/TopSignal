@@ -310,12 +310,17 @@ def finalize(entry, plan, client, now):
     if not initialize(entry, plan, client, now):
         if runner.get("stats_status") == "awaiting_remaining_entry_fill":
             return False
-        if entry.status == "cancelled":
+        if entry.status == "cancelled" and (
+            plan.get("status") != "accounting" or
+            ((entry.raw_response or {}).get("provider_order") or {}).get("fillVolume") == 0
+        ):
             runner["stats_status"] = "not_filled"
             return True
         runner["stats_status"] = "awaiting_fill"
         return False
-    rows = [r for r in _trades(client, entry, now) if r["timestamp"] >= utc(runner["entry_at"])]
+    # Late delivery is allowed, execution after verified flatness is not.
+    cutoff = utc(plan["completed_at"]) if plan.get("completed_at") else now
+    rows = [r for r in _trades(client, entry, now) if utc(runner["entry_at"]) <= r["timestamp"] <= cutoff]
     exits = [r for r in rows if str(r["order_id"]) != str(entry.provider_order_id)]
     if not exits:
         runner["stats_status"] = "awaiting_exit_fill"
@@ -425,8 +430,9 @@ def cost_summary(broker_fees, gross_points, exit_at, contract_id, commissions=No
 
 
 def statistics_item(row):
+    plan = row.raw_request["timeExit"]
     item = {"entry_id": row.id, "side": row.side, "attempt_status": getattr(row, "status", None),
-            **row.raw_request["timeExit"]["runner"]}
+            **plan["runner"], "exit_status": plan.get("status"), "exit_error": plan.get("last_error")}
     from .topbot_study import classify
     item.update(classify(row.raw_request))
     from .trading_day import trading_day_key

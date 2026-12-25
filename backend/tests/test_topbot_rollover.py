@@ -26,7 +26,7 @@ PARAMS = dict(topbot_strategy.DEFAULTS, auto_roll_mnq=True, practice_auto_resume
 class Broker:
     def __init__(self):
         self.contracts = [dict(id=NEW, active_contract=True, symbol_id="F.US.MNQ", tick_size=.25, tick_value=.5)]
-        self.accounts = [dict(id=101, status="ACTIVE", simulated=True, can_trade=True)]
+        self.accounts = [dict(id=101, name="Practice", status="ACTIVE", simulated=True, can_trade=True)]
         self.orders, self.positions, self.searches = [], [], 0
 
     def search_contracts(self, *, search_text, live):
@@ -115,7 +115,8 @@ def test_roll_changes_only_delivery_and_contract_state(session_factory, setup):
     "wrong_value", "wrong_symbol", "malformed", "backward", "skip_quarter", "order", "position",
     "unknown_positions", "unknown_orders", "not_simulated", "not_tradable", "duplicate_account",
     "blocked", "lost_lease", "shutdown", "expired_classification", "restricted", "opt_out", "emergency",
-    "pending", "submission_unknown", "submitted", "pending_exit", "changed_delivery", "network"])
+    "pending", "submission_unknown", "submitted", "pending_exit", "accounting_exit", "review_exit",
+    "changed_delivery", "network", "copy_linked", "funded"])
 def test_uncertain_or_unsafe_roll_never_switches(session_factory, setup, fault):
     b = setup.broker
     row = b.contracts[0]
@@ -136,6 +137,8 @@ def test_uncertain_or_unsafe_roll_never_switches(session_factory, setup, fault):
     if fault == "not_simulated": b.accounts[0]["simulated"] = False
     if fault == "not_tradable": b.accounts[0]["can_trade"] = False
     if fault == "duplicate_account": b.accounts *= 2
+    if fault == "copy_linked": b.accounts[0]["copyRole"] = "follower"
+    if fault == "funded": b.accounts[0]["accountType"] = "funded"
     if fault == "lost_lease": setup.runtime._release_lease()
     if fault == "shutdown": setup.runtime._shutdown_requested.set()
     if fault == "changed_delivery":
@@ -154,12 +157,12 @@ def test_uncertain_or_unsafe_roll_never_switches(session_factory, setup, fault):
             db.query(Account).one().provider_classification_observed_at -= timedelta(hours=1)
         if fault == "restricted": cfg.allowed_contracts = [OLD]
         if fault == "opt_out": cfg.strategy_params = dict(topbot_strategy.DEFAULTS)
-        if fault in ("pending", "submission_unknown", "submitted", "pending_exit"):
+        if fault in ("pending", "submission_unknown", "submitted") or fault.endswith("_exit"):
             db.add(BotOrderAttempt(user_id="user-a", account_id=101, contract_id=OLD, side="BUY",
-                size=1, execution_mode="live", status="submitted" if fault == "pending_exit" else fault,
-                raw_request={"timeExit": {"status": "pending"}} if fault == "pending_exit" else {},
+                size=1, execution_mode="live", status="submitted" if fault.endswith("_exit") else fault,
+                raw_request={"timeExit": {"status": fault.split("_")[0]}} if fault.endswith("_exit") else {},
                 created_at=datetime.now(timezone.utc) - timedelta(hours=1),
-                updated_at=datetime.now(timezone.utc) - timedelta(hours=1) if fault == "pending_exit" else datetime.now(timezone.utc)))
+                updated_at=datetime.now(timezone.utc) - timedelta(hours=1) if fault.endswith("_exit") else datetime.now(timezone.utc)))
         db.commit()
     assert not setup.cycle(blocked={("user-a", 101)} if fault == "blocked" else set())["evaluated"]
     if fault in ("opt_out", "blocked"): assert b.searches == 0

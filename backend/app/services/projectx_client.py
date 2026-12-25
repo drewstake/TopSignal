@@ -207,6 +207,7 @@ class ProjectXClient:
         return cls(base_url=base_url, username=username, api_key=api_key)
 
     def list_accounts(self, *, only_active_accounts: bool = True) -> list[dict[str, Any]]:
+        from .practice_accounts import contradicts_review
         payload = {"onlyActiveAccounts": bool(only_active_accounts)}
         data = self._request("POST", "/api/Account/search", payload=payload, with_auth=True)
 
@@ -262,6 +263,7 @@ class ProjectXClient:
                     # accounts may tolerate older provider payloads, while live
                     # automation can fail closed unless this is explicitly true.
                     "simulated": simulated,
+                    **({"automation_restricted": True} if contradicts_review(row) else {}),
                 }
             )
 

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { botsApi } from "../../lib/api";
 import type { BotActivity, BotConfig, DailyStopAccount } from "../../lib/types";
 import { loadBotConfigsForProviderAccount } from "./botAccountIsolation";
@@ -26,10 +26,10 @@ export function useTopBotMonitor(accountId: number | null, pending: boolean, una
   const visible = usePageVisibility();
   // An old poll cannot authorize Start after a mutation or a hidden tab resumes.
   const cycle = useMemo(() => ({ visible, revision }), [visible, revision]);
-  function refreshStatus(confirmedStopId?: number | null) {
+  const refreshStatus = useCallback((confirmedStopId?: number | null) => {
     if (confirmedStopId !== undefined) setStopId(confirmedStopId);
     setRevision(value => value + 1);
-  }
+  }, []);
   useEffect(() => {
     if (pending || unavailable || accountId === null || demoMode || !visible) return;
     let disposed = false;

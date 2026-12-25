@@ -31,7 +31,8 @@ from app.services.projectx_client import ProjectXClientError
 
 
 @pytest.fixture
-def session_factory():
+def session_factory(practice_review):
+    practice_review("user-a", 101, "Practice")
     engine = create_engine(
         "sqlite+pysqlite:///:memory:",
         connect_args={"check_same_thread": False},
