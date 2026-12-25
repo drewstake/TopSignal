@@ -7,7 +7,7 @@ import type { Snapshot } from "../bot/NasdaqGexPanel";
 import type { Feed } from "../bot/qqqOverlay";
 import { OrderBookStore } from "../bot/orderBook";
 import { grid, loadLayouts, overview, panels, updatePair } from "./layout";
-import { createDesk, flowStats, observeDepth, profile, summarize, TradeTape } from "./market";
+import { createDesk, flowStats, observeDepth, profile, summarize, TradeTape, useMarket } from "./market";
 import { groupStrikes, nativeView, qqqView, showLine, useLevels, type Series } from "./options";
 import { spyReader, useSpy } from "./spy";
 
@@ -93,6 +93,36 @@ describe("Terminal market context", () => {
     expect(result.vwap).toBe(199);
     expect(summarize([bar("2026-12-16T14:30:00Z",190)],now).open).toBeNull();
     expect(summarize([],now).volume).toBeNull();
+  });
+  it.each([
+    ["Christmas", "2026-12-27T23:01:00Z", "2026-12-23T23:00:00Z", "2026-12-24T18:10:00Z"],
+    ["New Year's Day", "2027-01-03T23:01:00Z", "2026-12-30T23:00:00Z", "2026-12-31T21:55:00Z"],
+    ["a normal weekend", "2026-12-20T23:01:00Z", "2026-12-17T23:00:00Z", "2026-12-18T21:55:00Z"],
+  ])("finds the last session that traded after %s", async (closure, at, first, last) => {
+    vi.useFakeTimers().setSystemTime(Date.parse(at));
+    vi.stubGlobal("fetch", () => new Promise(() => {}));
+    const history = [bar(first, 300), bar(last, 200), bar(at.replace(":01:", ":00:"), 250)];
+    const read = vi.spyOn(api.botsApi, "getCandles").mockImplementation(async q =>
+      history.filter(r => Date.parse(r.timestamp) >= Date.parse(q.start!) && Date.parse(r.timestamp) <= Date.parse(q.end!)));
+    const desk = createDesk({contract_id:id, symbol:"MNQ", timeframe_unit:"minute",
+      timeframe_unit_number:5, lookback_bars:300}, "viewer");
+    const hook = renderHook(() => { useMarket(desk); useLevels(desk, overview); });
+    try {
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      expect(desk.session.get()).toMatchObject({previous:{high:301,low:199}, range:{high:251,low:249},
+        priorStamp:Date.parse(last)});
+      expect(desk.lines.get().filter(l => l.id?.startsWith("market:previous:")).map(l => l.price)).toEqual([301,199]);
+      const requests = read.mock.calls.length;
+      expect(requests).toBe(closure === "a normal weekend" ? 1 : 2);
+      // Later refreshes read only the tail.
+      await act(async () => { await vi.advanceTimersByTimeAsync(20000); });
+      expect(read.mock.calls.slice(requests).map(([q]) => q.limit)).toEqual([5]);
+      expect(desk.session.get()?.previous).toEqual({high:301,low:199});
+    } finally {
+      hook.unmount();
+      read.mockRestore();
+      vi.unstubAllGlobals();
+    }
   });
   it("keeps the 5m VWAP badge without changing other session guides", () => {
     const desk = createDesk({contract_id:id, symbol:"MNQ", timeframe_unit:"minute",
@@ -182,6 +212,36 @@ describe("Terminal model and layout isolation", () => {
     const summary = qqqView(feed,"today",now).lines[1];
     expect(summary.zone).toEqual({low:26020,high:26080});
     expect(summary.detail[0]).toContain("reported wall midpoints");
+  });
+  it("labels closed walls with their chain date and keeps expired ones off the chart", () => {
+    const at = Date.parse("2026-12-24T18:14:00Z")/1000;
+    const base = {side:"C" as const,oi:10,exposure:30,expirations:["2026-12-28"]};
+    const feed = {status:"closed",server_time:at+86400,snapshot:{available:at,coverage:{},totals:{C:60},qqq:630,ratio:41.5,
+      flip:{price:26100,strike:629},expirations:["2026-12-28"],walls:
+        [26000,26040].map((price,i) => ({...base,rank:i+1,strike:625+i,price}))}} as unknown as Feed;
+    const desk = createDesk({contract_id:id, symbol:"MNQ", timeframe_unit:"minute",
+      timeframe_unit_number:5, lookback_bars:300}, "viewer");
+    const hook = renderHook(() => useLevels(desk, overview));
+    const closed = qqqView(feed,"next",at);
+    desk.options.set([closed]);
+    expect(closed.lines.map(l => l.label)).toEqual(["QQQ Call wall · CLOSED Dec 24",
+      "QQQ Call wall #2 · CLOSED Dec 24","QQQ Gamma flip · CLOSED Dec 24"]);
+    expect(closed.lines.map(l => l.short)).toEqual([["Call wall · CLOSED","CLOSED"],
+      ["Call wall #2 · CLOSED","CLOSED"],["Gamma flip · CLOSED","CLOSED"]]);
+    expect(desk.lines.get().map(l => l.price)).toEqual([26100,26040,26000]);
+    // The panel keeps the record, the chart does not.
+    const expired = qqqView({...feed,expired:true},"today",at);
+    desk.options.set([expired]);
+    expect(expired.lines).toHaveLength(3);
+    expect(desk.lines.get()).toEqual([]);
+    expect(qqqView({...feed,status:"live"},"today",at).lines[0].label).toBe("QQQ Call wall");
+    hook.unmount();
+  });
+  it("names the chain day on native levels until quotes are live", () => {
+    const series: Series[] = [{side:"C",strike:20300,delivery:"NQH27",expiry:"2026-12-29",price:20303,oi:10,exposure:100}];
+    const read = (mode: string) => nativeView({source:"Test",mode,trade_date:"2026-12-23",major:[],flips:[20250],series} as unknown as Snapshot,"all",now);
+    expect(read("intraday").lines.map(l => l.label)).toEqual(["NQ Call wall · Dec 23","NQ Gamma flip · Dec 23"]);
+    expect(read("live").lines.map(l => l.label)).toEqual(["NQ Call wall","NQ Gamma flip"]);
   });
   it("ranks native sides independently on mapped prices, preserving unknown volume", () => {
     const base = {strike:20300,delivery:"NQH27",expiry:"2026-12-16",price:20303,oi:10};

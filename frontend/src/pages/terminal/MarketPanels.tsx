@@ -134,7 +134,7 @@ export function KeyLevels({desk, select}: {desk: Desk; select: (line: QqqLine) =
     return <button key={l.id} aria-pressed={focus === l.id} className={"tm-level "+(distance != null && Math.abs(distance) <= 5 ? "near" : "")}
       onPointerEnter={() => desk.hover.set(l.badgeOnly ? null : l.price)} onPointerLeave={() => desk.hover.set(null)}
       title={[l.label,...l.detail,l.source,l.freshness].join(" · ")} onClick={() => select(l)}>
-      <span><i style={{background:l.color}}/>{l.label}{l.muted && <small> · {l.freshness?.split(" ·")[0]}</small>}</span>
+      <span><i style={{background:l.color}}/>{l.label}{l.muted && !l.label.includes("CLOSED") && <small> · {l.freshness?.split(" ·")[0]}</small>}</span>
       <b>{px(l.price)}</b><span className={direction(distance ?? 0)}>{distance == null ? "—" : signed(distance)}</span>
     </button>;
   };

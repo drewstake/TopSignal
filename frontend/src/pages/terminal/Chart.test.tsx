@@ -261,6 +261,34 @@ it.each([99,401])("keeps resting depth and the short gamma guide when live price
   expect(ctx.fillRect.mock.calls).toEqual([[795,170,105,1],[879,130,21,1]]);
 });
 
+it("keeps the closed state on a narrow badge instead of dropping to a bare price", () => {
+  const overlay = new QqqOverlay(() => 300 as UTCTimestamp);
+  const chart = {timeScale: () => ({timeToCoordinate: () => 600}), subscribeCrosshairMove: vi.fn(), subscribeClick: vi.fn()};
+  overlay.attached({chart, series: {priceToCoordinate: (p: number) => 300-p, priceLines: () => []},
+    requestUpdate: vi.fn()} as unknown as SeriesAttachedParameter);
+  const ctx = {
+    beginPath: vi.fn(), moveTo: vi.fn(), lineTo: vi.fn(), setLineDash: vi.fn(), stroke: vi.fn(), fill: vi.fn(),
+    fillRect: vi.fn(), strokeRect: vi.fn(), roundRect: vi.fn(), save: vi.fn(), restore: vi.fn(),
+    measureText: (text: string) => ({width: text.length*scale}), fillText: vi.fn(),
+  };
+  let scale = 7;
+  const target = {
+    useMediaCoordinateSpace: (draw: (args: unknown) => void) => draw({context: ctx, mediaSize: {width:800,height:300}}),
+  } as unknown as Parameters<IPrimitivePaneRenderer["draw"]>[0];
+  const line = {label:"QQQ Put wall · CLOSED Dec 24",short:["Put wall · CLOSED","CLOSED"],price:100,color:"green",
+    secondary:false,dashed:false,muted:true,clockOffset:0,quoted:0,detail:[]};
+  const text = (row: Parameters<typeof overlay.update>[0][number]) => {
+    ctx.fillText.mockClear();
+    overlay.update([row]);
+    overlay.paneViews().forEach(view => view.renderer()?.draw(target));
+    return ctx.fillText.mock.calls.map(([value]) => value);
+  };
+  expect(text(line)).toEqual(["Put wall · CLOSED"]);
+  scale = 12;
+  expect(text(line)).toEqual(["CLOSED"]);
+  expect(text({...line,label:"QQQ Put wall #2",short:undefined})).toEqual(["100.00"]);
+});
+
 it("starts walls at mid-chart and the price guide at the latest candle, even after panning", () => {
   let current = 300 as UTCTimestamp;
   const overlay = new QqqOverlay(() => current);

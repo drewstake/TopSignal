@@ -49,7 +49,7 @@ export interface QqqSnapshot {
 export type Status = "live" | "closed" | "stale" | "unavailable";
 export interface Feed {
   health?: FeedHealth;
-  scope: string; status: Status; reason?: string; server_time: number; expires: number; close: number;
+  scope: string; status: Status; reason?: string; expired?: boolean; server_time: number; expires: number; close: number;
   storage_warning?: boolean; snapshot: QqqSnapshot | null;
   attempts?: number; complete?: number; observation_warning?: boolean; archive_failures?: number;
   webull?: {status: string; cached?: boolean; attempts: number; responses?: number; matches: number; at?: number; latency_ms?: number;
@@ -80,6 +80,7 @@ export interface QqqLine {
   id?: string;
   selected?: boolean;
   badgeOnly?: boolean;
+  short?: string[]; // Badge text for narrow charts, in place of the bare price
   width?: number;
   zone?: { low: number; high: number };
   band?: boolean;
@@ -364,7 +365,7 @@ export class QqqOverlay implements ISeriesPrimitive {
         if (labelY === null) continue;
         const value = price(line.price);
         const start = line.zone ? Math.max(this.left, this.wallLeft) : this.left;
-        const text = [line.label + "   " + value, line.label, value]
+        const text = [line.label + "   " + value, line.label, ...line.short ?? [value]]
           .find(t => ctx.measureText(t).width + 20 <= right-start);
         if (!text) continue;
         const w = ctx.measureText(text).width+16;

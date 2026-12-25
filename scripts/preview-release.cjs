@@ -48,7 +48,7 @@ function candles(params, sample) {
   return rows.slice(-Number(params.limit));
 }
 
-function options(status) {
+function options(status, scope) {
   const now = Date.now()/1000;
   const expiry = new Date().toISOString().slice(0,10);
   const series = [], walls = [], totals = { C: 0, P: 0 };
@@ -62,7 +62,10 @@ function options(status) {
     series.filter(r => r.side === side).sort((a,b) => b.exposure-a.exposure).slice(0,5)
       .forEach((r,i) => walls.push({ ...r, rank: i+1, expirations: [expiry], strength: r.exposure/totals[side], quoted: now-4 }));
   }
-  return { series, dates: [expiry], scope: "today", status, server_time: now, expires: now+60,
+  // After the close, same-day contracts are expired. A later expiration is not.
+  const expired = status === "closed" && scope !== "next" ? { expired: true,
+    reason: "Contracts expired at the close · chart levels hidden · try Next expiration" } : {};
+  return { ...expired, series, dates: [expiry], scope: "today", status, server_time: now, expires: now+60,
     close: now+500, snapshot: { contract: id, qqq: 630, future: 26145, ratio: 41.5, qqq_at: now-2,
       available: now-1, oldest: now-5, net: totals.C-totals.P, totals, coverage: { webull: 45 }, walls,
       flip: { price: 26136, strike: 629.8 }, zero: { net: 100500000, share: .5 }, duration: 4,
@@ -212,7 +215,7 @@ async function preview() {
           if (p.endsWith("/candles")) return json(candles(params, bars));
           if (p.endsWith("/nasdaq-gex/terminal")) {
             if (params.contract === mes.id) errors.push("Nasdaq chain requested for MES");
-            return json(options(status));
+            return json(options(status, params.scope));
           }
           if (p.endsWith("/nasdaq-gex/terminal/context")) {
             if (params.contract !== id) errors.push("Context requested for unrelated contract");
@@ -441,6 +444,24 @@ async function preview() {
     await page.evaluate(() => { window.offline = false; });
     await page.locator(".tm-book .best").first().waitFor();
     await capture("recovered");
+    status = "closed";
+    await qqqCall.waitFor({state:"detached"});
+    assert.equal(await page.locator(".tm-wall-prices button").count(), 0);
+    await page.getByRole("tab", {name:"Options",exact:true}).click();
+    await page.getByText(/Contracts expired at the close/).waitFor();
+    await capture("closed-expired");
+    const expiration = page.getByRole("combobox", {name:"Options expiration"});
+    await expiration.selectOption("next");
+    await page.locator(".tm-level > span").filter({hasText:/^QQQ Call wall · CLOSED [A-Z][a-z]{2} \d+$/}).first().waitFor();
+    await liveChart();
+    await capture("closed-next");
+    await page.setViewportSize({width:1366,height:768});
+    await page.waitForTimeout(350);
+    await capture("closed-next-1366");
+    await page.setViewportSize({width:1920,height:1080});
+    await expiration.selectOption("auto");
+    status = "live";
+    await qqqCall.waitFor();
     signal = {direction:"reclaim", side:"P", strike:730};
     await page.getByRole("button", {name:"MNQ + MES", exact:true}).click();
     const left = page.getByRole("region", {name:"MNQ chart"});

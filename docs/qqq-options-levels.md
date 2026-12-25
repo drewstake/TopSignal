@@ -58,6 +58,8 @@ The chart can see an available summary before SQLite commits. TopBot continues t
 
 The UI polls the in-memory view every three seconds. Activity leaders change with the publication and stay out of the archive. A failed scope retains its prior snapshot with a stale label. Expire live status after 20 seconds on either underlying or 30 seconds on the oldest included option quote, whichever comes first. The UI enforces expiry during lost connections. Outside market hours, keep the most recent observation, timestamp and closed labels.
 
+In Terminal, contracts leave the chart, Key levels and header prices once their session closes. The Options panel keeps the closed record. Broader filters are repriced on the remaining expirations from the same closing quotes. After an API restart the chain is no longer in memory, so a summary that includes expired contracts stays off the chart until the next sweep. Closed levels carry the date of their chain. Native NQ levels carry their chain date until live quotes are available. This changes the display only. Recorded publications keep every expiration they were priced on.
+
 If the local SQLite archive is busy or locked, the collector retries the same publication once in a new transaction. Both attempts use the original timestamp and identical bytes. Other errors fail immediately. The panel warns during an interruption and shows the count of failed publications since process startup after recovery. No later snapshot fills a gap.
 
 ## Host and research

@@ -78,6 +78,45 @@ def test_terminal_chain_uses_exact_publication_and_isolates_custom_expiry():
     assert read("next")["snapshot"] is None
 
 
+def test_terminal_flags_expired_walls_and_reprices_the_remaining_expirations():
+    from app.services.terminal_options import qqq_inputs, qqq_detail
+
+    collector = feed.Collector()
+    collector.owner = OWNER
+    other = DAY + timedelta(days=1)
+    chains = data()
+    chains[other] = ([Option(side, other, 645, 200, .02, .21, AT) for side in "CP"], Counter(C=1, P=1))
+    value = feed.build(list(chains), chains, Quote(630, AT-1), CONTRACT, Quote(26145, AT-2),
+                       41.5, AT, collector.intelligence)
+    value.update(available=AT+1, duration=6)
+    collector.publish(value, chains)
+    close = session(DAY)[1]
+
+    def read(scope, now):
+        return qqq_detail(*qqq_inputs(collector, OWNER, CONTRACT, scope, now))
+
+    for scope in ("auto", "today", "all", "next"):
+        assert "expired" not in read(scope, close-1)
+    assert read("all", close-1)["snapshot"]["expirations"] == [DAY.isoformat(), other.isoformat()]
+    # Same-day contracts are gone. Their record stays readable, with the reason.
+    for scope in ("auto", "today", DAY.isoformat()):
+        ended = read(scope, close)
+        assert ended["status"] == "closed" and ended["expired"] and "expired" in ended["reason"]
+        assert ended["snapshot"]["walls"] and ended["series"]
+    # What is left of a wider filter matches a view of that expiration alone.
+    rest, alone = read("all", close), read("next", close)
+    assert rest["status"] == "closed" and rest["scope"] == "all" and "expired" not in rest
+    assert rest["snapshot"]["walls"] == alone["snapshot"]["walls"]
+    assert rest["series"] == alone["series"]
+    assert {r["expiry"] for r in rest["series"]} == {other.isoformat()}
+    # The recorded publication keeps every expiration it was priced on.
+    assert collector.latest["all"]["scopes"]["all"]["expirations"] == [DAY.isoformat(), other.isoformat()]
+    # A restart drops the chain, so a mixed summary cannot be separated.
+    collector.publish(value)
+    assert read("all", close)["expired"]
+    assert "expired" not in read("all", close-1)
+
+
 def test_terminal_route_uses_authenticated_scope_and_json_safe_values(monkeypatch):
     from app.nasdaq_gex_routes import terminal_chain
     from app.services.probabilistic_shadow import scope_hash

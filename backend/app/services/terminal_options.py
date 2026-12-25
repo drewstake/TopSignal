@@ -50,12 +50,28 @@ def qqq_inputs(collector, owner, contract, scope, now):
 
 
 def qqq_detail(view, inputs):
+    """Add the series behind a summary and flag expirations that have closed."""
+    view = join_series(view, inputs)
+    snap = view["snapshot"]
+    if snap:
+        days = list(map(date.fromisoformat, snap["expirations"]))
+        if len(expirations(days, view["server_time"])["all"]) < len(days):
+            view.update(expired=True, reason=view["reason"] or
+                        "Contracts expired at the close · chart levels hidden · try Next expiration")
+    return view
+
+
+def join_series(view, inputs):
     if not inputs:
         return view
     data, chains, prior, days, problem = inputs
     at = data["valued"]
     observation = prior.get(days)
-    if view["scope"] == "next" or view["scope"][:1].isdigit():
+    custom = view["scope"] == "next" or view["scope"][:1].isdigit()
+    # After the close, reprice the rest of a multi-day filter from the same quotes.
+    remaining = () if custom else tuple(expirations(days, view["server_time"])["all"])
+    if custom or remaining and remaining != days:
+        days = remaining or days
         model = Intelligence()
         try:
             result = calculate(chains, days, data["qqq"], data["ratio"], at, model)
@@ -64,12 +80,13 @@ def qqq_detail(view, inputs):
         if "flow" in result:
             result["flow"]["leaders"] = model.leaders[days][1]
         observation = model.prior.get(days)
-        expires = min(data["qqq_at"]+20, data["future_at"]+20, result["oldest"]+30, view["close"])
-        now = view["server_time"]
-        status = "closed" if not trading(now) else (
-            "stale" if problem or not data["available"] <= now < expires else "live")
-        view.update(snapshot={**{k: v for k, v in data.items() if k != "scopes"}, **result},
-                    status=status, expires=expires, reason=problem if status == "stale" else None)
+        view["snapshot"] = {**{k: v for k, v in data.items() if k != "scopes"}, **result}
+        if custom:
+            expires = min(data["qqq_at"]+20, data["future_at"]+20, result["oldest"]+30, view["close"])
+            now = view["server_time"]
+            status = "closed" if not trading(now) else (
+                "stale" if problem or not data["available"] <= now < expires else "live")
+            view.update(status=status, expires=expires, reason=problem if status == "stale" else None)
     # Only the exact validated model inputs may be joined to a summary.
     if not observation or observation[0] != at:
         return view

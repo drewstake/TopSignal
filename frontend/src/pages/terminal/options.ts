@@ -3,7 +3,7 @@ import { requestJson } from "../../lib/api";
 import type { Snapshot } from "../bot/NasdaqGexPanel";
 import { chartLines, defaults, providers, usd, type Feed, type QqqLine } from "../bot/qqqOverlay";
 import type { Layout } from "./layout";
-import { count, etDate, px, type Desk } from "./market";
+import { count, etDate, etDay, px, type Desk } from "./market";
 
 export type Source = "qqq" | "nq";
 type Side = "C" | "P";
@@ -45,6 +45,11 @@ export function groupStrikes(series: Series[]) {
     if (r.volume != null) row.volume = (row.volume ?? 0) + r.volume;
   }
   return [...groups.values()].sort((a,b) => b.price-a.price);
+}
+// Name the chain's day on every level that is not live. A narrow badge keeps the state, not the price.
+function tag(view: OptionView, day: string, state = day) {
+  view.lines = view.lines.map(l => ({ ...l, label: l.label+" · "+day,
+    short: [l.label.replace(/^(QQQ|NQ) /, "")+" · "+state, state] }));
 }
 function empty(source: Source, scope: string): OptionView {
   return { source, status: "Connecting", name: label(source), scope, dates: [], strikes: [], series: [], lines: [], clockOffset: 0 };
@@ -98,8 +103,9 @@ export function qqqView(feed: Feed & Chain, scope: string, start: number): Optio
     const band = line.label.includes("σ");
     const type = band ? "move" : line.label.includes("FLIP") ? "flip" : "cluster";
     view.lines.push({ ...line, freshness: view.status+" · ", band, id: "qqq:"+type+":"+line.price,
-      label: "QQQ "+(type === "flip" ? "Gamma flip" : band ? line.label : "GEX cluster") });
+      label: "QQQ "+(type === "flip" ? "Gamma flip" : band ? line.label.replace("CLOSED  ", "") : "GEX cluster") });
   }
+  if (feed.status === "closed" && view.at) tag(view, "CLOSED "+etDay.format(view.at*1000), "CLOSED");
   return view;
 }
 export function nativeView(data: Snapshot & Chain, scope: string, start: number): OptionView {
@@ -132,6 +138,7 @@ export function nativeView(data: Snapshot & Chain, scope: string, start: number)
   for (const level of data.major) view.lines.push({ ...common(view), id: "nq:cluster:"+level.price,
     label: "NQ Gross #"+level.rank, price: level.price, color: "#edb961", dashed: true, secondary: true,
     detail: ["Gross exposure "+usd(level.gross), "Call "+usd(level.call)+" · Put "+usd(level.put), data.basis_method] });
+  if (status !== "Live" && data.trade_date) tag(view, etDay.format(Date.parse(data.trade_date+"T12:00:00Z")));
   return view;
 }
 
@@ -197,7 +204,8 @@ export function showLine(l: QqqLine, layout: Layout) {
 export function useLevels(desk: Desk, layout: Layout) {
   useEffect(() => {
     function compute() {
-      const lines = desk.options.get().flatMap(view => view.lines).concat(desk.spy.get().lines,desk.context.get().lines).filter(l => {
+      // Expired walls stay in the Options panel as a closed record, not on the chart.
+      const lines = desk.options.get().flatMap(view => view.qqq?.expired ? [] : view.lines).concat(desk.spy.get().lines,desk.context.get().lines).filter(l => {
         if (!sourceEnabled(l, layout)) return false;
         if (/^(spy|ndx|mnq):/.test(l.id ?? "")) return showLine(l, layout);
         const rank = l.label.match(/wall #(\d+)/);

@@ -36,6 +36,7 @@ export const signed = (n: number) => (n > 0 ? "+" : "") + n.toFixed(2);
 export const count = (n?: number | null) => n == null ? "—" : n.toLocaleString("en-US");
 export const etClock = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", hourCycle: "h23", hour: "2-digit", minute: "2-digit", second: "2-digit" });
 export const etDate = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", month: "short", day: "numeric", hourCycle: "h23", hour: "2-digit", minute: "2-digit" });
+export const etDay = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", month: "short", day: "numeric" });
 export const direction = (value: number) => value > 0 ? "tm-up" : value < 0 ? "tm-down" : "";
 
 const barMs = 300_000;
@@ -294,11 +295,15 @@ export function useMarket(desk: Desk) {
       const initial = !bars.size || desk.session.get()?.start !== start || desk.sessionError.get() ||
         (isFuturesSessionOpen(now, desk.market.symbol) && now-Math.max(...bars.keys()) > 4*barMs);
       try {
-        const rows = await botsApi.getCandles({
+        const { signal } = pending;
+        const load = (from: number) => botsApi.getCandles({
           contractId: id, symbol: desk.market.symbol ?? undefined, live: false, unit: "minute", unitNumber: 5, includePartialBar: true,
-          start: new Date(initial ? sessionStartMs(start-3600_000) : now-4*barMs).toISOString(),
-          end: new Date(now).toISOString(), limit: initial ? 700 : 5,
-        }, { signal: pending.signal });
+          start: new Date(from).toISOString(), end: new Date(now).toISOString(), limit: initial ? 700 : 5,
+        }, { signal });
+        const prior = sessionStartMs(start-3600_000);
+        let rows = await load(initial ? prior : now-4*barMs);
+        // A full market holiday leaves that session empty. Step back to the one before it.
+        if (initial && !rows.some(r => Date.parse(r.timestamp) < start)) rows = await load(sessionStartMs(prior-3600_000));
         if (!active) return;
         if (pending.signal.aborted) { desk.sessionError.set(true); return; }
         if (initial) bars.clear();
