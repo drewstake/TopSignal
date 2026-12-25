@@ -279,6 +279,18 @@ def check_gate_snapshot(observed: dict, baseline: dict | None, require_flat: boo
             raise WaitForSwitch("Broker exposure is active; wait without interrupting management")
 
 
+def review_full_switch(observed, monitored, *, active_trading):
+    """Planning only. This cannot approve a switch or replace any activation gate."""
+    check_gate_snapshot(observed, None, require_flat=True)
+    if not monitored or any(
+        type(row.get(field)) is not int or row[field] != 0
+        for row in monitored for field in ("positions", "orders")
+    ):
+        raise WaitForSwitch("Stage only. Monitored accounts have exposure or incomplete evidence")
+    if active_trading is not False:
+        raise WaitForSwitch("Stage only. Defer the full switch to a quiet window")
+
+
 def check_research_windows(observed: dict, config: dict, approved_commit: str | None = None) -> None:
     """A restart ends every open post-exit observation window early.
 

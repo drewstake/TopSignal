@@ -165,6 +165,19 @@ class ReleaseTests(unittest.TestCase):
         exposed["accounts"][0]["positions"] = 1
         host.check_gate_snapshot(exposed, good, False)  # Legitimate post-start trading is preserved.
 
+    def test_proposed_full_switch_waits_for_manual_account_even_with_flat_bot(self):
+        flat = dict(positions=0, orders=0)
+        snapshot = dict(unresolved_attempts=0, accounts=[dict(flat, simulated=True, can_trade=True)])
+        host.check_gate_snapshot(snapshot, None, True)
+        for manual in (dict(flat, positions=1), dict(flat, orders=1), {}, dict(flat, orders=None)):
+            with self.assertRaisesRegex(host.WaitForSwitch, "Monitored accounts"):
+                host.review_full_switch(snapshot, [manual], active_trading=False)
+        with self.assertRaisesRegex(host.WaitForSwitch, "quiet window"):
+            host.review_full_switch(snapshot, [flat], active_trading=True)
+        host.review_full_switch(snapshot, [flat], active_trading=False)
+        with self.assertRaises(ValueError):
+            host.review_full_switch(dict(snapshot, unresolved_attempts=1), [flat], active_trading=False)
+
     def test_open_research_windows_block_activation_unless_explicitly_accepted(self):
         observed = {"open_research_windows": [{"entry_id": 7, "account_id": 1, "cutoff": "2026-11-11T17:25:00+00:00"},
                                               {"entry_id": 8, "account_id": 1, "cutoff": "2026-11-11T18:05:00+00:00"}]}

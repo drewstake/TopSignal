@@ -1,0 +1,82 @@
+# Recovery checks and incident delivery
+
+## December 25 drill
+
+All times below are UTC. The last full off-device receipt is December 23 at
+23:03:38. Its isolated file restore covered 211,803 files and 75,398,208,703
+bytes. Generation time 22:52:40 is the manifest assembly time. Individual
+members can be older. The focused 23:37 MNQ check covers only 15 files.
+
+| Scope | Restored material | Newest independent evidence |
+|---|---|---|
+| PostgreSQL | 62 encrypted generations through Dec 21 22:45 | Host publication Dec 24 22:45, 45 tables and 20,966 rows |
+| Credentials, runtime environment and device authentication | 62 of each through Dec 21 22:45 | Dec 25 06:26 isolated drill described below |
+| Protected configuration | Nov 14 00:28 snapshot, separate member verification | Current task configuration coverage unknown |
+| Depth | 104,155 sealed data and metadata pairs | Dec 25 06:14 durable write during holiday closure |
+| Trade progress | 217,587,712-byte online snapshot | Dec 25 06:28 fresh per-scope writes and position reads |
+| Options | 4,275,967,141 bytes in four stores | Public and tape database files modified Dec 24 22:56, individual options 18:35. File activity cannot prove valid quotes |
+| Worker evidence | 350 files, 24,793,848,023 bytes | Dec 25 06:25 file activity. Original decision inputs and model checked in Dec 23 restore |
+| Databento originals | 3 archives, 70,968,968 bytes | Included in full file verification. No new import inferred |
+| Retired Journal | Nov 13 19:24 encrypted generation and verification receipts | Preserved in Dec 23 restore. No new decryption attempted |
+
+The Dec 21 regular session in the isolated file restore contained MNQ H27
+trades in all 390 minutes. The 466 overlapping segments contained 11,054,082
+records including boundary frames. Manifest, compressed and uncompressed hashes,
+counts and consecutive local indexes passed. This cannot prove provider
+completeness. SQLite integrity passed. The trading session including the evening
+had 20 fills, 5 positions and 98 execution events.
+
+The isolated PostgreSQL 17 cluster on the host used the five encrypted files
+whose hashes matched the off-device restore. A random loopback port, private
+directory and fresh administrator separated it from execution. All 45 table
+fingerprints, 20,676 rows, sequences, a credential and absence of execution
+authority passed. In-process ASGI requests verified device issuance, restart and
+revocation on a separate auth copy. Test clusters were stopped. Retain the
+protected receipt and recovery material. **Host-loss recovery remains unknown.**
+The documented development-PC key directory was absent. Verify independent key
+custody before relying on this copy. No schedule or retention was changed.
+
+At 06:25 the depth monitor reported 43,008,168,347 bytes against 250 GiB,
+978 GB volume free and a 10 GiB reserve. The restored depth set was 41.46 GB.
+The difference is about 1.55 GB across different snapshot boundaries, not a
+daily rate. Progress grew about 3.80 MB before WAL. On the receiver, two
+75.40 GB trees consume at least 150.80 GB of a 250 GB budget before staging
+and scratch. Review both limits before any [archive work](topbot-market-archive.md#streamed-catch-up-and-incremental-pulls-december-22-2026).
+
+## Repeatable checks
+
+Run `python backend/tools/recovery_watch.py inventory <protected-archive-root>`
+on the receiver. It checks the receipt, manifest pin and scope totals without
+scanning live recordings. Null fields and missing prefixes are unknown.
+A file restore cannot establish that encrypted members can be used.
+
+Run `python backend/tools/recovery_watch.py probe <private-host-json>` on
+peteamdpc. Supply `cache`, `recorder_status` (the independent task status),
+`execution_status` and `database_env_file` (local read-only backup role).
+Use an identity with read-only access to these files. The worker check reads
+the execution lease. Exposure checks cover unresolved order attempts and
+emergency actions. They do not assert broker flatness. Quiet market closures
+suppress only data and write age checks. A complete off-device receipt older
+than 36 hours is stale regardless of local dump activity.
+
+On an always-on machine independent of the viewer and host, invoke
+`python recovery_watch.py watch <private-receiver-json>` every 30 seconds
+with a single non-overlapping runner. Configure `probe` as a pinned SSH argument
+array with a restricted read-only remote command, `state` as a private durable
+path and `notify` as a local alert adapter argument array. The adapter receives
+one JSON incident, state and timestamp on stdin. Return success only after
+delivery. Deduplicate retries by that tuple. Malformed output, stale heartbeats
+and timeout raise a host incident without clearing other faults. The offline
+drill uses separate probe and adapter processes with no API or viewer. No
+live recipient or recurring monitor was provisioned in this drill.
+
+## Full release proposal
+
+December 23 timing receipts showed 29 of 55 activation attempts in regular
+hours and 676 seconds of API interruption. During active trading, stage with
+`--prepare-only` and resume the identical SHA in a quiet window. Before
+adoption, agree on the monitored account roster and require fresh read-only
+positions and orders for every account, including manual accounts outside bot
+scope. Missing evidence or exposure defers activation. The simulation in
+`scripts/test_release.py` exercises this proposal separately from the production
+gates. Dashboard eligibility, research waits and all switch checks are unchanged.
