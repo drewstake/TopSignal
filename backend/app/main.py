@@ -3636,6 +3636,51 @@ def get_daily_stop_account(bot_config_id: int, response: Response, db: Session =
         raise HTTPException(status_code=409, detail="Daily stop snapshot expired.") from exc
 
 
+@app.get("/api/accounts/{account_id}/terminal-decision")
+def terminal_decision(account_id: int, contract_id: str, response: Response, db: Session = Depends(get_db)):
+    from .services.terminal_decision import decision
+    owner = get_authenticated_user_id()
+    account = _require_owned_projectx_account(db, user_id=owner, account_id=account_id)
+    if (account.account_state != "ACTIVE" or account.archived_at is not None or account.trade_data_source != "projectx"
+            or not re.fullmatch(r"CON\.F\.US\.(MNQ|MES)\.[HMUZ]\d{2}", contract_id)):
+        raise HTTPException(status_code=422, detail="Select an active ProjectX account and delivery.")
+    response.headers["Cache-Control"] = "no-store"
+    db.rollback()
+    return decision(owner, account_id, contract_id)
+
+
+@app.get("/api/terminal/conditions")
+def terminal_conditions(contract_id: str, response: Response):
+    from .services.trading_conditions import conditions
+    owner = get_authenticated_user_id()
+    if not re.fullmatch(r"CON\.F\.US\.MNQ\.[HMUZ]\d{2}", contract_id):
+        raise HTTPException(status_code=422, detail="Conditions require the recorded MNQ delivery.")
+    response.headers["Cache-Control"] = "no-store"
+    return conditions(owner, contract_id)
+
+
+@app.get("/api/terminal/calendar")
+def terminal_calendar(response: Response, db: Session = Depends(get_db)):
+    from .services.market_events import list_market_events
+    from .services.terminal_decision import scheduled
+    response.headers["Cache-Control"] = "no-store"
+    return scheduled(list_market_events(db, user_id=get_authenticated_user_id()))
+
+
+@app.get("/api/terminal/session-references")
+def terminal_references(contract_id: str, response: Response, anchor_minute: int = Query(default=930, ge=0, lt=1380)):
+    import zlib
+    from .services.session_references import references
+    owner = get_authenticated_user_id()
+    if not re.fullmatch(r"CON\.F\.US\.(MNQ|MES)\.[HMUZ]\d{2}", contract_id):
+        raise HTTPException(status_code=422, detail="Select an explicit delivery.")
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return references(owner, contract_id, anchor_minute)
+    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, zlib.error):
+        raise HTTPException(status_code=503, detail="Session recordings could not be verified.")
+
+
 @app.get("/api/accounts/{account_id}/session-order-flow")
 def get_session_order_flow(
     account_id: int,
@@ -4073,6 +4118,17 @@ def set_trade_progress_enrollment(account_id: int, enabled: bool, db: Session = 
         raise HTTPException(status_code=409, detail="Verify the recorder host and local drive before enabling recording.")
     except (OSError, sqlite3.Error):
         raise HTTPException(status_code=503, detail="Local storage unavailable or below the 10 GB free-space floor.")
+
+
+@app.get("/api/accounts/{account_id}/trades/{trade_id}/execution-path")
+def get_execution_path(account_id: int, trade_id: int, db: Session = Depends(get_db)):
+    owner = get_authenticated_user_id()
+    _require_owned_projectx_account(db, user_id=owner, account_id=account_id)
+    from .services.execution_path import review
+    result = review(db, owner, account_id, trade_id)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Closed trade not found.")
+    return result
 
 
 @app.get("/api/accounts/{account_id}/trades/{trade_id}/progress")

@@ -298,6 +298,9 @@ separately against item 14, including behavior when optional services fail.
 
 ## P3 · Build tools on verified data
 
+See [decision tools and the opening-range study protocol](decision-tools.md)
+for usage, coverage limits and validation scope.
+
 | Order | Product and dependencies | First useful release and pass condition |
 |---|---|---|
 | 16 | **Personal execution review** · AI 1 §8, AI 2 §14.9 · 6, 8, 10, 13 | Reconstruct individual trades against the exact recorded delivery. Show fills, fees, spread, location, adverse and favorable excursion and coverage. Reconcile broker quantities and net P&L, flag gaps or ambiguous attribution, and exclude incomplete paths from aggregate comparisons. |

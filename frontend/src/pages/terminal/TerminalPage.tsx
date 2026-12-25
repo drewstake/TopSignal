@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent, type ReactNode } from "react";
 import { useOutletContext } from "react-router-dom";
 import type { AppShellOutletContext } from "../../app/AppShell";
+import { DecisionStrip } from "./DecisionStrip";
+import { synchronized } from "./pairedReturns";
 import { useDemoMode } from "../../lib/demoMode";
 import { localSessionSync } from "../../lib/localAuth";
 import type { ProjectXContract } from "../../lib/types";
@@ -133,11 +135,16 @@ function WallPrices({desk, layout, select}: {desk: Desk; layout: Layout; select:
   })}</div>;
 }
 
-function PairSide({contract, market, owner, layout, change}: {
-  contract: ProjectXContract; market: BotChartMarket; owner: string; layout: Layout; change: Change;
+function PairReturns({desks}:{desks:Desk[]}) {
+  const pair = synchronized(useRead(desks[0].lastReturn),useRead(desks[1].lastReturn),useRead(desks[0].now));
+  return <span title="Last completed five minutes · same delivery month · press L to return to live">
+    {pair ? "5m · MNQ "+pair.mnq.toFixed(3)+"% · MES "+pair.mes.toFixed(3)+"%" : "5m returns unavailable"}
+  </span>;
+}
+
+function PairSide({contract, desk, layout, change}: {
+  contract: ProjectXContract; desk: Desk; layout: Layout; change: Change;
 }) {
-  const desk = useMemo(() => createDesk({...market, contract_id:contract.id,
-    symbol:contract.symbol_id ?? contract.name, tick_size:contract.tick_size}, owner, true), [contract,market,owner]);
   useMarket(desk);
   useOptions(desk, "qqq", "auto", false);
   useContextFeed(desk,layout);
@@ -158,6 +165,7 @@ function PairSide({contract, market, owner, layout, change}: {
       <div className="tm-stat"><small>{desk.mes ? "S&P 500" : "Nasdaq-100"}</small><strong>{contract.name}</strong></div>
       <Quote desk={desk}/><Spread desk={desk}/>
     </header>
+    <DecisionStrip desk={desk} frame={layout.frame}/>
     <div className="tm-quick tm-pair-walls">
       {!desk.mes && <button aria-pressed={layout.flags.qqq} aria-label="QQQ walls"
         onClick={() => change({flags:{...layout.flags,qqq:!layout.flags.qqq}})}>QQQ</button>}
@@ -235,6 +243,7 @@ function Workspace({market, owner, state, update, contracts, canPair}: {
         save={name => update(s => ({...s,current:{...s.current,name},saved:[...s.saved.filter(l => l.name !== name),{...s.current,name}]}))}
         remove={name => update(s => ({...s,saved:s.saved.filter(l => l.name !== name)}))}/>
     </div>
+    <DecisionStrip desk={desk} frame={layout.frame}/>
     {layout.hidden.length > 0 && <div className="tm-collapsed">{layout.hidden.map(p => <button key={p}
       onClick={() => change({hidden:layout.hidden.filter(other => other !== p),max:null})}>＋ Show {names[p]}</button>)}</div>}
     <div className="tm-grid" style={g.style as CSSProperties}>
@@ -266,6 +275,9 @@ function Preferences({connection, contracts}: {connection: {scope:string;market:
   const fallback = connection.market;
   const active = (symbol: string) => contracts.find(c => c.active_contract && c.id.startsWith("CON.F.US."+symbol+"."));
   const mnq = active("MNQ"), mes = active("MES");
+  const desks = useMemo(() => state.paired && mnq && mes ? [mnq,mes].map(contract =>
+    createDesk({...fallback,contract_id:contract.id,symbol:contract.symbol_id ?? contract.name,
+      tick_size:contract.tick_size}, owner, true)) : [], [mnq,mes,state.paired,fallback,owner]);
   const selected = contracts.find(c => c.id === state.instrument) ?? contracts.find(c => c.id === fallback.contract_id);
   const market = useMemo(() => selected ? { ...fallback, contract_id:selected.id, symbol:selected.symbol_id ?? selected.name, tick_size:selected.tick_size } : fallback, [fallback,selected]);
   const failed = useRef<HTMLSpanElement>(null);
@@ -279,12 +291,12 @@ function Preferences({connection, contracts}: {connection: {scope:string;market:
     {state.paired && mnq && mes ? <div className="tm" aria-label="Terminal">
       <header className="tm-header tm-pair-header">
         <Glyph name="pair"/><strong>MNQ + MES</strong><span>Linked timeframe · {state.mnq.frame}</span>
-        <span>Press L to return both charts to live</span>
+        <PairReturns desks={desks}/>
         <Tool icon="chart" title="Single chart" onClick={() => update(s => ({...s,paired:false}))}>Single chart</Tool>
       </header>
       <div className="tm-pair">
-        <PairSide key={mnq.id} contract={mnq} market={fallback} owner={owner} layout={state.mnq} change={changeMnq}/>
-        <PairSide key={mes.id} contract={mes} market={fallback} owner={owner} layout={state.mes} change={changeMes}/>
+        <PairSide key={mnq.id} contract={mnq} desk={desks[0]} layout={state.mnq} change={changeMnq}/>
+        <PairSide key={mes.id} contract={mes} desk={desks[1]} layout={state.mes} change={changeMes}/>
       </div>
     </div> : <Workspace key={market.contract_id} market={market} contracts={contracts} canPair={!!mnq && !!mes}
       owner={owner} state={state} update={update}/>}</>;

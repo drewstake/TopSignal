@@ -15,6 +15,7 @@ import type { OptionView } from "./options";
 import type { SpyView } from "./spy";
 import type { ContextView } from "./context";
 import { RestingProfile } from "./resting";
+import { closedReturn, type ReturnSample } from "./pairedReturns";
 
 export function atom<T>(initial: T) {
   let value = initial;
@@ -318,6 +319,7 @@ export function createDesk(market: BotChartMarket, owner: string, paired = false
     depth: atom<Depth>({ book: null, status: "Connecting", changes: new Map(), removed: 0 }),
     session: atom<ReturnType<typeof summarize> | null>(null),
     sessionError: atom(false), now: atom(marketNow()),
+    lastReturn: atom<ReturnSample|null>(null),
     hover: atom<number | null>(null), selection: atom<QqqLine | null>(null),
     options: atom<OptionView[]>([]),
     context: atom<ContextView>({status:"Connecting", lines:[]}),
@@ -379,7 +381,8 @@ export function useMarket(desk: Desk) {
         // A full market holiday leaves that session empty. Step back to the one before it.
         if (initial && !rows.some(r => Date.parse(r.timestamp) < start)) rows = await load(sessionStartMs(prior-3600_000));
         if (!active) return;
-        if (pending.signal.aborted) { desk.sessionError.set(true); return; }
+        if (pending.signal.aborted) { desk.sessionError.set(true); desk.lastReturn.set(null); return; }
+        if (desk.paired) desk.lastReturn.set(closedReturn(rows,id,marketNow()));
         // Drop only sessions outside the bounded context window.
         const oldest = sessionStartMs(prior-3600_000);
         for (const time of bars.keys()) if (time < oldest) bars.delete(time);
@@ -396,7 +399,7 @@ export function useMarket(desk: Desk) {
         }
         desk.session.set(summarize([...bars.entries()].sort(([a],[b]) => a-b).map(([,r]) => r), now));
         desk.sessionError.set(!accepted && isFuturesSessionOpen(now, desk.market.symbol));
-      } catch { if (active) desk.sessionError.set(true); }
+      } catch { if (active) { desk.sessionError.set(true); desk.lastReturn.set(null); } }
       finally { window.clearTimeout(timeout); pending = undefined; }
     }
     void read();

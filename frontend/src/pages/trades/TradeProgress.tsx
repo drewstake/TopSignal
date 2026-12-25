@@ -3,6 +3,8 @@ import { requestJson } from "../../lib/api";
 import { Button } from "../../components/ui/Button";
 import type { AccountTrade } from "../../lib/types";
 import { chartSegments, SAMPLE_INTERVAL_SECONDS } from "./tradeProgressModel";
+import { ExecutionPath } from "./ExecutionPath";
+import type { Comparison } from "./executionComparison";
 import { FillOptions, TradeGexReview } from "./TradeGexReview";
 
 import { RecordingPlanForm, TradeExecutionEvidence, type RecordingPlan, type ExecutionEvidence } from "./TradeRecordingEvidence";
@@ -180,7 +182,7 @@ export function TradeProgressChart({ data }: { data: ProgressTimeline }) {
   </div>;
 }
 
-export function TradeProgressReview({ trade, onClose }: { trade: AccountTrade; onClose: () => void }) {
+export function TradeProgressReview({ trade, onClose, reviews, remember }: { trade: AccountTrade; onClose: () => void; reviews?: Comparison[]; remember?: (r: Comparison) => void }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [matches, setMatches] = useState<Matches | null>(null);
   const [positionId, setPositionId] = useState<string | null>(null);
@@ -214,9 +216,10 @@ export function TradeProgressReview({ trade, onClose }: { trade: AccountTrade; o
   }, [trade.account_id, trade.id, matches, positionId, cursor]);
   return <dialog ref={dialog} onCancel={onClose} className="m-auto max-h-[90vh] w-[min(960px,94vw)] overflow-y-auto rounded-3xl border border-slate-700 bg-slate-950 p-5 text-slate-100 shadow-2xl backdrop:bg-black/70 sm:p-7">
     <div className="mb-5 flex items-center justify-between"><p className="text-sm text-slate-400">Trade progress review</p><Button variant="ghost" size="sm" onClick={onClose}>Close</Button></div>
+    <ExecutionPath trade={trade} reviews={reviews} remember={remember} />
     {loading && <p role="status" className="p-6 text-slate-400">Loading recorded observations…</p>}
     {error && <p role="alert" className="rounded-xl bg-amber-400/10 p-4 text-sm text-amber-200">{error}</p>}
-    {matches?.matches.length===0 && <div className="space-y-2 p-6 text-sm"><p>No recording matched this trade.</p><p className="text-slate-400">{matches.status.enrolled ? "Account is enrolled now, but this trade has no matching observations." : "Account is not enrolled for recording."} Historical candles cannot recover a {SAMPLE_INTERVAL_SECONDS}-second path.</p></div>}
+    {matches?.matches.length===0 && <div className="space-y-2 p-6 text-sm"><p>No periodic position samples matched this trade.</p><p className="text-slate-400">{matches.status.enrolled ? "Account is enrolled now. Market prints and position samples are recorded separately." : "Account is not enrolled for recording."} Historical candles cannot recover a {SAMPLE_INTERVAL_SECONDS}-second path.</p></div>}
     {matches?.evidence && <TradeExecutionEvidence evidence={matches.evidence}/>}
     {/^CON\.F\.US\.[EM]?NQ\.[HMUZ]\d{2}$/.test(trade.contract_id) && matches && (matches.entry_basis ?
       <TradeGexReview key={trade.id+"-"+matches.entry_basis.at} contract={trade.contract_id}

@@ -43,7 +43,7 @@ function candles(params, sample) {
       close, Math.round(1500+1100*Math.sin(i*1.4))];
     rows.push({ id: null, contract_id: params.contract_id, symbol: params.symbol, unit: params.unit, unit_number,
       live: false, timestamp: new Date(t).toISOString(), open: bar[0], high: bar[1], low: bar[2], close: bar[3],
-      volume: bar[4], is_partial: t+step > now, fetched_at: new Date(now).toISOString() });
+      volume: bar[4], source:"provider", is_partial: t+step > now, fetched_at: new Date(now).toISOString() });
   }
   return rows.slice(-Number(params.limit));
 }
@@ -193,6 +193,7 @@ async function preview() {
     await build({ envDir: false, build: { outDir: dist, emptyOutDir: false }, logLevel: "warn" });
   }
   const errors = [], captures = [], projections = [];
+  let practiceAccount = false;
   let status = "live";
   let signal = {direction:"reject", side:"C", strike:731};
   const browser = await chromium.launch({ headless: true, args: ["--proxy-server=http://127.0.0.1:0", "--proxy-bypass-list=<-loopback>"] });
@@ -252,6 +253,61 @@ async function preview() {
           if (p === "/api/scanner") return json({ events: [], worker: "Running", sources: [
             {name:"Equity prices", status:"Live · Alpaca IEX (single exchange) · 0/8 eligible · Warm-up requires 21 regular minutes (earliest 09:51 ET)", success:Date.now()/1000}] });
           if (p === "/api/scanner/alerts") return json({cursor:0,events:[]});
+          if (p === "/api/accounts" && practiceAccount) return json([101,102].map(id=>({
+            id,name:"Practice",provider_name:"Practice",trade_data_source:"projectx",
+            balance:50000,account_state:"ACTIVE",status:"ACTIVE",provider_data_stale:false,
+            is_main:id===101,is_visible:true,is_archived:false,can_trade:false,
+          })));
+          if (p.endsWith("/terminal-decision")) {
+            const at=Date.now()/1000;
+            return json({account:p.includes("/101/")?101:102,contract:params.contract_id,server_time:at,
+              position:{at:at-(p.includes("/101/")?0:20),quantity:-2,average:26150,pnl:40,other:0},
+              room:{at,scope:"Account",remaining:540,limit:500,stopped:false}});
+          }
+          if (p === "/api/terminal/calendar") {
+            const now=Date.now()/1000;
+            return json({as_of:now-.5,timed:[{title:"Sample release",source:"BLS",at:now+1800,expires:now+600}],
+              dates:[{title:"Meeting",source:"Fed",date:"2026-12-30",expires:now+600}]});
+          }
+          if (p === "/api/terminal/conditions") {
+            const at=Math.floor(Date.now()/60000)*60-180;
+            const observed={spread:1,depth:144,volume:58};
+            return json({at,contract:params.contract_id,version:"microstructure-v2.2",
+              sessions:["2026-12-18","2026-12-21","2026-12-22"],excluded:{reset:1},observed,
+              metrics:{spread:{value:1,median:1,percentile:50},depth:{value:144,median:162,percentile:33.3},
+                volume:{value:58,median:36,percentile:83.3}},shocks:[{start:at+10,recovery:4.2}]});
+          }
+          if (p === "/api/terminal/session-references") {
+            const now=Date.now(), day=new Date(now);
+            const et=new Intl.DateTimeFormat("en-US",{timeZone:"America/New_York",hour:"numeric",hourCycle:"h23"});
+            let start=now-(Number(et.format(day))+6)%24*3600000;
+            start=Math.floor(start/3600000)*3600000;
+            while ([5,6].includes(new Date(start).getUTCDay())) start-=86400000;
+            const bins=Array.from({length:24},(_,i)=>[26145+i*.25,10+100*Math.sin(i/8)**2]);
+            return json({contract:params.contract_id,start,cut:Math.floor(now/60000)*60000,
+              regular:start+930*60000,end:start+1320*60000,anchor:start+Number(params.anchor_minute)*60000,
+              partial:[false,true,true],day:bins,overnight:bins.slice(0,18),volume:1000,weighted:26147000});
+          }
+          if (p === "/api/accounts/101/summary") return json({trade_count:1,net_pnl:18.80,fees:1.20,
+            realized_pnl:20,gross_pnl:20,win_rate:1,win_count:1,loss_count:0,breakeven_count:0,
+            avg_win:18.8,avg_loss:0,avg_win_duration_minutes:2,avg_loss_duration_minutes:0,
+            expectancy_per_trade:18.8,tail_risk_5pct:0,max_drawdown:0,average_drawdown:0,
+            risk_drawdown_score:0,max_drawdown_length_hours:0,recovery_time_hours:0,average_recovery_length_hours:0,
+            half_turn_count:4,execution_count:2,day_win_rate:1,green_days:1,red_days:0,flat_days:0,
+            avg_trades_per_day:1,active_days:1,efficiency_per_hour:564,profit_per_day:18.8,profit_factor:0,
+            averagePositionSize:2,medianPositionSize:2,tradeCountUsedForSizingStats:1,
+            avgPointGain:null,avgPointLoss:null,pointsBasisUsed:"auto",sizingBenchmark:{}});
+          if (p === "/api/accounts/101/trades") return json([{id:22,account_id:101,contract_id:id,
+            order_id:"sample",symbol:"MNQ",side:"SELL",size:2,price:26155,fees:1.2,pnl:20,
+            timestamp:new Date().toISOString(),entry_price:26150,duration_minutes:2}]);
+          if (p === "/api/accounts/101/trades/22/progress") return json({matches:[],status:{enrolled:true}});
+          if (p === "/api/accounts/101/trades/22/execution-path") return json({
+            contract:id,eligible:true,issues:[],opened:2,closed:2,gross:20,computed_gross:20,
+            fees:.80,commissions:.40,net:18.80,mae:-5,mfe:26,prints:1534,
+            fills:["BUY","SELL"].map((side,i)=>({side,ts:Date.now()/1000-(1-i)*120,quantity:2,
+              price:26150+i*5,bid:26149.75+i*5.25,ask:26150+i*5.25,spread:.25,quote_age_ms:48,
+              location:i?"bid":"ask",fees:.40,commissions:.20})),
+          });
           if (p.startsWith("/api/")) return json([]);
         }
       }
@@ -557,6 +613,29 @@ async function preview() {
     await page.goto(origin+"/scanner");
     await page.getByText(/single exchange.*eligible.*09:51 ET/).waitFor();
     await page.screenshot({path:path.join(folder,"scanner.png"), animations:"disabled"});
+    practiceAccount = true;
+    await page.goto(origin+"/trades?account=101");
+    await page.getByText("Review path",{exact:true}).first().click();
+    await page.getByRole("button",{name:"Reconstruct trade"}).click();
+    await page.getByText(/Mean net \$18.80/).waitFor();
+    await page.screenshot({path:path.join(folder,"execution.png"), animations:"disabled"});
+    await page.goto(origin+"/terminal?account=101");
+    const strip=page.locator(".tm-decision").first();
+    await strip.getByText("Short 2").waitFor();
+    await strip.getByText(/time unknown/).waitFor();
+    await strip.getByText("$540.00").waitFor();
+    await page.screenshot({path:path.join(folder,"decision.png"), animations:"disabled"});
+    await page.getByRole("button",{name:"Session references and level alerts"}).click();
+    await page.getByText(/Recorded groups before/).waitFor();
+    await page.getByText(/recovered in 4.2 s/).waitFor();
+    await page.screenshot({path:path.join(folder,"references.png"), animations:"disabled"});
+    await page.getByLabel("Alert price").fill("26150");
+    await page.getByText("Set alert",{exact:true}).click();
+    await page.getByRole("dialog").getByText("Close",{exact:true}).click();
+    await strip.getByText(/Custom/).waitFor();
+    await page.getByLabel("Terminal account",{exact:true}).selectOption("102");
+    await strip.getByText("Unavailable",{exact:true}).waitFor();
+    assert.doesNotMatch(await strip.innerText(),/Short 2|540\.00/);
     assert.deepEqual(errors, []);
     console.log("Preview passed", captures.length, "captures");
   } finally {
