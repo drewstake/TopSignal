@@ -71,3 +71,10 @@ export class ServerClock {
     return this.known ? this.rtt / 2 : null;
   }
 }
+
+// All candle, tape and ladder comparisons share one measured clock. Keep
+// local request deadlines separate from provider event time.
+export const marketClock = new ServerClock(() => Date.now());
+export function marketNow() {
+  return marketClock.synced ? marketClock.now() : Date.now();
+}

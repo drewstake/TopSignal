@@ -1,3 +1,4 @@
+import { marketNow } from "./heatmapClock";
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import {
   CandlestickSeries,
@@ -126,6 +127,7 @@ import {
   buildSignalMarkers,
   buildSmaData,
   buildLiveCandleFromPriceUpdate,
+  observedCandle,
   toUtcTimestamp,
   type LiquidityLevel,
   type LiquiditySide,
@@ -190,7 +192,8 @@ const BACKGROUND_CANDLE_START_INTERVAL_MS = 300;
 const LIQUIDITY_LINE_DRAG_HIT_RADIUS_PX = 8;
 const DEFAULT_CHART_TIMEFRAME_ID: BotChartTimeframeId = "5m";
 const EASTERN_TIME_ZONE = "America/New_York";
-const chartNow = (demoMode: boolean) => demoMode ? new Date(DEMO_AS_OF_ISO) : new Date();
+const browserNow = () => Date.now();
+const chartNow = (demoMode: boolean) => demoMode ? new Date(DEMO_AS_OF_ISO) : new Date(marketNow());
 
 const candleRequestScheduler = new PrioritizedRequestScheduler<string>({
   maxConcurrency: 2,
@@ -708,7 +711,7 @@ export function BotSignalChart({ workspace, monitorOnly = false, monitorDecision
     ? Date.parse(streamPrice.timestamp)
     : null;
   const feedStatus = resolvePriceFeedStatus({
-    nowMs,
+    nowMs: demoMode ? nowMs : browserNow(),
     sessionOpen: chartSessionOpen,
     hasPrice: livePricePoint !== null,
     health: streamHealth,
@@ -1055,9 +1058,17 @@ export function BotSignalChart({ workspace, monitorOnly = false, monitorDecision
       applyToChart?: boolean;
       mutation?: ChartViewportMutation;
     }) => {
-      const fetchedAt = chartNow(demoMode);
       const previousEntry = readBotCandleCache(cacheKey);
-      const cacheBase = replaceCache ? [] : previousEntry?.candles ?? [];
+      if (!rows.length) {
+        if (applyToChart && contextKey === chartViewportKeyRef.current && candlesRef.current.length) setServedFromCacheOnly(true);
+        return;
+      }
+      const cacheBase = previousEntry?.candles ?? [];
+      const cached = rows.every(row => row.source === "cache_fallback" || row.source === "cache");
+      const fallback = rows.every(row => row.source === "cache_fallback");
+      const fetchedAt = cached
+        ? new Date(Math.max(...rows.map(marketCandleFetchedAtMs)))
+        : chartNow(demoMode);
       const mergedCache = mergeMarketCandles(
         cacheBase,
         rows,
@@ -1066,7 +1077,7 @@ export function BotSignalChart({ workspace, monitorOnly = false, monitorDecision
           Math.max(cacheLimit, previousEntry?.candles.length ?? 0, rows.length),
         ),
       );
-      const coverage = replaceCache
+      const coverage = cached ? previousEntry?.coverage ?? null : replaceCache
         ? request.window
         : mergeCandleCacheCoverage(previousEntry?.coverage ?? null, request.window);
       writeBotCandleCache(cacheKey, mergedCache, cacheLimitForRows(cacheLimit, mergedCache.length), {
@@ -1090,8 +1101,8 @@ export function BotSignalChart({ workspace, monitorOnly = false, monitorDecision
         candlesRef.current = nextRows;
         setCandles(nextRows);
       }
-      setLastLoadedAt(fetchedAt);
-      setServedFromCacheOnly(false);
+      if (!fallback) setLastLoadedAt(fetchedAt);
+      setServedFromCacheOnly(fallback);
 
       if (request.reason === "interior-gap") {
         const config = chartConfigRef.current;
@@ -1403,7 +1414,7 @@ export function BotSignalChart({ workspace, monitorOnly = false, monitorDecision
 
     // The clock only suppresses display requests; it never authorizes trading.
     // Keep the timer running so requests resume after the scheduled reopening.
-    if (!allowClosedSession && !isFuturesSessionOpen(Date.now(), chartConfig.symbol)) {
+    if (!allowClosedSession && !isFuturesSessionOpen(marketNow(), chartConfig.symbol)) {
       liveRequestsRef.current.invalidate();
       liveCandleRef.current = null;
       setLiveCandle(null);
@@ -1470,6 +1481,12 @@ export function BotSignalChart({ workspace, monitorOnly = false, monitorDecision
       }
 
       const latest = getLatestMarketCandle(rows);
+      if (latest?.source === "cache_fallback" || (latest?.source === "cache" && latest.is_partial &&
+          marketNow()-marketCandleFetchedAtMs(latest) >= 20000)) {
+        setServedFromCacheOnly(true);
+        setLivePriceError("Provider unavailable · cached candles");
+        return;
+      }
       // Never let an older REST candle clobber a fresher stream-built bucket.
       setLiveCandle((current) => {
         if (!latest) {
@@ -1502,8 +1519,10 @@ export function BotSignalChart({ workspace, monitorOnly = false, monitorDecision
         ) {
           return current;
         }
-        liveCandleRef.current = latest;
-        return latest;
+        const corrected = latest.is_partial && marketCandlesShareTimestamp(current,latest) && current.observation
+          ? {...latest,observation:current.observation,provider_anchor:true} : latest;
+        liveCandleRef.current = corrected;
+        return corrected;
       });
       if (latest) {
         setPollSuccessAt(Date.now());
@@ -1726,7 +1745,7 @@ export function BotSignalChart({ workspace, monitorOnly = false, monitorDecision
 
   const applyLiveStreamPrice = useCallback(
     (price: ProjectXMarketPrice) => {
-      if (!chartConfig) {
+      if (!chartConfig || price.contract_id !== chartConfig.contract_id) {
         return;
       }
 
@@ -1734,9 +1753,8 @@ export function BotSignalChart({ workspace, monitorOnly = false, monitorDecision
       setStreamPriceAt(Date.now());
       setLivePriceError(null);
 
-      // Fold the tick into the active candle so the bar itself moves, instead of
-      // only the axis price label. Volume stays whatever the REST partial bar
-      // last reported; the 3s live poll reconciles it.
+      // Apply the pre-throttle observed envelope and the preceding bucket's
+      // late revisions. A closed provider row always wins in the upsert.
       const currentLiveCandle = liveCandleRef.current;
       const nextLiveCandle = buildLiveCandleFromPriceUpdate({
         config: chartConfig,
@@ -1751,8 +1769,14 @@ export function BotSignalChart({ workspace, monitorOnly = false, monitorDecision
       const previousVisibleRows = mergeLiveCandle(candlesRef.current, currentLiveCandle);
       // On bucket rollover, keep the finished partial bar on the chart until an
       // authoritative closed bar replaces it.
-      if (currentLiveCandle && !marketCandlesShareTimestamp(currentLiveCandle, nextLiveCandle)) {
-        const merged = upsertMarketCandles(candlesRef.current, [currentLiveCandle], MAX_LOADED_BARS);
+      const previousStart = Date.parse(nextLiveCandle.timestamp)-chartConfig.timeframe_unit_number*60000;
+      const previous = observedCandle(chartConfig,price,previousStart);
+      const rollover = currentLiveCandle && !marketCandlesShareTimestamp(currentLiveCandle, nextLiveCandle);
+      const prior = rollover ? currentLiveCandle : candlesRef.current.at(-1);
+      const revised = previous && (!prior || Date.parse(prior.timestamp) !== previousStart ||
+        (prior.is_partial && !prior.provider_anchor && previous.observation!.revision > (prior.observation?.revision ?? -1)));
+      if (rollover || revised) {
+        const merged = upsertMarketCandles(candlesRef.current, revised ? [previous] : [currentLiveCandle!], MAX_LOADED_BARS);
         candlesRef.current = merged;
         setCandles(merged);
       }
@@ -3171,7 +3195,7 @@ export function BotSignalChart({ workspace, monitorOnly = false, monitorDecision
           const newest = latestStreamPriceRef.current;
           // Prices are absolute: an older or repeated trade never replaces a newer one.
           if (newest && Date.parse(price.timestamp) < Date.parse(newest.timestamp)) return;
-          if (newest && newest.timestamp === price.timestamp && newest.price === price.price) return;
+          if (newest && newest.timestamp === price.timestamp && newest.price === price.price && !price.observed_bars?.length) return;
           latestStreamPriceRef.current = price;
           lastStreamPriceAtRef.current = Date.now();
           if (document.hidden) {
@@ -3269,7 +3293,7 @@ export function BotSignalChart({ workspace, monitorOnly = false, monitorDecision
       ? `${feedStatus.pricePrefix} ${priceFormatter.format(livePrice)}`
       : null;
   const livePriceTitle = livePricePoint
-    ? `${streamTradeTimestampMs !== null ? "Last trade" : "Quote bar"} ${lastLoadedFormatter.format(new Date(livePricePoint.timestamp))} ET · ${feedStatus.detail}`
+    ? `${streamTradeTimestampMs !== null ? "Last trade" : "Quote bar"} ${lastLoadedFormatter.format(new Date(livePricePoint.timestamp))} ET · ${feedStatus.detail} · ${liveCandle?.source ?? "provider"}${liveCandle?.observation?.gap ? " · incomplete observation" : ""}`
     : feedStatus.detail;
   const gapChipTitle =
     unrepairedDataGaps.length > 0
@@ -3372,7 +3396,7 @@ export function BotSignalChart({ workspace, monitorOnly = false, monitorDecision
     [embedded, fitPriceScaleToVisibleRange, workspace?.resting],
   );
   const activeOhlcCandle = hoveredCandle ?? latestOhlcCandle;
-  const warning = error || (dataIsStale ? "Stale candles" : gapChipTitle);
+  const warning = error || (servedFromCacheOnly ? "Stale candles · cached fallback" : dataIsStale ? "Stale candles" : gapChipTitle);
   const { connection, label, pricePrefix, detail, streamHealthy } = feedStatus;
   useEffect(() => {
     publishQuote?.(livePrice ?? latestOhlcCandle?.close ?? null,
@@ -4045,7 +4069,6 @@ function filterCandlesForChartContext(
   config: BotChartMarket,
 ): ProjectXMarketCandle[] {
   const contractId = config.contract_id.trim().toUpperCase();
-  const symbol = config.symbol?.trim().toUpperCase() ?? null;
   return candles.filter((candle) => {
     if (
       candle.live ||
@@ -4054,13 +4077,7 @@ function filterCandlesForChartContext(
     ) {
       return false;
     }
-    // The exact contract identifies the instrument even when older cached rows
-    // use the display symbol (MNQ) and newer rows use the provider ID (F.US.MNQ).
-    if (candle.contract_id.trim().toUpperCase() === contractId) {
-      return true;
-    }
-    const candleSymbol = candle.symbol?.trim().toUpperCase() ?? null;
-    return Boolean(symbol && candleSymbol && candleSymbol === symbol);
+    return candle.contract_id.trim().toUpperCase() === contractId;
   });
 }
 

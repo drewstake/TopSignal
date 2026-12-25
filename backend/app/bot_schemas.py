@@ -63,6 +63,7 @@ class ProjectXContractOut(BaseModel):
 
 
 class ProjectXMarketCandleOut(BaseModel):
+    source: str | None = None
     first_fetched_at: datetime | None = None
     revision_hash: str | None = None
     id: int | None = None

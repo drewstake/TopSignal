@@ -7,10 +7,12 @@ import { count, direction, etClock, etDate, px, signed, useRead, type Desk } fro
 
 function Clock({desk}: {desk: Desk}) {
   const now = useRead(desk.now);
+  const uncertainty = useRead(desk.session)?.uncertaintyMs;
   const time = etClock.format(now);
   const session = !isFuturesSessionOpen(now, desk.market.symbol) ? "Closed" :
     time >= "09:30" && time < "16:00" ? "US regular" : "Overnight";
-  return <div className="tm-stat"><small>{session}</small><strong>{time} ET</strong></div>;
+  return <div className="tm-stat" title={uncertainty == null ? "Local clock · server offset unknown" : "Market clock ±"+Math.ceil(uncertainty)+" ms"}>
+    <small>{session}{uncertainty == null || uncertainty > 1000 ? " · ~" : ""}</small><strong>{time} ET</strong></div>;
 }
 export function Quote({desk}: {desk: Desk}) {
   const { price, status, move } = useRead(desk.quote);
@@ -41,7 +43,9 @@ export const Header = memo(function Header({desk}: {desk: Desk}) {
     <Quote desk={desk}/><Spread desk={desk}/>
     <div className="tm-stat" title={stamp}><small>High / Low{suffix}</small><strong>{px(s?.range?.high)} / {px(s?.range?.low)}</strong></div>
     <div className="tm-stat" title={stamp}><small>Vol{suffix}</small><strong>{count(s?.volume)}</strong></div>
-    <div className="tm-stat" title={stamp+" · Volume-weighted typical price from 18:00 ET"}><small>VWAP{suffix}</small><strong>{px(s?.vwap)}</strong></div>
+    <div className="tm-stat" title={stamp+" · Typical-price estimate from 18:00 ET · 09:30–16:00 ET estimate "+px(s?.regularVwap)+
+      " · Missing buckets "+(s?.coverage.missing ?? "unknown")+" · "+(s?.coverage.calendar ?? "")}>
+      <small>5m VWAP{suffix}</small><strong>{px(s?.vwap)}</strong></div>
     <Clock desk={desk}/>
   </>;
 });

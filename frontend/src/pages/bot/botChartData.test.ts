@@ -120,7 +120,7 @@ describe("buildCandlestickData", () => {
       activityDecisions: [decision(), decision({id: 2, decision_type: "risk_reject"}), decision({id: 3, decision_type: "duplicate_skip"})] });
     expect(markers).toHaveLength(2);
     expect(markers[0].time).toBe(Date.parse("2026-04-26T13:39:00Z") / 1000);
-    expect(markers[1].text).toBe("○ BLOCKED BUY @ 18,450.50");
+    expect(markers[1].text).toBe("â—‹ BLOCKED BUY @ 18,450.50");
     expect(markers[1].color).not.toBe("transparent");
     expect(buildSignalMarkers({ candles, activityDecisions: [decision({candle_timestamp: "invalid"})] })).toEqual([]);
   });
@@ -518,7 +518,7 @@ describe("buildLiveCandleFromPriceUpdate", () => {
     });
   });
 
-  it("uses the previous consecutive close when a streamed candle starts a new bucket", () => {
+  it("opens the new bucket at its first trade even when the prior close differs", () => {
     const config = botConfig({ timeframe_unit: "minute", timeframe_unit_number: 5 });
     const previous = candle("2026-04-26T14:00:00.000Z", 18440, {
       open: 18439,
@@ -541,9 +541,9 @@ describe("buildLiveCandleFromPriceUpdate", () => {
 
     expect(live).toMatchObject({
       timestamp: "2026-04-26T14:05:00.000Z",
-      open: 18440,
+      open: 18450.25,
       high: 18450.25,
-      low: 18440,
+      low: 18450.25,
       close: 18450.25,
     });
   });
@@ -632,4 +632,16 @@ describe("buildSignalMarkers", () => {
     expect(markers).toHaveLength(1);
     expect(markers[0]).toMatchObject({ id: "decision-10", text: "SELL @ 18,450.50", time: candles[0].time });
   });
+});
+
+it.each([1,5,15])("uses pre-paint trades for %im and accepts a corrected boundary", minutes => {
+  const config = botConfig({timeframe_unit:"minute",timeframe_unit_number:minutes});
+  const first="2026-12-21T14:30:00.001Z", last="2026-12-21T14:30:00.130Z";
+  const bar={minutes,start_ms:Date.parse(first)-1,first,last,revision:6,gap:true,open:105,high:119,low:96,close:110,volume:10};
+  const price={contract_id:config.contract_id,symbol:"MNQ",price:110,timestamp:last,observed_bars:[bar]};
+  const prior=candle(new Date(bar.start_ms-minutes*60000).toISOString(),100);
+  const observed=buildLiveCandleFromPriceUpdate({config,price,closedCandles:[prior],currentLiveCandle:null});
+  expect(observed).toMatchObject({open:105,high:119,low:96,close:110,volume:10,source:"observed",observation:bar});
+  const corrected={...observed!,high:111,low:104,is_partial:false,source:"provider" as const};
+  expect(buildLiveCandleFromPriceUpdate({config,price,closedCandles:[prior,corrected],currentLiveCandle:observed})).toBe(corrected);
 });

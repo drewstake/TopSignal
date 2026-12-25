@@ -147,7 +147,9 @@ def test_footprint_joins_chart_hub_and_leaves_price_viewer_collecting(monkeypatc
         row = print_frame()["arguments"][1]
         await session.process_signalr_frame(print_frame([row, row]))
         assert [sub.queue.get_nowait()["event"] for _ in range(2)] == ["trade", "trade"]
-        assert price.queue.get_nowait()["event"] == "price" and price.queue.empty()
+        # The second execution revises observed volume even at the same price.
+        assert [price.queue.get_nowait()["event"] for _ in range(2)] == ["price", "price"]
+        assert price.queue.empty()
         await sub.close()
         assert socket.send.call_count == 1
         assert not await session.is_idle()

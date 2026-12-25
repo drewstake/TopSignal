@@ -1,4 +1,5 @@
 import { TradeRefreshCache } from "./tradeRefreshCache";
+import { marketClock } from "../pages/bot/heatmapClock";
 import { parseMarketTradeBatch, type MarketTradeBatch } from "./marketTradeTypes";
 import type { ForwardResults } from "../pages/bot/BotForwardResultsPanel";
 import type { ManualOrderInput, ManualOrderResult, ManualOrderState } from "./manualOrderTypes";
@@ -458,6 +459,7 @@ export async function requestJson<T>(path: string, options: RequestJsonOptions =
   if (accessToken) {
     headers.Authorization = `Bearer ${accessToken}`;
   }
+  const sent = Date.now();
   const response = await fetch(url, {
     method,
     headers: Object.keys(headers).length === 0 ? undefined : headers,
@@ -466,6 +468,12 @@ export async function requestJson<T>(path: string, options: RequestJsonOptions =
     cache: method === "GET" && tracksLiveMutation ? "no-store" : undefined,
   });
   logApiPerfEnd(perfContext, response);
+  if (response.ok && path === "/api/projectx/candles") {
+    const epoch = Number(response.headers.get("X-Market-Time-Ms"));
+    const duration = Number(response.headers.get("X-Server-Time-Ms"));
+    const received = Date.now();
+    if (epoch > 0 && Number.isFinite(duration)) marketClock.observe(epoch,Math.min(received,sent+Math.max(0,duration)),received);
+  }
 
   if (!response.ok) {
     let detail = `Request failed (${response.status} ${response.statusText})`;

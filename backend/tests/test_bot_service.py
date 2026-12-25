@@ -4418,7 +4418,23 @@ def test_candles_endpoint_resolves_legacy_symbol_to_cached_contract(monkeypatch)
         engine.dispose()
 
 
-def test_candles_endpoint_falls_back_to_active_symbol_contract_when_saved_contract_has_no_bars(monkeypatch):
+def test_rejects_wrong_provider_delivery_before_cache_write():
+    from types import SimpleNamespace
+
+    class WrongDelivery:
+        def retrieve_bars(self, **kwargs):
+            return [{"raw_payload": {"contractId": "CON.F.US.MNQ.M27"}}]
+
+    with pytest.raises(ProjectXClientError, match="different candle delivery"):
+        fetch_and_store_market_candles(
+            SimpleNamespace(in_transaction=lambda: False), user_id="test", client=WrongDelivery(),
+            contract_id="CON.F.US.MNQ.H27", symbol="MNQ", live=False,
+            start=datetime(2027, 1, 5, 14, 30, tzinfo=timezone.utc),
+            end=datetime(2027, 1, 5, 14, 35, tzinfo=timezone.utc), unit="minute", unit_number=5, limit=1,
+        )
+
+
+def test_candles_endpoint_keeps_explicit_delivery_when_saved_contract_has_no_bars(monkeypatch):
     engine = create_engine(
         "sqlite+pysqlite:///:memory:",
         connect_args={"check_same_thread": False},
@@ -4480,17 +4496,15 @@ def test_candles_endpoint_falls_back_to_active_symbol_contract_when_saved_contra
             db=db,
         )
 
-        assert client.history_contract_ids == ["CON.F.US.MNQ.H26", "CON.F.US.MNQ.M26"]
-        assert len(payload) == 1
-        assert payload[0]["contract_id"] == "CON.F.US.MNQ.M26"
-        assert payload[0]["close"] == 10.5
+        assert client.history_contract_ids == ["CON.F.US.MNQ.H26"]
+        assert payload == []
     finally:
         db.close()
         Base.metadata.drop_all(bind=engine, tables=[ProjectXMarketCandle.__table__])
         engine.dispose()
 
 
-def test_candles_endpoint_uses_active_symbol_contract_when_saved_contract_returns_stale_tail(monkeypatch):
+def test_candles_endpoint_keeps_saved_delivery_when_saved_contract_returns_stale_tail(monkeypatch):
     engine = create_engine(
         "sqlite+pysqlite:///:memory:",
         connect_args={"check_same_thread": False},
@@ -4526,7 +4540,7 @@ def test_candles_endpoint_uses_active_symbol_contract_when_saved_contract_return
         def retrieve_bars(self, **kwargs):
             self.history_contract_ids.append(kwargs["contract_id"])
             if kwargs["contract_id"] == "CON.F.US.MNQ.M26":
-                raise AssertionError("current chart window should skip the expired saved contract")
+                return []
             if kwargs["contract_id"] == "CON.F.US.MNQ.U26":
                 return [
                     {
@@ -4566,19 +4580,19 @@ def test_candles_endpoint_uses_active_symbol_contract_when_saved_contract_return
             db=db,
         )
 
-        assert client.search_texts == ["F.US.MNQ", "MNQ"]
-        assert client.history_contract_ids == ["CON.F.US.MNQ.U26"]
+        assert client.search_texts == []
+        assert client.history_contract_ids == ["CON.F.US.MNQ.M26"]
         assert len(payload) == 1
-        assert payload[0]["contract_id"] == "CON.F.US.MNQ.U26"
-        assert payload[0]["timestamp"] == datetime(2026, 6, 25, 14, 0, tzinfo=timezone.utc)
-        assert payload[0]["close"] == 20.5
+        assert payload[0]["contract_id"] == "CON.F.US.MNQ.M26"
+        assert payload[0]["source"] == "cache_fallback"
+        assert payload[0]["close"] == 10.5
     finally:
         db.close()
         Base.metadata.drop_all(bind=engine, tables=[ProjectXMarketCandle.__table__])
         engine.dispose()
 
 
-def test_candles_endpoint_tries_active_symbol_contract_when_saved_contract_history_fails(monkeypatch):
+def test_candles_endpoint_refuses_delivery_substitution_when_saved_contract_history_fails(monkeypatch):
     engine = create_engine(
         "sqlite+pysqlite:///:memory:",
         connect_args={"check_same_thread": False},
@@ -4628,22 +4642,20 @@ def test_candles_endpoint_tries_active_symbol_contract_when_saved_contract_histo
     monkeypatch.setattr(main_module, "_projectx_client_for_user", lambda *_args, **_kwargs: client)
 
     try:
-        payload = main_module.get_projectx_market_candles(
-            contract_id="CON.F.US.MNQ.M26",
-            symbol="MNQ",
-            start=datetime(2026, 5, 13, 13, 55, tzinfo=timezone.utc),
-            end=datetime(2026, 5, 13, 14, 5, tzinfo=timezone.utc),
-            unit="minute",
-            unit_number=5,
-            limit=500,
-            refresh=False,
-            db=db,
-        )
+        with pytest.raises(HTTPException):
+            payload = main_module.get_projectx_market_candles(
+                contract_id="CON.F.US.MNQ.M26",
+                symbol="MNQ",
+                start=datetime(2026, 5, 13, 13, 55, tzinfo=timezone.utc),
+                end=datetime(2026, 5, 13, 14, 5, tzinfo=timezone.utc),
+                unit="minute",
+                unit_number=5,
+                limit=500,
+                refresh=False,
+                db=db,
+            )
 
-        assert client.history_contract_ids == ["CON.F.US.MNQ.M26", "CON.F.US.MNQ.U26"]
-        assert len(payload) == 1
-        assert payload[0]["contract_id"] == "CON.F.US.MNQ.U26"
-        assert payload[0]["close"] == 20.5
+        assert client.history_contract_ids == ["CON.F.US.MNQ.M26"]
     finally:
         db.close()
         Base.metadata.drop_all(bind=engine, tables=[ProjectXMarketCandle.__table__])
@@ -4692,7 +4704,7 @@ def test_candles_endpoint_returns_cached_rows_when_refresh_provider_fails(monkey
         engine.dispose()
 
 
-def test_candles_endpoint_refresh_replaces_cached_window(monkeypatch):
+def test_candles_endpoint_refresh_preserves_unconfirmed_interior_bars(monkeypatch):
     engine = create_engine(
         "sqlite+pysqlite:///:memory:",
         connect_args={"check_same_thread": False},
@@ -4750,9 +4762,10 @@ def test_candles_endpoint_refresh_replaces_cached_window(monkeypatch):
 
         assert [row["timestamp"] for row in payload] == [
             datetime(2026, 4, 1, 10, 0, tzinfo=timezone.utc),
+            datetime(2026, 4, 1, 10, 5, tzinfo=timezone.utc),
             datetime(2026, 4, 1, 10, 10, tzinfo=timezone.utc),
         ]
-        assert [row["close"] for row in payload] == [11.0, 13.0]
+        assert [row["close"] for row in payload] == [11.0, 999.0, 13.0]
 
         cached_rows = list_market_candles(
             db,
@@ -4767,9 +4780,10 @@ def test_candles_endpoint_refresh_replaces_cached_window(monkeypatch):
         )
         assert [_as_test_utc(row.candle_timestamp) for row in cached_rows] == [
             datetime(2026, 4, 1, 10, 0, tzinfo=timezone.utc),
+            datetime(2026, 4, 1, 10, 5, tzinfo=timezone.utc),
             datetime(2026, 4, 1, 10, 10, tzinfo=timezone.utc),
         ]
-        assert [row.close_price for row in cached_rows] == [11.0, 13.0]
+        assert [row.close_price for row in cached_rows] == [11.0, 999.0, 13.0]
     finally:
         db.close()
         Base.metadata.drop_all(bind=engine, tables=[ProjectXMarketCandle.__table__])
@@ -5880,3 +5894,20 @@ def test_bot_market_analysis_neutral_payload_includes_freshness_metadata():
     assert analysis["expected_move_percent"] is None
     assert analysis["candle_timestamp"] == (base + timedelta(minutes=10)).isoformat()
     assert analysis["generated_at"] is not None
+
+
+@pytest.mark.parametrize("minutes", [1, 5, 15])
+def test_forming_bar_has_an_independent_freshness_budget(minutes):
+    from app.services.bot_service import market_candle_cache_needs_refresh
+    start = datetime(2026, 12, 21, 14, 30, tzinfo=timezone.utc)
+    row = _make_candle(start, 100, unit_number=minutes)
+    row.is_partial = True
+    row.fetched_at = start + timedelta(seconds=1)
+    def stale(seconds):
+        return market_candle_cache_needs_refresh(
+            [row], end=start+timedelta(seconds=seconds), unit="minute",
+            unit_number=minutes, include_partial_bar=True, symbol="MNQ",
+        )
+    assert not stale(16)
+    assert stale(21)
+    assert stale(281)

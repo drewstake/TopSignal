@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { FootprintPanel } from "../bot/FootprintPanel";
 import { SessionOrderFlowPanel } from "../bot/SessionOrderFlowPanel";
 import { LiquidityHeatmapPanel } from "../bot/LiquidityHeatmapPanel";
+import { marketClock } from "../bot/heatmapClock";
 import { useStreamVisibility } from "../bot/useStreamVisibility";
 import { isFuturesSessionOpen } from "../bot/botCandleGaps";
 import { NumberField } from "./controls";
@@ -118,7 +119,7 @@ export function MarketAnalytics({tab,...props}: Props & {tab: Tab}) {
   const {desk,account} = props;
   useEffect(() => () => desk.hover.set(null), [desk,tab]);
   if (tab === "Footprint") return <Footprint desk={desk}/>;
-  if (tab === "Heatmap") return <div className="tm-scroll"><LiquidityHeatmapPanel store={desk.store} contractId={desk.id}
+  if (tab === "Heatmap") return <div className="tm-scroll"><LiquidityHeatmapPanel clock={marketClock} store={desk.store} contractId={desk.id}
     tradeStream={desk.tape.subscribe} symbol={desk.market.symbol} accountId={account} tickSize={desk.market.tick_size}
     settingsKey={"topsignal.terminal.heatmap."+desk.owner}/></div>;
   if (tab === "Order Flow") return <Flow {...props}/>;

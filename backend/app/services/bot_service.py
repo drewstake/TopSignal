@@ -3595,6 +3595,11 @@ def fetch_and_store_market_candles(
         if cached:
             return cached
         raise
+    for bar in bars:
+        for source in (bar, bar.get("raw_payload") or {}):
+            for key in ("contract_id", "contractId"):
+                if source.get(key) and str(source[key]).strip().upper() != resolved_contract_id.upper():
+                    raise ProjectXClientError("Provider returned a different candle delivery.", status_code=502)
     stored = store_market_candles(
         db,
         user_id=user_id,
@@ -3605,7 +3610,15 @@ def fetch_and_store_market_candles(
         unit_number=unit_number,
         bars=bars,
     )
-    if authoritative_refresh and stored:
+    # Only an uncapped, closed, contiguous full-window grid can displace
+    # an obsolete alignment. Sparse responses are positive evidence only.
+    interval = _market_candle_interval(unit=normalized_unit, unit_number=unit_number)
+    if (authoritative_refresh and stored and len(bars) < limit and not include_partial_bar
+            and all(not row.is_partial for row in stored)
+            and _as_utc(stored[0].candle_timestamp) == _as_utc(start)
+            and _as_utc(stored[-1].candle_timestamp) + interval == _as_utc(end)
+            and all(_as_utc(b.candle_timestamp) - _as_utc(a.candle_timestamp) == interval
+                    for a, b in zip(stored, stored[1:]))):
         provider_timestamps = [_as_utc(row.candle_timestamp) for row in stored]
         provider_timestamp_set = set(provider_timestamps)
         provider_start = min(provider_timestamps)
@@ -3753,6 +3766,15 @@ def market_candle_cache_needs_refresh(
 ) -> bool:
     if not cached_candles:
         return True
+
+    if include_partial_bar:
+        latest = max(cached_candles, key=lambda row: _as_utc(row.candle_timestamp))
+        if latest.is_partial:
+            if not latest.fetched_at:
+                return True
+            age = (_as_utc(end) - _as_utc(latest.fetched_at)).total_seconds()
+            if age >= 20 or age < -2:
+                return True
 
     if market_candle_rows_are_stale(
         cached_candles,

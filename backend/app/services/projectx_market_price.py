@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
+from decimal import Decimal
 from typing import Any, Mapping
 
 from .projectx_market_trades import MarketTradePublisher, MarketTradeQueue
@@ -18,14 +20,74 @@ from .trading_day import futures_session_is_open
 DEFAULT_PRICE_HEARTBEAT_SECONDS = 5.0
 
 
+class ObservedBars:
+    """Bounded per-delivery display evidence, before either viewer queue coalesces."""
+
+    def __init__(self):
+        self.latest = None
+        self.levels = {}
+        self.ids = OrderedDict()
+        self.revision = 0
+
+    def add(self, entry, price, timestamp):
+        native = entry.get("tradeId")
+        if isinstance(native, (int, str)) and not isinstance(native, bool) and str(native).strip():
+            key = str(native)
+            if key in self.ids:
+                return False
+            self.ids[key] = None
+            if len(self.ids) > 20_000:
+                self.ids.popitem(last=False)
+        volume = _parse_decimal(entry.get("volume"))
+        valid = volume is not None and volume > 0
+        changed = False
+        for minutes in (1, 5, 15):
+            width = minutes * 60
+            start = int(timestamp.timestamp()) // width * width
+            bars = self.levels.setdefault(minutes, {})
+            newest = max(bars, default=None)
+            if newest is not None and start < newest - width:
+                continue
+            if start not in bars:
+                if newest is not None and start < newest:
+                    continue
+                for old in list(bars):
+                    if old < start - width:
+                        del bars[old]
+                bars[start] = dict(minutes=minutes, start_ms=start*1000, open=price, close=price,
+                                   high=price, low=price, volume=Decimal(0), first=timestamp, last=timestamp,
+                                   gap=newest is None or start != newest + width)
+            bar = bars[start]
+            if timestamp < bar["first"]:
+                bar.update(first=timestamp, open=price)
+            if timestamp >= bar["last"]:
+                bar.update(last=timestamp, close=price)
+            self.revision += 1
+            bar.update(high=max(price, bar["high"]), low=min(price, bar["low"]),
+                       volume=bar["volume"] + (volume if valid else 0),
+                       revision=self.revision, gap=bar["gap"] or not valid)
+            changed = True
+        if changed and (self.latest is None or timestamp >= self.latest[0]):
+            self.latest = timestamp, price
+        return changed
+
+    def snapshot(self):
+        return [dict(minutes=bar["minutes"], start_ms=bar["start_ms"], revision=bar["revision"],
+                     first=bar["first"].isoformat(), last=bar["last"].isoformat(), gap=bar["gap"],
+                     **{k: _json_number(bar[k]) for k in ("open", "high", "low", "close", "volume")})
+                for bars in self.levels.values() for bar in bars.values()]
+
+
 def new_price_event(last_prices, contract, entry, price, timestamp):
     if price is None or price <= 0 or timestamp is None:
         return None
-    previous = last_prices.get(contract)
-    if previous and (timestamp < previous[0] or (timestamp, price) == previous):
+    if contract not in last_prices:
+        last_prices[contract] = ObservedBars()
+    bars = last_prices[contract]
+    if not bars.add(entry, price, timestamp):
         return None
-    last_prices[contract] = timestamp, price
-    return {"event": "price", "data": {"contract_id": contract,
+    timestamp, price = bars.latest
+    return {"event": "price", "_bars": bars, "data": {"contract_id": contract,
             "symbol": entry.get("symbolId") if isinstance(entry.get("symbolId"), str) else None,
             "price": _json_number(price), "timestamp": timestamp.isoformat()}}
 
@@ -44,7 +106,7 @@ class ProjectXMarketPriceSession(ProjectXMarketDepthSession):
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        self._last_prices: dict[str, tuple] = {}
+        self._last_prices: dict[str, ObservedBars] = {}
         self._last_price_events: dict[str, dict[str, Any]] = {}
         self._prints = MarketTradePublisher()
 
@@ -132,6 +194,14 @@ class ProjectXMarketPriceSession(ProjectXMarketDepthSession):
                     self._broadcast_to_channel_locked(channel, event)
 
 
+def _for_display(event):
+    # Serialize once per paint interval, never copy six buckets per raw trade.
+    bars = event.get("_bars")
+    if bars is None:
+        return event
+    return {"event": "price", "data": {**event["data"], "observed_bars": bars.snapshot()}}
+
+
 def _heartbeat_event(subscription) -> dict[str, Any] | None:
     status = getattr(subscription.session, "feed_status", None)
     if not callable(status):
@@ -161,7 +231,7 @@ async def stream_market_prices(
         replay = getattr(subscription.session, "last_price_event", None)
         last_price = replay(subscription.contract_id) if callable(replay) else None
         if last_price is not None:
-            yield last_price
+            yield _for_display(last_price)
         next_heartbeat = loop.time() + heartbeat_seconds
         while not await request.is_disconnected():
             try:
@@ -182,7 +252,7 @@ async def stream_market_prices(
                     candidate = subscription.queue.get_nowait()
                     if candidate.get("event") in {"price", "state"}:
                         event = candidate
-            yield event
+            yield _for_display(event)
             if loop.time() >= next_heartbeat:
                 next_heartbeat = loop.time() + heartbeat_seconds
                 heartbeat = _heartbeat_event(subscription)

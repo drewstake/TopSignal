@@ -679,3 +679,16 @@ it("never lets an older or repeated trade replace a newer one", async () => {
   expect(screen.getByText("Live 20,003.00")).not.toBeNull();
   expect(chartSeries.update).not.toHaveBeenCalledWith(expect.objectContaining({ close: 20001 }));
 });
+
+it("rejects a different delivery with the same symbol on the chart and live poll", async () => {
+  chartSeries.setData.mockClear();
+  chartSeries.update.mockClear();
+  vi.mocked(api.botsApi.getCandles).mockResolvedValue([{ id:1, contract_id:"CON.F.US.MNQ.M27", symbol:bot.symbol,
+    unit:"minute",unit_number:5,timestamp:"2026-09-04T20:55:00Z", open:100,high:102,low:99,
+    close:101,volume:1,is_partial:false,live:false,fetched_at:"2026-09-04T21:00:00Z" }]);
+  render(<BotSignalChart monitorOnly bot={{...bot,contract_id:"CON.F.US.MNQ.H27"}} authenticatedCacheScope="delivery-check"
+    activity={null} lastEvaluation={null} refreshToken={0} />);
+  await settle();
+  expect(api.botsApi.getCandles).toHaveBeenCalled();
+  expect([...chartSeries.setData.mock.calls,...chartSeries.update.mock.calls].flat(2)).not.toContainEqual(expect.objectContaining({close:101}));
+});

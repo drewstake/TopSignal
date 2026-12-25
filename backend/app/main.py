@@ -117,7 +117,7 @@ from .metrics_schemas import (
     SummaryMetricsOut,
     SymbolPnlOut,
 )
-from .models import Account, Expense, ExpenseSuppression, Payout, ProjectXMarketCandle, ProjectXTradeEvent, Trade
+from .models import Account, Expense, ExpenseSuppression, Payout, ProjectXTradeEvent, Trade
 from .payout_schemas import PayoutCreateIn, PayoutListOut, PayoutOut, PayoutTotalsOut, PayoutUpdateIn
 from .request_limits import RequestBodyLimitMiddleware
 from .projectx_schemas import (
@@ -229,7 +229,6 @@ from .services.trade_imports import (
 )
 from .services.topbot import prepare_topbot, resolve_topbot_contract
 from .services.bot_service import (
-    _looks_like_projectx_contract_id,
     AccountEmergencyLatchActiveError,
     EmergencyIntentUnavailable,
     BotRunEvaluationError,
@@ -245,9 +244,7 @@ from .services.bot_service import (
     list_bot_configs,
     market_candle_cache_covers_request,
     market_candle_cache_needs_refresh,
-    market_candle_rows_are_stale,
     next_market_candle_fetch_start,
-    prune_market_candle_cache_range,
     resolve_market_contract,
     serialize_bot_config,
     serialize_bot_decision,
@@ -311,7 +308,7 @@ _ALLOWED_ORIGINS = [
     if origin.strip()
 ]
 _ALLOW_ORIGIN_REGEX = os.getenv("ALLOWED_ORIGIN_REGEX", _LOCAL_ORIGIN_REGEX)
-_EXPOSE_HEADERS = "Server-Timing, X-Server-Time-Ms, X-Request-ID, Content-Length"
+_EXPOSE_HEADERS = "Server-Timing, X-Server-Time-Ms, X-Market-Time-Ms, X-Request-ID, Content-Length"
 _ALLOW_ORIGIN_PATTERN = re.compile(_ALLOW_ORIGIN_REGEX) if _ALLOW_ORIGIN_REGEX else None
 
 
@@ -560,6 +557,8 @@ async def api_auth_middleware(request: Request, call_next):
         duration_text = f"{duration_ms:.2f}"
         response.headers["Server-Timing"] = f"app;dur={duration_text}"
         response.headers["X-Server-Time-Ms"] = duration_text
+        if path == "/api/projectx/candles":
+            response.headers["X-Market-Time-Ms"] = str(int(datetime.now(timezone.utc).timestamp() * 1000))
         return response
 
     if not _is_authenticated_route(path):
@@ -2447,9 +2446,9 @@ def get_projectx_market_candles(
 ):
     """Serve candles from the per-user cache, fetching from ProjectX when needed.
 
-    `refresh` forces a full re-fetch and prunes cached rows the provider no longer
-    returns. Open-session holes are repaired automatically. `repair` remains an
-    explicit full-window merge for callers that want to revalidate every row.
+    Explicit deliveries never roll. Root-symbol discovery resolves one delivery
+    before the read. Refresh and repair merge positive evidence only. A bounded
+    provider response cannot prove deletion of an absent candle.
     """
     user_id = get_authenticated_user_id()
     end_utc = _as_utc(end) if end is not None else datetime.now(timezone.utc)
@@ -2500,7 +2499,7 @@ def get_projectx_market_candles(
                 symbol=session_symbol,
             )
         ):
-            return [serialize_market_candle(row) for row in cached_candles]
+            return [dict(serialize_market_candle(row), source="cache") for row in cached_candles]
 
         client = _projectx_client_for_user_without_open_transaction(db, user_id=user_id)
         resolved_contract_id, resolved_symbol = resolve_market_contract(
@@ -2549,7 +2548,7 @@ def get_projectx_market_candles(
                     symbol=session_symbol,
                 )
             ):
-                return [serialize_market_candle(row) for row in cached_candles]
+                return [dict(serialize_market_candle(row), source="cache") for row in cached_candles]
 
         fetch_start_utc = start_utc
         # A repair request always fetches the full window so interior cache holes
@@ -2562,146 +2561,29 @@ def get_projectx_market_candles(
                 unit_number=unit_number,
             )
             if fetch_start_utc > end_utc:
-                return [serialize_market_candle(row) for row in cached_candles]
+                return [dict(serialize_market_candle(row), source="cache") for row in cached_candles]
 
-        active_lookup_symbol = requested_symbol or resolved_symbol
-        active_contract_fallback_attempted = False
-        active_contract_lookup_attempted = False
-        candles: list[ProjectXMarketCandle] = []
-        if _should_fetch_active_symbol_contract_first(
-            current_contract_id=resolved_contract_id,
-            lookup_symbol=active_lookup_symbol,
-            end=end_utc,
-            cached_rows_are_stale=bool(cached_candles)
-            and market_candle_rows_are_stale(
-                cached_candles,
-                end=end_utc,
-                unit=unit,
-                unit_number=unit_number,
-                include_partial_bar=include_partial_bar,
-                symbol=session_symbol,
-            ),
-        ):
-            active_contract_lookup_attempted = True
-            candles = _fetch_active_symbol_market_candles(
-                db,
-                user_id=user_id,
-                client=client,
-                current_contract_id=resolved_contract_id,
-                lookup_symbol=active_lookup_symbol,
-                live=live,
-                start=fetch_start_utc,
-                end=end_utc,
-                unit=unit,
-                unit_number=unit_number,
-                limit=limit,
-                include_partial_bar=include_partial_bar,
-            )
-
-        if not candles:
-            try:
-                db.rollback()
-                candles = fetch_and_store_market_candles(
-                    db,
-                    user_id=user_id,
-                    client=client,
-                    contract_id=resolved_contract_id,
-                    symbol=resolved_symbol,
-                    live=live,
-                    start=fetch_start_utc,
-                    end=end_utc,
-                    unit=unit,
-                    unit_number=unit_number,
-                    limit=limit,
-                    include_partial_bar=include_partial_bar,
-                )
-            except ProjectXClientError:
-                active_contract_fallback_attempted = True
-                active_candles = []
-                if not active_contract_lookup_attempted:
-                    active_candles = _fetch_active_symbol_market_candles(
-                        db,
-                        user_id=user_id,
-                        client=client,
-                        current_contract_id=resolved_contract_id,
-                        lookup_symbol=active_lookup_symbol,
-                        live=live,
-                        start=fetch_start_utc,
-                        end=end_utc,
-                        unit=unit,
-                        unit_number=unit_number,
-                        limit=limit,
-                        include_partial_bar=include_partial_bar,
-                    )
-                if not active_candles:
-                    raise
-                candles = active_candles
-
-        if (
-            active_lookup_symbol
-            and not active_contract_fallback_attempted
-            and not active_contract_lookup_attempted
-            and _looks_like_projectx_contract_id(resolved_contract_id)
-            and market_candle_rows_are_stale(
-                candles,
-                end=end_utc,
-                unit=unit,
-                unit_number=unit_number,
-                include_partial_bar=include_partial_bar,
-                symbol=session_symbol,
-            )
-        ):
-            active_candles = _fetch_active_symbol_market_candles(
-                db,
-                user_id=user_id,
-                client=client,
-                current_contract_id=resolved_contract_id,
-                lookup_symbol=active_lookup_symbol,
-                live=live,
-                start=fetch_start_utc,
-                end=end_utc,
-                unit=unit,
-                unit_number=unit_number,
-                limit=limit,
-                include_partial_bar=include_partial_bar,
-            )
-            if _market_candle_rows_have_newer_tail(active_candles, candles):
-                candles = active_candles
-
-        response_contract_id = str(candles[-1].contract_id) if candles else resolved_contract_id
-        if refresh and not include_partial_bar:
-            prune_contract_id = response_contract_id
-            prune_market_candle_cache_range(
-                db,
-                user_id=user_id,
-                contract_id=prune_contract_id,
-                live=live,
-                start=start_utc,
-                end=end_utc,
-                unit=unit,
-                unit_number=unit_number,
-                keep_timestamps=[row.candle_timestamp for row in candles],
-            )
+        db.rollback()
+        candles = fetch_and_store_market_candles(
+            db, user_id=user_id, client=client, contract_id=resolved_contract_id,
+            symbol=resolved_symbol, live=live, start=fetch_start_utc, end=end_utc,
+            unit=unit, unit_number=unit_number, limit=limit, include_partial_bar=include_partial_bar,
+        )
+        refreshed = {row.candle_timestamp for row in candles}
         db.commit()
-        if cached_candles and not refresh:
-            combined_candles = list_market_candles(
-                db,
-                user_id=user_id,
-                contract_id=response_contract_id,
-                live=live,
-                start=start_utc,
-                end=end_utc,
-                unit=unit,
-                unit_number=unit_number,
-                limit=limit,
-                include_partial_bar=include_partial_bar,
+        if cached_candles:
+            combined = list_market_candles(
+                db, user_id=user_id, contract_id=resolved_contract_id, live=live,
+                start=start_utc, end=end_utc, unit=unit, unit_number=unit_number,
+                limit=limit, include_partial_bar=include_partial_bar,
             )
-            if combined_candles:
-                return [serialize_market_candle(row) for row in combined_candles]
+            return [dict(serialize_market_candle(row), source=(
+                "provider" if row.candle_timestamp in refreshed else "cache" if refreshed else "cache_fallback"
+            )) for row in combined]
     except ProjectXClientError as exc:
         db.rollback()
         if fallback_candles:
-            return [serialize_market_candle(row) for row in fallback_candles]
+            return [dict(serialize_market_candle(row), source="cache_fallback") for row in fallback_candles]
         raise _to_http_exception(exc) from exc
     except ValueError as exc:
         db.rollback()
@@ -2709,117 +2591,7 @@ def get_projectx_market_candles(
     except Exception:
         db.rollback()
         raise
-    return [serialize_market_candle(row) for row in candles]
-
-
-def _should_fetch_active_symbol_contract_first(
-    *,
-    current_contract_id: str,
-    lookup_symbol: str | None,
-    end: datetime,
-    cached_rows_are_stale: bool = False,
-) -> bool:
-    if not lookup_symbol or not _looks_like_projectx_contract_id(current_contract_id):
-        return False
-
-    # Initial chart loads always ask for a window ending at "now"; try the
-    # active symbol contract first so an expired saved futures contract cannot
-    # hold the page in a slow history request.
-    return bool(cached_rows_are_stale) or _as_utc(end) >= datetime.now(timezone.utc) - timedelta(days=1)
-
-
-def _fetch_active_symbol_market_candles(
-    db: Session,
-    *,
-    user_id: str,
-    client: ProjectXClient,
-    current_contract_id: str,
-    lookup_symbol: str | None,
-    live: bool,
-    start: datetime,
-    end: datetime,
-    unit: str,
-    unit_number: int,
-    limit: int,
-    include_partial_bar: bool,
-) -> list[ProjectXMarketCandle]:
-    normalized_symbol = str(lookup_symbol or "").strip()
-    if not normalized_symbol or not _looks_like_projectx_contract_id(current_contract_id):
-        return []
-
-    # Cached-row inspection is read-only; do not reserve that connection while
-    # resolving the active contract and fetching provider history.
-    db.rollback()
-
-    symbol_contract_id: str | None = None
-    symbol_resolved_symbol: str | None = None
-    for candidate in _market_symbol_lookup_candidates(normalized_symbol):
-        resolved_contract_id, resolved_symbol = resolve_market_contract(
-            client,
-            contract_id=candidate,
-            symbol=normalized_symbol,
-            live=live,
-        )
-        if resolved_contract_id == current_contract_id:
-            return []
-        if not _looks_like_projectx_contract_id(resolved_contract_id):
-            continue
-        symbol_contract_id = resolved_contract_id
-        symbol_resolved_symbol = resolved_symbol
-        break
-
-    if symbol_contract_id is None:
-        return []
-
-    return fetch_and_store_market_candles(
-        db,
-        user_id=user_id,
-        client=client,
-        contract_id=symbol_contract_id,
-        symbol=symbol_resolved_symbol,
-        live=live,
-        start=start,
-        end=end,
-        unit=unit,
-        unit_number=unit_number,
-        limit=limit,
-        include_partial_bar=include_partial_bar,
-    )
-
-
-def _market_symbol_lookup_candidates(symbol: str) -> list[str]:
-    normalized_symbol = symbol.strip()
-    candidates = [normalized_symbol]
-    if "." in normalized_symbol:
-        candidates.append(normalized_symbol.rsplit(".", 1)[-1])
-
-    output: list[str] = []
-    seen: set[str] = set()
-    for candidate in candidates:
-        value = candidate.strip()
-        key = value.upper()
-        if not value or key in seen:
-            continue
-        seen.add(key)
-        output.append(value)
-    return output
-
-
-def _market_candle_rows_have_newer_tail(
-    candidate: list[ProjectXMarketCandle],
-    current: list[ProjectXMarketCandle],
-) -> bool:
-    candidate_latest = _latest_market_candle_timestamp(candidate)
-    if candidate_latest is None:
-        return False
-
-    current_latest = _latest_market_candle_timestamp(current)
-    return current_latest is None or candidate_latest > current_latest
-
-
-def _latest_market_candle_timestamp(candles: list[ProjectXMarketCandle]) -> datetime | None:
-    timestamps = [_as_utc(row.candle_timestamp) for row in candles]
-    return max(timestamps) if timestamps else None
+    return [dict(serialize_market_candle(row), source="provider") for row in candles]
 
 
 def _stream_client_for_user(user_id: str):

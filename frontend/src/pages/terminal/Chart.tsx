@@ -36,7 +36,7 @@ function ChartWarning({desk, layout}: {desk: Desk; layout: Layout}) {
   const note = views.filter(v => v.status !== "Live").map(v => v.source.toUpperCase()+" · "+v.status).join("   ");
   return <div className="tm-chart-note">
     {layout.flags.resting && layout.cachedDepth && <CacheLegend desk={desk}/>}
-    {warning && <span className="tm-warn" title={warning}>{warning.includes("Stale") ? "Stale candles" : "Check candle coverage"}</span>}
+    {warning && <span className="tm-warn" title={warning}>{warning.includes("Stale") ? warning : "Check candle coverage"}</span>}
     {note && <span>{note}</span>}
     {desk.mes && spy.status && spy.status !== "Live" && <span>SPY · {spy.status}</span>}
     {!desk.mes && (layout.flags.ndx || layout.flags.sweeps) && (context.status !== "Active" ?
@@ -72,7 +72,7 @@ function Settings({layout: l, change, desk}: {layout: Layout; change: Change; de
       Liquidity levels mark the largest live bid and ask.</p>
     {!mes && <p>NDX lines use a synchronized futures basis. “Est.” marks an index estimate from same-day options. ◆ marks a QQQ or NQ level within five points. These are modeled levels.</p>}
     <p>{mes ? "Dashed SPY lines show the primary 0DTE walls at estimated MES prices." :
-      "SPY confirmation shows the latest reclaim or rejection on SPY itself for up to 10 seconds. Wall zones extend halfway to neighboring strikes."} Hover for details. The VWAP line uses chart bars. The optional 5m VWAP label uses five-minute bars. Both reset at 18:00 ET.{!paired && " Volume profile uses observed trades since connection."}</p>
+      "SPY confirmation shows the latest reclaim or rejection on SPY itself for up to 10 seconds. Wall zones extend halfway to neighboring strikes."} Hover for details. VWAP estimates use volume-weighted typical prices. The line uses loaded chart bars at the selected timeframe. The 5m session label resets at 18:00 ET. Hover the header for regular hours.{!paired && " Volume profile uses observed trades since connection."}</p>
   </Popup>;
 }
 

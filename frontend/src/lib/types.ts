@@ -1242,6 +1242,9 @@ export interface ProjectXContract {
 }
 
 export interface ProjectXMarketCandle {
+  source?: "provider" | "cache" | "cache_fallback" | "observed" | null;
+  observation?: ObservedBar;
+  provider_anchor?: boolean;
   id: number | null;
   contract_id: string;
   symbol: string | null;
@@ -1258,7 +1261,13 @@ export interface ProjectXMarketCandle {
   fetched_at: string | null;
 }
 
+export interface ObservedBar {
+  minutes:number; start_ms:number; first:string; last:string; revision:number; gap:boolean;
+  open:number; high:number; low:number; close:number; volume:number;
+}
+
 export interface ProjectXMarketPrice {
+  observed_bars?: ObservedBar[];
   contract_id: string;
   symbol: string | null;
   price: number;

@@ -3,7 +3,8 @@ import { botsApi, streamProjectXMarketTrades, type MarketTradesStreamCallbacks }
 import type { MarketTradeBatch, MarketTradePrint } from "../../lib/marketTradeTypes";
 import type { ProjectXMarketCandle, ProjectXMarketDepthState } from "../../lib/types";
 import { buildVwapData, type BotChartMarket } from "../bot/botChartData";
-import { isFuturesSessionOpen } from "../bot/botCandleGaps";
+import { marketClock, marketNow } from "../bot/heatmapClock";
+import { EQUITY_CALENDAR_VERSION, isFuturesSessionOpen } from "../bot/botCandleGaps";
 import { sessionStartMs } from "../bot/heatmapHistory";
 import { OrderBookStore } from "../bot/orderBook";
 import type { PriceFeedStatus } from "../bot/priceFeedStatus";
@@ -31,15 +32,32 @@ export function atom<T>(initial: T) {
 export function useRead<T>(store: ReturnType<typeof atom<T>>): T {
   return useSyncExternalStore(store.subscribe, store.get);
 }
-export const px = (n?: number | null) => n == null || !Number.isFinite(n) ? "—" : price(n);
+export const px = (n?: number | null) => n == null || !Number.isFinite(n) ? "â€”" : price(n);
 export const signed = (n: number) => (n > 0 ? "+" : "") + n.toFixed(2);
-export const count = (n?: number | null) => n == null ? "—" : n.toLocaleString("en-US");
+export const count = (n?: number | null) => n == null ? "â€”" : n.toLocaleString("en-US");
 export const etClock = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", hourCycle: "h23", hour: "2-digit", minute: "2-digit", second: "2-digit" });
 export const etDate = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", month: "short", day: "numeric", hourCycle: "h23", hour: "2-digit", minute: "2-digit" });
 export const etDay = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", month: "short", day: "numeric" });
 export const direction = (value: number) => value > 0 ? "tm-up" : value < 0 ? "tm-down" : "";
 
 const barMs = 300_000;
+export function sessionCoverage(rows: ProjectXMarketCandle[], start:number, now:number, minutes:number) {
+  const step = minutes*60000;
+  const available = new Map(rows.map(row=>[Date.parse(row.timestamp),row]));
+  let expected=0, missing=0, stale=0;
+  for (let time=start; time<=now && time<start+23*3600000; time+=step) {
+    if (!isFuturesSessionOpen(time,"MNQ")) continue;
+    expected++;
+    const row=available.get(time);
+    if (!row || row.unit !== "minute" || row.unit_number !== minutes) { missing++; continue; }
+    if (row.is_partial) {
+      const age=now-Date.parse(row.fetched_at ?? "");
+      if (time+step<=now || !Number.isFinite(age) || age>=20000 || age < -2000 || row.source==="cache_fallback") stale++;
+    }
+  }
+  return {calendar:EQUITY_CALENDAR_VERSION,expected,missing,stale,complete:expected>0 && missing===0 && stale===0};
+}
+
 export function summarize(rows: ProjectXMarketCandle[], now: number) {
   const start = sessionStartMs(now);
   const current = rows.filter(r => Date.parse(r.timestamp) >= start && Date.parse(r.timestamp) <= now);
@@ -54,15 +72,19 @@ export function summarize(rows: ProjectXMarketCandle[], now: number) {
   const overnight = current.filter(c => Date.parse(c.timestamp) < regular);
   const opening = current.filter(c => Date.parse(c.timestamp) >= regular && Date.parse(c.timestamp) < regular + 3*barMs);
   const completeStart = current.length && Date.parse(current[0].timestamp) === start;
-  const hasGaps = (bars: ProjectXMarketCandle[]) => bars.some((row, i) => i && Date.parse(row.timestamp)-Date.parse(bars[i-1].timestamp) > barMs);
+  const coverage = sessionCoverage(current,start,now,5);
+  const regularBars = current.filter(c => Date.parse(c.timestamp) >= regular && Date.parse(c.timestamp) < regular+6.5*3600_000);
+  const uncertain = marketClock.uncertaintyMs;
   return {
     start, range: range(current), previous: range(prior), overnight: range(overnight), opening: range(opening),
     openingForming: now < regular + 3*barMs, open: completeStart ? current[0].open : null,
     volume: last ? current.reduce((sum, c) => sum+c.volume, 0) : null,
     vwap: buildVwapData(current).at(-1)?.value ?? null,
     stamp: last ? Date.parse(last.fetched_at ?? last.timestamp) : null,
-    partial: !completeStart || hasGaps(current) || (last && isFuturesSessionOpen(now, "MNQ") && now-Date.parse(last.timestamp) > 2*barMs),
-    priorPartial: prior.length > 0 && (Date.parse(prior[0].timestamp) !== priorStart || hasGaps(prior)),
+    coverage, uncertaintyMs:uncertain,
+    regularVwap: buildVwapData(regularBars,{sessionStartTime:"09:30"}).at(-1)?.value ?? null,
+    partial: !completeStart || !coverage.complete || (uncertain !== null && uncertain > 1000),
+    priorPartial: !sessionCoverage(prior,priorStart,start-1,5).complete,
     priorStamp: prior.length ? Date.parse(prior.at(-1)!.timestamp) : null,
   };
 }
@@ -106,16 +128,16 @@ export class TradeTape {
   private gaps: [number,number][] = [];
   private pausedAt: number | null = null;
   private evictedThrough = -Infinity;
-  private lastEvidence = Date.now();
+  private lastEvidence = marketNow();
   private pending = false;
   private profileChanged = false;
-  private start = sessionStartMs(Date.now());
+  private start = sessionStartMs(marketNow());
   private end = this.start + 24*3600_000;
   rows: Print[] = [];
   dropped = 0;
   interrupted = false;
   limited = false;
-  since = Date.now();
+  since = marketNow();
   tick = atom(0);
   distribution = atom<ReturnType<typeof profile>>(null);
   contract: string;
@@ -154,7 +176,7 @@ export class TradeTape {
   }
   status = (state: ProjectXMarketDepthState) => {
     if (state.contract_id !== this.contract) return;
-    const at = state.observed_at_ms ?? Date.now();
+    const at = state.observed_at_ms ?? marketNow();
     if (state.state !== "connected" && this.state?.state === "connected") {
       this.pausedAt = state.observed_at_ms ?? Math.min(this.lastEvidence,at);
       this.interrupted = true;
@@ -189,7 +211,7 @@ export class TradeTape {
   }
   add = (batch: MarketTradeBatch) => {
     if (batch.contract_id !== this.contract) return;
-    const now = Date.now();
+    const now = marketNow();
     this.roll(now);
     this.dropped += batch.dropped;
     let from = batch.gap_from_ms, to = batch.gap_to_ms;
@@ -234,7 +256,7 @@ export class TradeTape {
     this.listeners.forEach(listener => listener.onTrades({ ...batch, trades: accepted, dropped, gap_from_ms:from, gap_to_ms:to }));
   };
   paint = () => {
-    this.roll(Date.now());
+    this.roll(marketNow());
     if (this.pending) { this.pending = false; this.tick.set(this.tick.get()+1); }
   };
   updateProfile = () => {
@@ -250,7 +272,7 @@ export interface Depth {
   resting?: ReturnType<RestingProfile["view"]>;
 }
 export function observeDepth(store: OrderBookStore, last: Book | null): Depth {
-  const book = store.getLiquiditySnapshot();
+  const book = store.getLiquiditySnapshot(marketNow());
   const meta = store.getMetaSnapshot();
   const changes = new Map<string, number>();
   let removed = 0;
@@ -265,7 +287,7 @@ export function observeDepth(store: OrderBookStore, last: Book | null): Depth {
       for (const size of before.values()) removed += size;
     }
   }
-  const status = book ? store.quality() : meta.connection === "connected" ? meta.hasSnapshot && meta.hasDepth ? "Stale" : "Rebuilding" :
+  const status = book ? store.quality(marketNow()) : meta.connection === "connected" ? meta.hasSnapshot && meta.hasDepth ? "Stale" : "Rebuilding" :
     meta.connection === "market_closed" ? "Closed" : meta.connection;
   return { book, status, changes, removed };
 }
@@ -282,7 +304,7 @@ export function createDesk(market: BotChartMarket, owner: string, paired = false
     resting: new RestingProfile(id),
     depth: atom<Depth>({ book: null, status: "Connecting", changes: new Map(), removed: 0 }),
     session: atom<ReturnType<typeof summarize> | null>(null),
-    sessionError: atom(false), now: atom(Date.now()),
+    sessionError: atom(false), now: atom(marketNow()),
     hover: atom<number | null>(null), selection: atom<QqqLine | null>(null),
     options: atom<OptionView[]>([]),
     context: atom<ContextView>({status:"Connecting", lines:[]}),
@@ -311,7 +333,7 @@ export function useMarket(desk: Desk) {
       if (next.book) next.resting = desk.resting.view();
       if (next.book || desk.depth.get().status !== next.status) desk.depth.set(next);
     }, 200);
-    const clock = window.setInterval(() => { desk.now.set(Date.now()); if (withTape) tape.updateProfile(); }, 1000);
+    const clock = window.setInterval(() => { desk.now.set(marketNow()); if (withTape) tape.updateProfile(); }, 1000);
     return () => {
       active = false;
       if (stop) {
@@ -331,7 +353,7 @@ export function useMarket(desk: Desk) {
       if (document.hidden || pending) return;
       pending = new AbortController();
       const timeout = window.setTimeout(() => pending?.abort(), 30000);
-      const now = Date.now();
+      const now = marketNow();
       const start = sessionStartMs(now);
       const initial = !bars.size || desk.session.get()?.start !== start || desk.sessionError.get() ||
         (isFuturesSessionOpen(now, desk.market.symbol) && now-Math.max(...bars.keys()) > 4*barMs);
@@ -347,14 +369,22 @@ export function useMarket(desk: Desk) {
         if (initial && !rows.some(r => Date.parse(r.timestamp) < start)) rows = await load(sessionStartMs(prior-3600_000));
         if (!active) return;
         if (pending.signal.aborted) { desk.sessionError.set(true); return; }
-        if (initial) bars.clear();
+        // Drop only sessions outside the bounded context window.
+        const oldest = sessionStartMs(prior-3600_000);
+        for (const time of bars.keys()) if (time < oldest) bars.delete(time);
+        let accepted = 0;
         for (const r of rows) {
           if (r.contract_id === id && r.unit === "minute" && r.unit_number === 5 &&
             [r.open,r.high,r.low,r.close,r.volume,Date.parse(r.timestamp)].every(Number.isFinite) && r.volume >= 0)
-            bars.set(Date.parse(r.timestamp), r);
+          {
+            const time = Date.parse(r.timestamp);
+            if (time < oldest || time > now || (r.is_partial && bars.get(time)?.is_partial === false)) continue;
+            if (r.source !== "cache_fallback") accepted++;
+            bars.set(time,r);
+          }
         }
         desk.session.set(summarize([...bars.entries()].sort(([a],[b]) => a-b).map(([,r]) => r), now));
-        desk.sessionError.set(!rows.length && isFuturesSessionOpen(now, desk.market.symbol));
+        desk.sessionError.set(!accepted && isFuturesSessionOpen(now, desk.market.symbol));
       } catch { if (active) desk.sessionError.set(true); }
       finally { window.clearTimeout(timeout); pending = undefined; }
     }

@@ -276,8 +276,15 @@ function usesCmeEquitySchedule(symbol: string | null | undefined): boolean {
     .some((token) => CME_EQUITY_ROOTS.has(token));
 }
 
+// Matches trading_day.py's audited equity overrides. Dates outside that
+// inventory use the recurring approximation.
+export const EQUITY_CALENDAR_VERSION = "equity-et-2026-09-04-v1";
 function equityHolidaySchedule(value: CalendarDate): EquityHolidaySchedule | null {
   const year = value.year;
+  const key = year*10000+value.month*100+value.day;
+  if ([20190703,20230703,20240703,20250703].includes(key)) return {fullClose:false, earlyCloseMinutes:13*60+15};
+  if ([20200410,20220415,20240329,20250418].includes(key)) return {fullClose:true};
+  if (key === 20250109) return {fullClose:false, earlyCloseMinutes:9*60+30};
   const newYear = { year, month: 1, day: 1 };
   const observedNewYear = calendarWeekday(newYear) === 0 ? addCalendarDays(newYear, 1) : newYear;
   if (sameCalendarDate(value, observedNewYear)) {

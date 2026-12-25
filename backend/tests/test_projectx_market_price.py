@@ -65,6 +65,10 @@ def test_invalid_stale_duplicate_and_old_connection_ticks_are_ignored():
                       trade(timestamp="2026-09-08T13:59:59Z"), trade(contract=NEXT_CONTRACT)]:
             await session.process_signalr_frame(frame)
         await session.process_signalr_frame(trade(price=20001), connection_generation=99)
+        # Matching time and price without a native ID can be another execution.
+        repeated = subscription.queue.get_nowait()
+        assert repeated["data"]["price"] == 20000.25
+        assert repeated["_bars"].snapshot()[0]["volume"] == 4
         assert subscription.queue.empty()
         # Queue overflow must preserve the newest price, not emit a depth snapshot.
         for price in range(20001, 20021):
@@ -381,6 +385,7 @@ def test_resubscribing_viewer_gets_the_real_last_trade_only_on_an_unbroken_conne
         assert (await anext(stream))["event"] == "state"
         replay = await anext(stream)
         # Provider timestamp is preserved; the viewer judges its age itself.
+        assert len(replay["data"].pop("observed_bars")) == 3
         assert replay["data"] == {"contract_id": CONTRACT, "symbol": "F.US.MNQ", "price": 20003,
                                   "timestamp": "2026-09-08T13:59:58+00:00"}
         await stream.aclose()
@@ -442,3 +447,31 @@ def test_event_loop_monitor_reports_backend_stalls(caplog):
     reports = [json.loads(record.getMessage()) for record in caplog.records
                if "event_loop_stall" in record.getMessage()]
     assert len(reports) == 1 and reports[0]["worst_lag_ms"] >= 50
+
+
+def test_throttled_sweep_and_late_revisions_preserve_event_order_and_volume():
+    async def scenario():
+        session = IdlePriceSession(client=object())
+        sub = await session.subscribe(CONTRACT)
+        stream = stream_market_prices(AsyncMock(is_disconnected=AsyncMock(return_value=False)), sub,
+                                      interval_seconds=.001)
+        await anext(stream)
+        for seq, px, ms in [(1,105,1),(2,119,80),(3,96,100),(4,110,130),(5,112,125),(5,112,125)]:
+            frame = trade(px, f"2026-09-08T14:00:00.{ms:03d}Z")
+            frame["arguments"][1]["tradeId"] = seq
+            await session.process_signalr_frame(frame)
+        sample = (await anext(stream))["data"]
+        assert sample["price"] == 110
+        assert {b["minutes"] for b in sample["observed_bars"]} == {1,5,15}
+        for b in sample["observed_bars"]:
+            assert [b[k] for k in ("open","high","low","close","volume")] == [105,119,96,110,10]
+            assert b["gap"] and b["first"] < b["last"]
+        await session.process_signalr_frame(trade(108, "2026-09-08T14:01:00.000Z"))
+        await session.process_signalr_frame(trade(94, "2026-09-08T14:00:59.999Z"))
+        later = (await anext(stream))["data"]
+        minute = [b for b in later["observed_bars"] if b["minutes"] == 1]
+        assert later["price"] == minute[1]["open"] == 108
+        assert minute[0]["low"] == minute[0]["close"] == 94
+        assert minute[0]["revision"] > sample["observed_bars"][0]["revision"]
+        await stream.aclose()
+    asyncio.run(scenario())

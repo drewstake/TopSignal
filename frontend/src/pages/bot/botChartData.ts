@@ -386,9 +386,8 @@ export function buildLiveCandleFromPriceUpdate({
   price,
   closedCandles,
   currentLiveCandle,
-  fetchedAt = new Date(),
 }: BuildLiveCandleFromPriceOptions): ProjectXMarketCandle | null {
-  if (!Number.isFinite(price.price)) {
+  if (!Number.isFinite(price.price) || config.contract_id !== price.contract_id) {
     return currentLiveCandle;
   }
 
@@ -406,34 +405,38 @@ export function buildLiveCandleFromPriceUpdate({
   }
 
   const base = liveBase ?? fetchedBase;
-  const previousClose =
-    base === null
-      ? findPreviousConsecutiveClose({
-          bucketTimestampMs,
-          closedCandles,
-          currentLiveCandle,
-        })
-      : null;
-  const open = base?.open ?? previousClose ?? price.price;
-  const high = Math.max(base?.high ?? open, open, price.price);
-  const low = Math.min(base?.low ?? open, open, price.price);
-
+  const observed = observedCandle(config, price, bucketTimestampMs);
+  if (observed && (!base || (base.source === "observed" && !base.provider_anchor))) return observed;
+  // A provider partial can correct an erroneous extreme. Only incorporate a
+  // newly observed high/low after that anchor, never replay its old envelope.
+  const prior = base?.observation;
+  const next = observed?.observation;
+  const open = base?.open ?? price.price;
+  const high = Math.max(base?.high ?? open, price.price, next && prior && next.high > prior.high ? next.high : open);
+  const low = Math.min(base?.low ?? open, price.price, next && prior && next.low < prior.low ? next.low : open);
+  const added = next && prior && next.revision > prior.revision ? Math.max(0,next.volume-prior.volume) : 0;
   return {
-    id: fetchedBase?.id ?? null,
-    contract_id: price.contract_id || config.contract_id,
-    symbol: price.symbol ?? config.symbol ?? null,
-    live: false,
-    unit: config.timeframe_unit,
-    unit_number: config.timeframe_unit_number,
-    timestamp: bucketTimestamp,
-    open,
-    high,
-    low,
-    close: price.price,
-    volume: base?.volume ?? 0,
-    is_partial: true,
-    fetched_at: fetchedAt.toISOString(),
+    id: fetchedBase?.id ?? null, contract_id: price.contract_id,
+    symbol: price.symbol ?? config.symbol ?? null, live: false,
+    unit: config.timeframe_unit, unit_number: config.timeframe_unit_number,
+    timestamp: bucketTimestamp, open, high, low, close: price.price,
+    volume: (base?.volume ?? 0)+added, is_partial:true, source:"observed",
+    provider_anchor:!!base && (base.source !== "observed" || base.provider_anchor),
+    observation:next, fetched_at:price.timestamp,
   };
+}
+
+/** Evidence collected before the stream and chart throttles. Never certify it as closed. */
+export function observedCandle(config:BotChartMarket, price:ProjectXMarketPrice, start:number):ProjectXMarketCandle|null {
+  if (config.timeframe_unit !== "minute" || price.contract_id !== config.contract_id || !Array.isArray(price.observed_bars)) return null;
+  const bar = price.observed_bars.find(row => row?.minutes === config.timeframe_unit_number && row.start_ms === start);
+  if (!bar || ![bar.open,bar.high,bar.low,bar.close,bar.volume,bar.revision,Date.parse(bar.first),Date.parse(bar.last)].every(Number.isFinite)
+      || bar.low > Math.min(bar.open,bar.close) || bar.high < Math.max(bar.open,bar.close) || bar.volume < 0
+      || Date.parse(bar.first) < start || Date.parse(bar.last) >= start + bar.minutes*60000 || Date.parse(bar.first)>Date.parse(bar.last)) return null;
+  return {id:null, contract_id:price.contract_id, symbol:price.symbol, live:false,
+    unit:"minute", unit_number:bar.minutes, timestamp:new Date(start).toISOString(),
+    open:bar.open, high:bar.high, low:bar.low, close:bar.close, volume:bar.volume,
+    source:"observed", observation:bar, is_partial:true, fetched_at:bar.last};
 }
 
 function buildTimeframeBucketTimestamp(timestamp: string, unit: BotTimeframeUnit, unitNumber: number): string | null {
@@ -463,45 +466,6 @@ function buildCanonicalCandlestick(row: ValidMarketCandle): CandlestickData<UTCT
     low: candle.low,
     close: candle.close,
   };
-}
-
-function findPreviousConsecutiveClose(input: {
-  bucketTimestampMs: number;
-  closedCandles: ProjectXMarketCandle[];
-  currentLiveCandle: ProjectXMarketCandle | null;
-}): number | null {
-  let selectedTimestampMs = Number.NEGATIVE_INFINITY;
-  let selectedClose: number | null = null;
-
-  for (const candle of [...input.closedCandles, input.currentLiveCandle]) {
-    if (!candle || !Number.isFinite(candle.close)) {
-      continue;
-    }
-
-    const timestampMs = Date.parse(candle.timestamp);
-    if (!Number.isFinite(timestampMs) || timestampMs >= input.bucketTimestampMs) {
-      continue;
-    }
-
-    const intervalSeconds = intradayIntervalSeconds(candle);
-    const gapSeconds = (input.bucketTimestampMs - timestampMs) / 1000;
-    if (intervalSeconds === null || gapSeconds !== intervalSeconds || timestampMs <= selectedTimestampMs) {
-      continue;
-    }
-
-    selectedTimestampMs = timestampMs;
-    selectedClose = candle.close;
-  }
-
-  return selectedClose;
-}
-
-function intradayIntervalSeconds(candle: Pick<ProjectXMarketCandle, "unit" | "unit_number">): number | null {
-  if (candle.unit !== "second" && candle.unit !== "minute" && candle.unit !== "hour") {
-    return null;
-  }
-
-  return UNIT_SECONDS_BY_NAME[candle.unit] * Math.max(1, Math.trunc(candle.unit_number));
 }
 
 function buildSortedVwapCandles(candles: ProjectXMarketCandle[]): ValidMarketCandle[] {
@@ -788,11 +752,11 @@ function buildDecisionMarker(
   }
 
   const signalText = `${decision.action} @ ${typeof decision.price === "number" && Number.isFinite(decision.price)
-    ? SIGNAL_PRICE_FORMAT.format(decision.price) : "—"}`;
+    ? SIGNAL_PRICE_FORMAT.format(decision.price) : "â€”"}`;
 
   if (decision.decision_type === "risk_reject") return {
     id: markerId(decision), time, position: decision.action === "BUY" ? "belowBar" : "aboveBar", shape: "circle",
-    color: "rgb(148,163,184)", text: `○ BLOCKED ${signalText}`, size: SIGNAL_MARKER_SIZE,
+    color: "rgb(148,163,184)", text: `â—‹ BLOCKED ${signalText}`, size: SIGNAL_MARKER_SIZE,
   };
 
   if (decision.action === "BUY") {
