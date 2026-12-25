@@ -1,9 +1,10 @@
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { OptionsIntelligence } from "../bot/OptionsIntelligence";
+import { marketClock } from "../bot/heatmapClock";
 import { age, usd, type QqqLine } from "../bot/qqqOverlay";
 import type { Change, Layout } from "./layout";
 import { count, direction, etDate, px, signed, useRead, type Desk } from "./market";
-import { filters, label, money, pct, type OptionView, type Series } from "./options";
+import { filters, label, money, pct, resolveOptionSelection, strikeLine, type OptionView, type Series } from "./options";
 import { Tool } from "./controls";
 
 type Props = { desk: Desk; view: OptionView; select: (line: QqqLine) => void };
@@ -39,8 +40,9 @@ function Selection({desk, selected}: {desk: Desk; selected: QqqLine}) {
   </div>;
 }
 function Status({desk, view}: Pick<Props,"desk"|"view">) {
-  const now = useRead(desk.now)/1000+view.clockOffset;
+  const now = useRead(desk.now)/1000+(marketClock.synced ? 0 : view.clockOffset);
   const q = view.qqq?.snapshot, nq = view.nq;
+  const quality = view.quality;
   const detail = q ? (q.expirations.length > 1 ? q.expirations.length+" expiries" : q.expirations[0])+
     " · $"+px(q.qqq)+" × "+q.ratio.toFixed(4) : nq?.coverage ? nq.coverage.included+"/"+nq.coverage.in_scope+" eligible · "+nq.basis_method : "";
   return <div className="tm-source">
@@ -50,6 +52,16 @@ function Status({desk, view}: Pick<Props,"desk"|"view">) {
     {view.at && view.status !== "Unavailable" && <span title={etDate.format(view.at*1000)+" ET"}>
       {nq ? "Valued" : view.name+" ·"} {age(now-view.at)} ago</span>}
     {detail && <span title={q?.expirations.join(", ") ?? nq?.mode_detail}>{detail}</span>}
+    {quality && <span className={quality.proposed ? "" : "tm-warn"} title={[
+      "Observation only. Committed reclaim eligibility is separate.",
+      quality.near ? "Within 2% of spot · calls "+quality.near.C.used+"/"+quality.near.C.expected+
+        " · puts "+quality.near.P.used+"/"+quality.near.P.expected : "Near-spot coverage unknown",
+      quality.lost ? "Previous leader missing" : quality.ranked ? "Stable leaders" : "Ranks unconfirmed",
+      "Mapping residual "+px(quality.residual)+" pts · change from frozen price "+px(quality.drift)+" pts · setup band 2–5 pts",
+    ].join("\n")}>
+      {quality.lost ? "Leader missing · " : ""}{quality.degraded && quality.expected ? "Degraded" : "Coverage"} {quality.expected ? quality.used+"/"+quality.expected : "unknown"}
+      {quality.proposed ? " · shadow pass" : " · shadow hold"}
+    </span>}
     {view.reason && <span className="tm-warn">{view.reason}</span>}
     {view.qqq && (view.qqq.storage_warning || view.qqq.observation_warning) && <span className="tm-warn">Recording interrupted</span>}
   </div>;
@@ -79,13 +91,6 @@ function ExposureStrip({desk,view,select}: Props) {
       </button>;
     })}</div>
   </div>;
-}
-
-function strikeLine(view: OptionView, r: OptionView["strikes"][number]): QqqLine {
-  return { id:view.source+":strike:"+r.price, price:r.price, label:label(view.source)+" strike",
-    source:view.name, clockOffset:view.clockOffset, quoted:view.at!, color:"#72b4fc", secondary:false,
-    dashed:true, muted:view.status !== "Live", freshness:view.status+" · ",
-    detail:[r.strike+" · Net "+usd(r.C-r.P), "OI "+count(r.oi)+" · Vol "+count(r.volume)] };
 }
 
 function Overview({desk, view, select}: Props) {
@@ -150,7 +155,7 @@ function Overview({desk, view, select}: Props) {
 }
 
 function Research({view, desk}: Props) {
-  const now = useRead(desk.now)/1000+view.clockOffset;
+  const now = useRead(desk.now)/1000+(marketClock.synced ? 0 : view.clockOffset);
   if (view.qqq?.snapshot) return <OptionsIntelligence feed={view.qqq} data={view.qqq.snapshot} now={now}/>;
   const n = view.nq;
   if (!n?.coverage) return null;
@@ -247,8 +252,7 @@ const OptionsSource = memo(function OptionsSource(props: Props & {gex: boolean})
   const {desk, view, gex} = props;
   const [mode, set] = useState("Overview");
   const selected = useRead(desk.selection);
-  const line = selected && selected.id?.startsWith(view.source+":") ?
-    view.lines.find(l => l.id === selected.id) ?? (selected.id.includes(":strike:") ? selected : null) : null;
+  const line = resolveOptionSelection(view,selected,desk.id);
   return <div className="tm-option-source tm-column">
     <div className="tm-source-head"><Status desk={desk} view={view}/>
       {!gex && view.totals && <div className="tm-segment">{["Overview","Chain","Research"].map(m => <button key={m}

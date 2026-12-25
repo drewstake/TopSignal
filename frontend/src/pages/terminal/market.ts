@@ -32,9 +32,9 @@ export function atom<T>(initial: T) {
 export function useRead<T>(store: ReturnType<typeof atom<T>>): T {
   return useSyncExternalStore(store.subscribe, store.get);
 }
-export const px = (n?: number | null) => n == null || !Number.isFinite(n) ? "â€”" : price(n);
+export const px = (n?: number | null) => n == null || !Number.isFinite(n) ? "—" : price(n);
 export const signed = (n: number) => (n > 0 ? "+" : "") + n.toFixed(2);
-export const count = (n?: number | null) => n == null ? "â€”" : n.toLocaleString("en-US");
+export const count = (n?: number | null) => n == null ? "—" : n.toLocaleString("en-US");
 export const etClock = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", hourCycle: "h23", hour: "2-digit", minute: "2-digit", second: "2-digit" });
 export const etDate = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", month: "short", day: "numeric", hourCycle: "h23", hour: "2-digit", minute: "2-digit" });
 export const etDay = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", month: "short", day: "numeric" });

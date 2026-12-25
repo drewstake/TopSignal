@@ -66,8 +66,9 @@ function options(status, scope) {
   const expired = status === "closed" && scope !== "next" ? { expired: true,
     reason: "Contracts expired at the close · chart levels hidden · try Next expiration" } : {};
   return { ...expired, series, dates: [expiry], scope: "today", status, server_time: now, expires: now+60,
-    close: now+500, snapshot: { contract: id, qqq: 630, future: 26145, ratio: 41.5, qqq_at: now-2,
-      available: now-1, oldest: now-5, net: totals.C-totals.P, totals, coverage: { webull: 45 }, walls,
+    near_spot: { C: {expected:31,used:31}, P: {expected:31,used:31} },
+    close: now+500, snapshot: { contract: id, qqq: 630, future: 26145, ratio: 41.5, qqq_at: now-2, future_at:now-2,
+      available: now-1, oldest: now-5, net: totals.C-totals.P, totals, coverage: { webull: 45, C:31,P:31,used_C:31,used_P:31 }, walls,
       flip: { price: 26136, strike: 629.8 }, zero: { net: 100500000, share: .5 }, duration: 4,
       expirations: [expiry], regime: "balanced" } };
 }

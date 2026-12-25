@@ -120,7 +120,7 @@ describe("buildCandlestickData", () => {
       activityDecisions: [decision(), decision({id: 2, decision_type: "risk_reject"}), decision({id: 3, decision_type: "duplicate_skip"})] });
     expect(markers).toHaveLength(2);
     expect(markers[0].time).toBe(Date.parse("2026-04-26T13:39:00Z") / 1000);
-    expect(markers[1].text).toBe("â—‹ BLOCKED BUY @ 18,450.50");
+    expect(markers[1].text).toBe("○ BLOCKED BUY @ 18,450.50");
     expect(markers[1].color).not.toBe("transparent");
     expect(buildSignalMarkers({ candles, activityDecisions: [decision({candle_timestamp: "invalid"})] })).toEqual([]);
   });

@@ -17,7 +17,14 @@ interface Chain { dates?: string[]; series?: Series[] }
 export interface Strike {
   price: number; strike: number; rows: Series[]; C: number; P: number; oi: number; volume: number | null;
 }
+interface OptionQuality {
+  leaders:Record<string,{strike:number;price:number;at:number}>;
+  near?:Feed["near_spot"]; used:number; expected:number; residual:number|null; drift:number;
+  lost:boolean; ranked:boolean; degraded:boolean; proposed:boolean;
+}
 export interface OptionView {
+  target?: string;
+  quality?: OptionQuality;
   source: Source; status: string; reason?: string; name: string; dates: string[]; scope: string;
   clockOffset: number; at?: number; expires?: number; strikes: Strike[];
   lines: QqqLine[]; series: Series[]; totals?: Record<Side,number>;
@@ -151,7 +158,7 @@ export function useOptions(desk: Desk, source: Layout["source"], scope: string) 
     const dispose = sources.map(s => {
       let active = true, pending: AbortController | undefined;
       const send = (view: OptionView) => {
-        if (active) desk.options.set(desk.options.get().map(v => v.source === s ? view : v));
+        if (active) publishOptions(desk,view);
       };
       async function read() {
         if (pending || document.hidden) return;
@@ -163,7 +170,6 @@ export function useOptions(desk: Desk, source: Layout["source"], scope: string) 
           const path = "/api/market-data/nasdaq-gex/terminal";
           const view = s === "qqq" ? qqqView(await requestJson<Feed & Chain>(path, args), scope, start)
             : nativeView(await requestJson<Snapshot & Chain>(path, args), scope, start);
-          if (view.qqq?.snapshot && view.qqq.snapshot.contract.split(".").at(-1) !== desk.id.split(".").at(-1)) throw Error();
           send(view);
         } catch {
           send({ ...empty(s,scope), status: "Unavailable", reason: "Chain disconnected. Retrying automatically." });
@@ -181,6 +187,91 @@ export function useOptions(desk: Desk, source: Layout["source"], scope: string) 
     });
     return () => dispose.forEach(fn => fn());
   }, [desk, source, scope]);
+}
+
+function strikeId(view: OptionView, row: Strike) {
+  const members = row.rows.map(r => JSON.stringify([r.delivery,r.expiry,r.side,r.strike])).sort();
+  return view.source+":strike:"+JSON.stringify([view.target,view.qqq?.snapshot?.contract,view.scope,members]);
+}
+
+export function strikeLine(view: OptionView, row: Strike): QqqLine {
+  return { ...common(view), id:strikeId(view,row), price:row.price, label:label(view.source)+" strike",
+    color:"#72b4fc", dashed:true, detail:[row.strike+" · Net "+usd(row.C-row.P),
+      "OI "+count(row.oi)+" · Vol "+count(row.volume)] };
+}
+
+export function resolveOptionSelection(view:OptionView, selection:QqqLine|null, delivery:string) {
+  if (!selection?.id?.startsWith(view.source+":") || view.target !== delivery || view.qqq?.expired ||
+      ["Stale","Unavailable","Connecting"].includes(view.status)) return null;
+  if (!selection.id.startsWith(view.source+":strike:")) {
+    return view.lines.find(l=>l.id === selection.id && l.optionKey === selection.optionKey) ?? null;
+  }
+  if (view.source === "qqq" && view.status !== "Live") return null;
+  const match = view.strikes.find(row=>strikeId(view,row) === selection.id);
+  return match ? strikeLine(view,match) : null;
+}
+
+/** Display-only comparison. A setup's first price stays fixed for its 30s lifetime. */
+export function optionQuality(view:OptionView, previous?:OptionView):OptionQuality|undefined {
+  const data = view.qqq?.snapshot;
+  if (!data) return undefined;
+  const same = previous?.target === view.target && previous?.scope === view.scope &&
+    previous?.qqq?.snapshot?.contract === data.contract &&
+    previous?.qqq?.snapshot?.expirations?.join() === data.expirations?.join() && previous?.status === "Live";
+  const synchronized = Math.abs(data.qqq_at-data.future_at) <= 1.5;
+  const residual = synchronized ? Math.abs(data.future-data.qqq*data.ratio) : null;
+  const near = view.qqq?.near_spot;
+  const used = (data.coverage?.used_C ?? 0)+(data.coverage?.used_P ?? 0);
+  const expected = (data.coverage?.C ?? 0)+(data.coverage?.P ?? 0);
+  const degraded = !near || !expected || (["C","P"] as const).some(s=> !near[s]?.expected ||
+    near[s].used < near[s].expected || near[s].used < 2) || !!data.coverage?.invalid;
+  const leaders: Record<string,{strike:number;price:number;at:number}> = {};
+  let lost = false, stable = !!same, drift = 0;
+  for (const side of ["C","P"] as const) {
+    const leader = data.walls?.find(w=>w.side === side && w.rank === 1);
+    const old = same ? previous?.quality?.leaders[side] : undefined;
+    if (old && !view.series.some(r=>r.side===side && r.strike===old.strike && r.exposure>0)) lost = true;
+    if (!leader) { stable=false; continue; }
+    if (!old || old.strike !== leader.strike || data.available-old.at < 0 || data.available-old.at > 30) {
+      leaders[side] = {strike:leader.strike,price:leader.price,at:data.available};
+      stable = false;
+    } else {
+      leaders[side] = old;
+      drift = Math.max(drift,Math.abs(leader.price-old.price));
+    }
+  }
+  const distinct = same && data.available > (previous?.at ?? Infinity);
+  const ranked = stable && (distinct || !!previous?.quality?.ranked);
+  const proposed = view.status === "Live" && !view.qqq?.expired && !degraded && !lost && ranked &&
+    residual !== null && residual+drift < 2;
+  return {leaders,used,expected,near,residual,drift,lost,ranked,degraded,proposed};
+}
+
+export function publishOptions(desk:Desk, incoming:OptionView) {
+  const target = desk.id;
+  const view = {...incoming,target};
+  const series = view.qqq?.snapshot?.contract;
+  const nqDelivery = /^CON\.F\.US\.[EM]?NQ\.([HMUZ]\d{2})$/;
+  if (view.qqq?.snapshot && (!series || !nqDelivery.test(series) ||
+      series.match(nqDelivery)?.[1] !== target.match(nqDelivery)?.[1])) {
+    view.status = "Unavailable";
+    view.strikes = []; view.series = []; view.lines = []; view.totals = undefined;
+    view.reason = "Option delivery changed";
+  }
+  // Bind wall selection to the expiration set as well as its strike.
+  view.lines = view.lines.map(line => {
+    if (!line.id || !/^(qqq|nq):[CP]:/.test(line.id)) return line;
+    const side = line.id.split(":")[1];
+    const members = view.series.filter(r=>r.price===line.price && r.side===side).map(r=>[r.delivery,r.expiry,r.strike]).sort();
+    return {...line,optionKey:JSON.stringify([target,series,view.scope,view.qqq?.snapshot?.expirations,members])};
+  });
+  const selected = desk.selection.get();
+  view.quality = optionQuality(view,desk.options.get().find(v=>v.source===view.source));
+  desk.hover.set(null);
+  desk.options.set(desk.options.get().map(v => v.source === view.source ? view : v));
+  if (selected?.id?.startsWith(view.source+":")) {
+    desk.selection.set(resolveOptionSelection(view,selected,target));
+  }
 }
 
 function sourceEnabled(l: QqqLine, layout: Layout) {

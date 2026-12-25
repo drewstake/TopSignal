@@ -7,7 +7,7 @@ import { APP_THEME_CHANGED_EVENT } from "../../lib/theme";
 import { NumberField, Popup, Tool } from "./controls";
 import { layers, type Change, type Layer, type Layout } from "./layout";
 import { px, signed, useRead, type Desk } from "./market";
-import { showLine } from "./options";
+import { resolveOptionSelection, showLine } from "./options";
 
 type Handles = Parameters<ChartWorkspace["connect"]>;
 type Select = (line: QqqLine) => void;
@@ -36,7 +36,8 @@ function ChartWarning({desk, layout}: {desk: Desk; layout: Layout}) {
   const note = views.filter(v => v.status !== "Live").map(v => v.source.toUpperCase()+" · "+v.status).join("   ");
   return <div className="tm-chart-note">
     {layout.flags.resting && layout.cachedDepth && <CacheLegend desk={desk}/>}
-    {warning && <span className="tm-warn" title={warning}>{warning.includes("Stale") ? warning : "Check candle coverage"}</span>}
+    {warning && <span className="tm-warn" title={warning}>{warning.includes("Stale")
+      ? warning.includes("fallback") ? "Stale candles · cached" : "Stale candles" : "Check candle coverage"}</span>}
     {note && <span>{note}</span>}
     {desk.mes && spy.status && spy.status !== "Live" && <span>SPY · {spy.status}</span>}
     {!desk.mes && (layout.flags.ndx || layout.flags.sweeps) && (context.status !== "Active" ?
@@ -207,8 +208,9 @@ export const Chart = memo(function Chart({desk, layout, change, select}: {
       const hover = desk.hover.get();
       const selection = desk.selection.get();
       const lines = desk.lines.get();
-      const selected = selection && (lines.find(l => l.id === selection.id) ??
-        (selection.id?.includes(":strike:") ? selection : undefined));
+      const option = desk.options.get().find(v=>selection?.id?.startsWith(v.source+":"));
+      const selected = option ? resolveOptionSelection(option,selection,desk.id) :
+        selection && lines.find(l => l.id === selection.id);
       const list = lines.filter(l => showLine(l,layout) && l !== selected).map(l => layout.flags.weighted ? l : { ...l, width: undefined });
       list.sort((a,b) => Number(a.secondary)-Number(b.secondary));
       if (selected && (!selected.badgeOnly || showLine(selected, layout))) list.unshift({ ...selected, selected: true });
@@ -224,10 +226,14 @@ export const Chart = memo(function Chart({desk, layout, change, select}: {
     const price = () => overlay.setReference(desk.quote.get().price);
     price();
     profile();
+    let lastSelection = desk.selection.get()?.id;
     const stops = [desk.lines.subscribe(update), desk.hover.subscribe(update), desk.quote.subscribe(price),
       desk.tape.distribution.subscribe(profile), desk.selection.subscribe(() => {
         const line = desk.selection.get();
-        if (line) reveal(handles, line.price);
+        const source = desk.options.get().find(v=>line?.id?.startsWith(v.source+":"));
+        const resolved = source ? resolveOptionSelection(source,line,desk.id) : line;
+        if (resolved && (!source || resolved.id !== lastSelection)) reveal(handles, resolved.price);
+        lastSelection = resolved?.id;
         update();
       })];
     return () => stops.forEach(stop => stop());

@@ -403,3 +403,22 @@ def test_collector_runs_without_browser_and_does_not_contact_provider_when_close
         asyncio.run(c.run())
     assert calls == [("closed", 5), ("open", tmp_path)]
     assert c.view(OWNER, CONTRACT, "auto", AT+2)["status"] == "live"
+
+
+def test_display_counts_near_spot_by_side_without_changing_the_registered_publication():
+    from app.services.terminal_options import qqq_detail, qqq_inputs
+    from copy import deepcopy
+    collector = feed.Collector()
+    collector.owner = OWNER
+    rows = [Option(side, DAY, 630+i*.25, 200, .02 if i == 0 else None, .21, AT)
+            for side in "CP" for i in range(-40, 41)]
+    chains = {DAY: (rows, Counter(C=81, P=81))}
+    value = feed.build([DAY], chains, Quote(630, AT-1), CONTRACT, Quote(26145, AT-2),
+                       41.5, AT, collector.intelligence)
+    value.update(available=AT+1, duration=6)
+    collector.publish(value, chains)
+    original = deepcopy(value)
+    display = qqq_detail(*qqq_inputs(collector, OWNER, CONTRACT, "auto", AT+2))
+    assert display["near_spot"] == {side: {"expected": 81, "used": 1} for side in "CP"}
+    assert len(display["series"]) == 2
+    assert value == original and "near_spot" not in value

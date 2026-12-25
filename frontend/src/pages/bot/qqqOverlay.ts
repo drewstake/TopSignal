@@ -48,6 +48,7 @@ export interface QqqSnapshot {
 }
 export type Status = "live" | "closed" | "stale" | "unavailable";
 export interface Feed {
+  near_spot?: Record<Side, {expected:number; used:number}>;
   health?: FeedHealth;
   scope: string; status: Status; reason?: string; expired?: boolean; server_time: number; expires: number; close: number;
   storage_warning?: boolean; snapshot: QqqSnapshot | null;
@@ -77,6 +78,7 @@ export const age = (seconds: number) => {
 };
 
 export interface QqqLine {
+  optionKey?: string;
   id?: string;
   selected?: boolean;
   badgeOnly?: boolean;

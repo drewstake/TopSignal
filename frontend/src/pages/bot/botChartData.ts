@@ -752,11 +752,11 @@ function buildDecisionMarker(
   }
 
   const signalText = `${decision.action} @ ${typeof decision.price === "number" && Number.isFinite(decision.price)
-    ? SIGNAL_PRICE_FORMAT.format(decision.price) : "â€”"}`;
+    ? SIGNAL_PRICE_FORMAT.format(decision.price) : "—"}`;
 
   if (decision.decision_type === "risk_reject") return {
     id: markerId(decision), time, position: decision.action === "BUY" ? "belowBar" : "aboveBar", shape: "circle",
-    color: "rgb(148,163,184)", text: `â—‹ BLOCKED ${signalText}`, size: SIGNAL_MARKER_SIZE,
+    color: "rgb(148,163,184)", text: `○ BLOCKED ${signalText}`, size: SIGNAL_MARKER_SIZE,
   };
 
   if (decision.action === "BUY") {

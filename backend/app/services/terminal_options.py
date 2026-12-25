@@ -1,7 +1,7 @@
 """Ephemeral chain drill-down. No upstream requests, recording or bot state changes."""
 from datetime import date, datetime
 
-from .qqq_intelligence import Intelligence
+from .qqq_intelligence import Intelligence, series
 from .qqq_levels import CONTRACT, MULTIPLIER, TRADING_TZ, calculate, expirations, mapped, trading
 
 
@@ -90,6 +90,15 @@ def join_series(view, inputs):
     # Only the exact validated model inputs may be joined to a summary.
     if not observation or observation[0] != at:
         return view
+    # Display diagnostics are derived from the same sweep. Never write them
+    # into a collector snapshot, archive, committed wall or registered model.
+    near = {side: {"expected": 0, "used": 0} for side in "CP"}
+    for day in days:
+        for row in chains[day][0]:
+            if abs(row.strike-data["qqq"]) <= .02*data["qqq"]:
+                near[row.side]["expected"] += 1
+                near[row.side]["used"] += int(series(row) in observation[3])
+    view["near_spot"] = near
     view["series"] = [
         dict(side=r.side, strike=r.strike, price=mapped(r.strike, data["ratio"]), expiry=r.day.isoformat(),
              oi=r.oi, volume=r.volume, iv=r.iv, source=r.source, quoted=r.quoted,
