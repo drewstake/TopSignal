@@ -88,6 +88,122 @@ or deployment storage.
 
 # Trading clip editing style
 
-- Keep the full trade in chronological order. Speed up the stretches between the entry and exit to fit the requested runtime.
+Use the final **Day 11 HD** edit as the default for recorded trades unless
+the user requests a change. The local reference is
+`~/Videos/TikTok Uploads/2026-12-21 MNQ Short/Day 11 - December 21 - 33s HD.mp4`.
+The music is added in TikTok Studio.
+
+## Ask for screenshots first
+
+At the start of each new trade edit, ask for both current screenshots together.
+If the user already supplied one or both for this trade, ask only for what is missing.
+
+> Can you send the updated P&L calendar and the expanded five-XFA dropdown for this trade? Original full-resolution PNGs work best. Please include the monthly P&L, weekly totals and all five balances.
+
+You can prepare the chart while waiting. Use the user's screenshots for the
+ending. Wait for both before finishing the video. Never reuse an earlier trade's
+screenshots or substitute browser captures unless the user asks.
+
+## Recording and 33-second edit
+
+- For Streamlabs trade recordings, use a 1080 × 1920 canvas and matching output at 60 fps. Record MP4 with NVIDIA NVENC H.264, CQP 8, preset P7, High Quality tuning, full-resolution two-pass encoding and High profile. Preserve the `TopstepX - Left Chart` crop and framing, and use Lanczos scale filtering on its Window Capture source. Reapply these defaults if the recording profile or scene is recreated.
+- Use the original recording whenever available. Preserve its framing, native resolution, frame rate and color settings unless the user requests a change. If the trade went unrecorded, follow the revised Day 14 workflow below.
+- Prioritize chart legibility over file size. For H.264 MP4 exports, use x264 CRF 8 with the slow preset as the quality baseline. Compare chart labels and candle edges against the source at native size, and apply mild sharpening only when it improves readability without visible halos.
+- Use 30 seconds of chart footage followed by exactly 3 seconds of the two screenshots together. At 60 fps this is 1,800 chart frames and 180 ending frames.
+- Show the full recorded trade in one continuous shot, with no jump cuts or skipped stretches. Ease into a steady time-lapse during the hold and smoothly return to real time before the exit. Allow time for any pans or zooms in the recording so viewers can follow the chart.
 - Ease down to slightly faster than real time around the entry so viewers can see the pending order fill and the position open. For the exit, return to real time before price reaches the stop-loss or take-profit and stay there through the fill so viewers can see the position close.
-- Finish with the original P&L calendar screenshot for exactly three seconds, without added text. Start fading the background music on the first calendar frame and reach silence on the final frame.
+- When the recording allows, time the exit fill at 28.5 seconds and hold the closed position at real speed for 1.5 seconds.
+
+## Missing recording — revised Day 14 chart reconstruction
+
+Use the **revised Day 14** cut for candle styling and movement whenever a trade
+went unrecorded. The reference is
+`~/Videos/TikTok Uploads/2026-12-24 MNQ Short/Day 14 - December 24 - 33s HD.mp4`.
+Start in `~/Videos/Trade Editing/2026-12-24 MNQ Replay/Movement revision/`.
+The parent folder contains the earlier, overly smooth cut.
+
+Read `Movement notes.md`. Copy the Python scripts, `track11.txt`, `track12.txt`,
+`d12-26.png` and `ref-496.png` into a new trade folder. Before running them,
+adapt the session, contract, segments, direction, size, levels, order events,
+camera framing and assertions to the new trade. Use fresh cache and output
+paths and remove Day 14's file replacement logic from the delivery step.
+
+1. **Identify the trade.** Adapt `evidence.py` to read peteamdpc's
+   `trade-progress-v1/progress.sqlite3` in read-only mode. Match the XFA
+   leader, owner, exact delivery contract and session across positions, order
+   events, fills and copy links. Use the leader's size and P&L alone.
+   Reconcile net P&L after fees and commissions with the calendar. Use
+   `America/New_York` for chart times and the calendar trading date for the
+   caption. Evening fills can fall on the previous calendar day.
+2. **Rebuild the candles.** Find the matching `depth-recordings-v1` segments
+   by time, including prior chart history and the post-exit hold. Verify
+   checksums and coverage. Keep the extracted data under
+   `TOPSIGNAL_DATABENTO_CACHE_DIR/trade-review-v1/`. In `timeline.py`, build
+   one-minute candles from actual trade prints in provider timestamp order.
+   Process every intervening tick through each frame, including during the
+   time-lapse. Use broker fills for executions. Report gaps or ambiguous
+   matches to the user. Never invent price action or fills.
+3. **Match the revised Day 14 candles.** Use `skin.py` with Pillow and NumPy.
+   Place the 1080 × 800 chart at y=560 on the black 1080 × 1920 canvas.
+   Use solid blue (`#6CB5FD`) bodies when the close is at or above the open
+   and white (`#F2F2F2`) bodies otherwise. Keep the matching one-pixel wicks,
+   crisp edges and body widths that scale with bar spacing. Match the axes,
+   fill markers, live gross P&L and shaded risk box. Combine pending limits
+   on the same side at the same price and update the quantity in place.
+4. **Match the recorded mouse movements.** Use `motion.py` and `pointer.py`
+   with the Day 11 and Day 12 tracks. Adapt their short, uneven drags,
+   discrete wheel zooms, small corrections and pauses to the new trade.
+   Move the cursor to the price scale for a resize. Let it rest or leave
+   the chart during the hold. Between gestures, keep the live candle in
+   the same column and shift history left one bar on the first print of
+   each new minute. Ease the time-lapse speed only. Avoid continuous camera
+   glides, smoothed cursor paths and artificial jitter.
+5. **Keep the exit accurate.** Show the new trade's actual order changes,
+   levels and fills at their recorded times. Keep the exit visible and omit
+   simulated manual-close clicks. Keep “replay” off the chart, title and
+   caption. Explain any reconstructed details to the user.
+6. **Preview and finish.** Adapt `export.py` for a chart-only preview while
+   waiting for screenshots. Use the same `skin.py` renderer for both cuts.
+   Compare the motion at playback speed with the revised Day 14 cut. Verify
+   that camera changes preserve candle values and execution timing. Adapt
+   `day14_final.py`, `render_day14.py` and `verify_day14.py` for the new
+   screenshots, masks and event times. Check the exported order changes and
+   fills at native size, the single voice cue at the exit (frame 1710 at
+   28.5 seconds), and all 180 ending frames.
+   Save the verified MP4 and `Description.txt` in a new dated folder under
+   `~/Videos/TikTok Uploads/`. Follow the ending, sound and draft rules below.
+
+## Final three seconds
+
+- Match the layout in `~/Videos/Trade Editing/2026-12-20 18-35-34/Full trade/Day 11 - XFA and calendar.png`. Show both screenshots together, static and without added text. Preserve their aspect ratios and use the original PNGs directly to avoid compression blur.
+- Center the expanded five-XFA dropdown in the top 1,000 pixels on `#22262F`. Day 11 used a 972 × 927 image at x=54, y=20. Cover every account number with an opaque gray mask before scaling. Fit the masks to the new screenshot and keep all five balances and account labels visible.
+- Place the P&L calendar in the lower 920 pixels on `#2A292F`. Center the monthly P&L heading and the grid. Keep the grid at native resolution when it fits. Day 11 used a 994-pixel-wide grid. Remove the entire Sunday column if present and keep Monday through Friday and the weekly totals.
+- Inspect an exported frame at full size. Verify that all identifiers are covered, balances and calendar figures are legible, and the screenshots match this trade.
+
+## Sound and caption
+
+- Play the Day 10 “Order filled” voice exactly once on the frame where the position closes. Check the source audio first. If the cue is missing, mix in `~/Videos/Trade Editing/Order filled - Day 10.wav`.
+- Keep the voice in the MP4. Use TikTok Sounds for the standard version of “snowfall” by Øneheart & reidenshi at −13 dB with no fade-in. Start the three-second fade-out on the first calendar frame and reach silence on the final frame. Check that the announcement is clear over the music.
+- Include a copy-ready caption with every trade video. Match `Day 11 | December 21, 2026 | +$1,298 | +108.75 points #daytrading #nq`. Continue from the last posted trading day. Use the calendar trade date, signed net dollars rounded to whole dollars with the sign before the dollar symbol, and signed points with any fractional points retained. Omit account count and size.
+
+## TikTok Studio drafts
+
+When the user says “get it ready to upload”, “get it ready to be uploaded”
+or anything equivalent for a trade video, complete the TikTok Studio draft
+without asking for confirmation again. This is standing authorization to
+upload the finished clip and caption to `@drewstakex` and save an unpublished
+draft. Honor any request to keep the edit local.
+
+1. Use the latest verified MP4 for that trade. Check that the ending shows
+   the correct P&L calendar and all five XFA balances with account numbers
+   masked. Reuse a matching draft when possible to avoid duplicates.
+2. Upload the clip to TikTok Studio and enter the matching caption and
+   hashtags from `Description.txt`.
+3. Add the standard “snowfall” by Øneheart & reidenshi from the user's
+   TikTok Sounds library. Apply the volume and fades in **Sound and caption**
+   and keep the original “Order filled” cue audible.
+4. Save the edit and choose **Save draft**. Verify the saved clip, caption
+   and sound settings before reporting it ready. Share the draft link when
+   available and flag any unfinished steps.
+
+Never publish or schedule a trade video unless the user explicitly asks.
