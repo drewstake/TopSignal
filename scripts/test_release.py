@@ -710,6 +710,8 @@ class ReleaseTests(unittest.TestCase):
                 self.assertFalse((candidate / "backend/.env").exists())
             if args[-1].endswith("precompile-release.py"):
                 self.assertEqual(args[0], str(candidate / "backend/.venv/Scripts/python.exe"))
+                self.assertEqual(kwargs["cwd"], candidate.resolve())
+                self.assertEqual(args[4], f"pycache_prefix={candidate.resolve() / 'bc'}")
                 return run([sys.executable, *args[1:]], **kwargs)
             return subprocess.CompletedProcess(args, 0)
         with patch.object(host.subprocess, "run", side_effect=command), patch.object(host.subprocess, "check_output", return_value=str(candidate / "backend/.venv") + "\n"):

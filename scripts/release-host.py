@@ -120,6 +120,9 @@ def copy_environment(source: Path, destination: Path) -> None:
 
 
 def precompile_startup(candidate: Path, python: str, files: dict, dependencies: dict) -> dict:
+    # Windows can supply 8.3 aliases in TEMP. Match the helper's canonical
+    # source paths before CPython mirrors them below the private cache.
+    candidate = candidate.resolve(strict=True)
     cache = candidate / "bc"
     cache.mkdir()  # Never merge a supplied or previous cache into the sealed tree.
     sources = {name.removeprefix("backend/"): digest for name, digest in files.items()
