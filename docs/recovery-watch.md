@@ -104,9 +104,15 @@ Revoke that app password in Google when retiring this integration.
 
 Event Viewer and email track incidents separately. A transport failure
 leaves the transition pending, with a stable message ID for retries.
-Enabling mail reports currently open incidents once. Backup age remains
-visible even if the operator accepts an older generation. This check does
-not launch backups or change retention.
+Enabling mail reports currently open, unmuted incidents once.
+
+On peteamdpc, `"mute_backup_emails": true` in the protected
+`C:\ProgramData\TopSignal\tools\recovery-watch\host.json` suppresses email
+alerts, retries and recoveries for the local execution backup and off-device
+backup freshness. The monitor reads this setting every cycle. Set it to
+`false` or remove it to resume backup emails, including any active warning.
+Check `email_muted` in `state\status.json` for the active exclusions.
+Windows events, probe results, other mail and backup schedules are unchanged.
 
 ## Full release proposal
 

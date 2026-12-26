@@ -18,6 +18,7 @@ from tools import recovery_watch as watch
 from tools.storage_backup_crypto import dpapi
 
 ROOT = Path(__file__).resolve().parents[2]
+BACKUP_INCIDENTS = frozenset({"execution_backup", "off_device_backup"})
 TITLES = {
     "host_heartbeat": "Monitor cannot verify host health",
     "recorder": "Depth recorder heartbeat",
@@ -97,15 +98,28 @@ def email_adapter(event):
                    input=json.dumps(event).encode(), timeout=20, capture_output=True)
 
 
+def muted_emails(root):
+    try:
+        config = watch.read(root / "host.json")
+    except (OSError, ValueError):
+        return frozenset()
+    if isinstance(config, dict) and config.get("mute_backup_emails") is True:
+        return BACKUP_INCIDENTS
+    return frozenset()
+
+
 def cycle(root, sample, now):
     state = root / "state"
-    status = dict(at=now, checks=sample.get("checks"), email_configured=(root / "gmail.dpapi").is_file())
-    channels = [("windows", event_log)]
+    muted = muted_emails(root)
+    status = dict(at=now, checks=sample.get("checks"), email_configured=(root / "gmail.dpapi").is_file(),
+                  email_muted=sorted(muted))
+    channels = [("windows", event_log, frozenset())]
     if status["email_configured"]:
-        channels.append(("email", email_adapter))
-    for name, deliver in channels:
+        channels.append(("email", email_adapter, muted))
+    for name, deliver, excluded in channels:
         try:
-            status["open"] = watch.observe(state / (name + ".json"), sample, now, deliver)
+            opened = watch.observe(state / (name + ".json"), sample, now, deliver, muted=excluded)
+            status.setdefault("open", opened)  # Prefer the complete Windows incident list.
             status[name] = "ok"
         except (OSError, ValueError, KeyError, subprocess.SubprocessError):
             status[name] = "retry"

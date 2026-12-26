@@ -143,7 +143,7 @@ def replace(path, state):
     os.replace(f.name, path)
 
 
-def observe(path, sample, now, deliver):
+def observe(path, sample, now, deliver, *, muted=frozenset()):
     state = json.loads(path.read_bytes()) if path.exists() else {"open": [], "pending": []}
     previous = set(state["open"])
     checks = sample.get("checks")
@@ -153,6 +153,12 @@ def observe(path, sample, now, deliver):
         current = previous | {"host_heartbeat"}
     else:
         current = {key for key, healthy in checks.items() if not healthy}
+    if muted:
+        # Apply the channel preference after validating the complete probe.
+        # Forget both sides so muting an open incident cannot send a recovery.
+        previous.difference_update(muted)
+        current.difference_update(muted)
+        state["pending"] = [e for e in state["pending"] if e["incident"] not in muted]
     for key in sorted(previous ^ current):
         event = {"incident": key, "at": now, "state": "alert" if key in current else "recovered"}
         # During adapter downtime keep the first alert and latest transition

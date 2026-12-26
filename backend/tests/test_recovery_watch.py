@@ -64,6 +64,58 @@ def test_host_email_is_private_and_requires_success_before_replacing_secret(tmp_
     assert (tmp_path / "gmail.dpapi").read_bytes() == b"protected"
 
 
+def test_backup_email_mute_preserves_local_evidence_and_every_other_transition(tmp_path, monkeypatch):
+    state = tmp_path / "state"
+    state.mkdir()
+    (tmp_path / "gmail.dpapi").write_bytes(b"fixture")
+    (tmp_path / "host.json").write_text('{"mute_backup_emails":true}')
+    events, mail = [], []
+    monkeypatch.setattr(host, "event_log", events.append)
+    monkeypatch.setattr(host, "email_adapter", mail.append)
+    backups = {"off_device_backup", "execution_backup"}
+    for now, healthy in [(100, False), (130, False), (160, True)]:
+        host.cycle(tmp_path, dict(at=now, checks=dict.fromkeys(watch.CHECKS, healthy)), now)
+        status = watch.read(state / "status.json")
+        assert status["open"] == ([] if healthy else sorted(watch.CHECKS))
+        assert status["email_muted"] == sorted(backups)
+        assert status["email"] == status["windows"] == "ok"
+    # A bad probe must still report the lost heartbeat and its recovery.
+    host.cycle(tmp_path, {}, 190)
+    host.cycle(tmp_path, dict(at=220, checks=dict.fromkeys(watch.CHECKS, True)), 220)
+    assert mail == [e for e in events if e["incident"] not in backups]
+    for incident in watch.CHECKS | {"host_heartbeat"}:
+        assert [e["state"] for e in events if e["incident"] == incident] == ["alert", "recovered"]
+
+
+def test_muting_existing_backup_mail_drops_only_its_retries_without_false_recovery(tmp_path, monkeypatch):
+    state = tmp_path / "state"
+    state.mkdir()
+    (tmp_path / "gmail.dpapi").write_bytes(b"fixture")
+    config = tmp_path / "host.json"
+    config.write_text("{}")
+    monkeypatch.setattr(host, "event_log", lambda _: None)
+    healthy = dict.fromkeys(watch.CHECKS, True)
+    failed = dict(healthy, off_device_backup=False, worker=False)
+
+    def offline(event):
+        raise OSError("offline")
+
+    monkeypatch.setattr(host, "email_adapter", offline)
+    host.cycle(tmp_path, dict(at=100, checks=failed), 100)
+    assert len(watch.read(state / "email.json")["pending"]) == 2
+    config.write_text('{"mute_backup_emails":true}')
+    mail = []
+    monkeypatch.setattr(host, "email_adapter", mail.append)
+    host.cycle(tmp_path, dict(at=130, checks=failed), 130)
+    assert watch.read(state / "email.json") == {"open": ["worker"], "pending": []}
+    host.cycle(tmp_path, dict(at=160, checks=healthy), 160)
+    assert mail == [dict(incident="worker", state="alert", at=100),
+                    dict(incident="worker", state="recovered", at=160)]
+    config.write_text('{"mute_backup_emails":false}')
+    host.cycle(tmp_path, dict(at=190, checks=dict(healthy, execution_backup=False)), 190)
+    assert mail[-1] == dict(incident="execution_backup", state="alert", at=190)
+
+
 def test_no_viewer_or_api_required_for_host_outage_and_recovery(tmp_path):
     sample = tmp_path / "private.json"
     log = tmp_path / "alerts"
