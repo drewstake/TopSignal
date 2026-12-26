@@ -200,13 +200,23 @@ diagnosis and separately reviewed transitions.
   [the storage policy](supabase-storage-policy.md) and
   [Windows operations](windows-24x7-operations.md); no cloud history, retention
   cleanup or backup is silently introduced by this command.
+- Before requesting STOP, `check-app` imports the full candidate and validates
+  its production configuration while the previous release is serving. This
+  registers the routes without entering the application lifespan. Each broker
+  check and the supervisor's pre-migration check run fresh validation through
+  `app.runtime_security`. The API uses the same validator at startup. Broker
+  checks resolve the same user credentials as the API through `app.projectx_access`.
+  Preflight and rollback for an older release use its own original checks.
 - Broker calls are restricted to login/account/position/order reads. Check all
   scoped accounts are eligible and simulated, configuration and runner identity
   are unchanged, no order attempt is pending/unknown, and positions/orders are
   flat before stopping and again before activation. The application security
   validator also checks local authority, authentication and production settings.
 - A uniquely owned STOP marker and existing supervisor lock coordinate graceful
-  shutdown. A pre-existing or replaced operator STOP is never removed. The task
+  shutdown. After the lock is released, a fresh Windows TCP listener snapshot
+  must show both ports free on all IPv4 and IPv6 interfaces. A busy port or a
+  failed read keeps the switch waiting until the existing deadline. A
+  pre-existing or replaced operator STOP is never removed. The task
   keeps its existing principal, triggers, settings and arguments except release
   paths. No force-kill is used to meet a deadline.
 - After preflight, a full switch sends [Recovery Watch](recovery-watch.md#planned-deployments)

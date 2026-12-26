@@ -47,7 +47,7 @@ test("supervisor separates liveness, worker health, readiness, and child-tree re
   assert.match(supervisor, /Add-ProcessToSupervisorJob[^]*migrationProcess/);
   assert.match(supervisor, /PYTHONDONTWRITEBYTECODE\s*=\s*"1"/);
   assert.match(supervisor, /TOPSIGNAL_ENV\s*=\s*"production"/);
-  const securityCheck = supervisor.indexOf("_validate_runtime_security_configuration");
+  const securityCheck = supervisor.indexOf("from app.runtime_security import validate_runtime_security_configuration; validate_runtime_security_configuration()");
   const migrationStart = supervisor.indexOf("Applying checked migrations");
   assert.ok(securityCheck >= 0 && securityCheck < migrationStart);
   assert.match(supervisor, /Add-ProcessToSupervisorJob[^]*securityCheckProcess/);
@@ -64,6 +64,24 @@ test("supervisor separates liveness, worker health, readiness, and child-tree re
   assert.match(supervisor, /@\("\/PID", \$Process\.Id\.ToString\(\), "\/T", "\/F"\)/);
   assert.match(supervisor, /serve-production-frontend\.py/);
   assert.match(supervisor, /--host", "127\.0\.0\.1"/);
+});
+
+test("full switch checks candidate imports before stopping and rechecks broker and integrity afterward", () => {
+  const release = read("scripts/release-host.ps1");
+  const steps = [
+    "Invoke-ReleaseSwitch -WatchRoot",
+    "Invoke-ReleaseTool $python $tool 'check-app'",
+    "Invoke-ReleaseTool $previousPython $tool 'gate' $Stage $preflightArgs",
+    "Request-GracefulStop $runtime $marker $taskName",
+    "Invoke-ReleaseTool $python $tool 'gate' $Stage",
+    "Invoke-ReleaseTool $python $tool 'verify' $Stage",
+    "Start-Action $newAction 'Candidate'",
+  ];
+  let at = -1;
+  for (const step of steps) {
+    at = release.indexOf(step, at + 1);
+    assert.ok(at >= 0, `Missing or out-of-order switch step ${step}`);
+  }
 });
 
 test("production frontend server is loopback-only and supplies control-plane headers", () => {

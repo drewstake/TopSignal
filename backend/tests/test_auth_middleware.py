@@ -115,7 +115,7 @@ def test_anonymous_mode_requires_an_explicit_opt_out(monkeypatch):
 
 def test_cloud_runtime_rejects_disabled_auth(monkeypatch):
     monkeypatch.setenv("AUTH_REQUIRED", "false")
-    monkeypatch.setattr("app.main.resolve_database_host_mode", lambda: ("db.example.com", "cloud"))
+    monkeypatch.setattr("app.runtime_security.resolve_database_host_mode", lambda: ("db.example.com", "cloud"))
 
     with pytest.raises(RuntimeError, match="AUTH_REQUIRED=false"):
         _validate_runtime_security_configuration()
@@ -124,7 +124,7 @@ def test_cloud_runtime_rejects_disabled_auth(monkeypatch):
 def test_production_runtime_rejects_disabled_auth_even_when_local(monkeypatch):
     monkeypatch.setenv("TOPSIGNAL_ENV", "production")
     monkeypatch.setenv("AUTH_REQUIRED", "false")
-    monkeypatch.setattr("app.main.resolve_database_host_mode", lambda: ("127.0.0.1", "local"))
+    monkeypatch.setattr("app.runtime_security.resolve_database_host_mode", lambda: ("127.0.0.1", "local"))
 
     with pytest.raises(RuntimeError, match="AUTH_REQUIRED=true"):
         _validate_runtime_security_configuration()
@@ -137,6 +137,9 @@ def test_production_runtime_rejects_disabled_auth_even_when_local(monkeypatch):
     ("DATABASE_URL", "sqlite://", "DATABASE_URL"),
     ("CREDENTIALS_ENCRYPTION_KEY", "invalid-secret", "CREDENTIALS_ENCRYPTION_KEY"),
     ("TOPSIGNAL_DB_SCHEMA_INIT", "full", "TOPSIGNAL_DB_SCHEMA_INIT"),
+    ("TOPSIGNAL_BOT_WORKER_ENABLED", "typo", "TOPSIGNAL_BOT_WORKER_ENABLED"),
+    ("TOPSIGNAL_BOT_WORKER_LEASE_TTL_SECONDS", "15", "more than twice"),
+    ("TOPSIGNAL_BOT_WORKER_POLL_SECONDS", "nan", "TOPSIGNAL_BOT_WORKER_POLL_SECONDS"),
 ])
 def test_production_rejects_unsafe_configuration_before_network(monkeypatch, tmp_path, name, value, reason):
     from app.local_auth import provision
@@ -151,6 +154,7 @@ def test_production_rejects_unsafe_configuration_before_network(monkeypatch, tmp
         "CREDENTIALS_ENCRYPTION_KEY": base64.urlsafe_b64encode(b"0" * 32).decode(),
         "SUPABASE_URL": "https://example.invalid", "SUPABASE_JWT_AUDIENCE": "authenticated",
         "TOPSIGNAL_DB_SCHEMA_INIT": "skip", "ALLOW_QUERY_BEARER_TOKENS": "false",
+        "TOPSIGNAL_BOT_WORKER_LEASE_HEARTBEAT_SECONDS": "10",
         "ALLOW_LEGACY_PROJECTX_ENV_CREDENTIALS": "false", "ALLOW_INSECURE_LOCAL_CREDENTIALS_KEY": "false",
     }
     for key, item in configured.items():
@@ -165,7 +169,7 @@ def test_production_rejects_unsafe_configuration_before_network(monkeypatch, tmp
 def test_cloud_runtime_rejects_shared_provider_credentials(monkeypatch):
     monkeypatch.setenv("AUTH_REQUIRED", "true")
     monkeypatch.setenv("ALLOW_LEGACY_PROJECTX_ENV_CREDENTIALS", "true")
-    monkeypatch.setattr("app.main.resolve_database_host_mode", lambda: ("db.example.com", "cloud"))
+    monkeypatch.setattr("app.runtime_security.resolve_database_host_mode", lambda: ("db.example.com", "cloud"))
 
     with pytest.raises(RuntimeError, match="ALLOW_LEGACY_PROJECTX_ENV_CREDENTIALS=true"):
         _validate_runtime_security_configuration()

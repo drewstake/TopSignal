@@ -265,6 +265,27 @@ class ReleaseTests(unittest.TestCase):
                 target.dashboard.assert_not_called()
                 target.upload.assert_not_called()
 
+    def test_gate_validates_every_time_and_only_uses_legacy_code_for_old_previous(self):
+        previous, candidate = self.root / "old", self.root / "candidate"
+        old, security, access = Mock(), Mock(), Mock()
+        with patch.dict("sys.modules", {"app.main": old, "app.runtime_security": security,
+                                       "app.projectx_access": access}):
+            self.assertIs(host.gate_client_factory(previous, previous), old._projectx_client_for_user)
+            old._validate_runtime_security_configuration.assert_called_once_with()
+            self.assertIs(host.gate_client_factory(candidate, previous), access.projectx_client_for_user)
+            installed = previous / "backend/app/runtime_security.py"
+            installed.parent.mkdir(parents=True)
+            installed.touch()
+            self.assertIs(host.gate_client_factory(previous, previous), access.projectx_client_for_user)
+            self.assertEqual(security.validate_runtime_security_configuration.call_count, 2)
+            security.validate_runtime_security_configuration.side_effect = RuntimeError("unsafe")
+            for root in (candidate, previous):
+                with self.assertRaisesRegex(RuntimeError, "unsafe"):
+                    host.gate_client_factory(root, previous)
+            with patch.dict("sys.modules", {"app.runtime_security": None}), self.assertRaises(ImportError):
+                host.gate_client_factory(candidate, previous)
+            old._validate_runtime_security_configuration.assert_called_once_with()
+
     def test_recording_gate_rejects_loss_restart_missing_state_and_durability_regression(self):
         first = {"1": {"state": "recording", "capture_id": "same", "durable_events": 10, "dropped_events": 0}}
         host.check_recording(first, {"1": dict(first["1"], durable_events=20)})

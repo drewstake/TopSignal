@@ -26,8 +26,6 @@ from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import DataError, IntegrityError, OperationalError
 from sqlalchemy.orm import Session
-from sqlalchemy.engine import make_url
-from cryptography.fernet import Fernet
 from urllib.parse import urlsplit
 
 from .services.account_refresh_requests import AccountRefreshRequests
@@ -40,6 +38,7 @@ from .input_bounds import MAX_DATABASE_ID, MAX_QUERY_OFFSET, MIN_SUPPORTED_DATE,
 from .local_request_security import anonymous_request_error
 
 from .auth import (
+    _read_bool_env,
     AuthError,
     AuthUnavailable,
     auth_required,
@@ -50,7 +49,11 @@ from .auth import (
     get_authenticated_user_or_default,
     reset_authenticated_user,
 )
-from .database_security import validate_production_database_configuration
+from .runtime_security import (
+    runtime_is_local_only as _runtime_is_local_only,
+    validate_runtime_security_configuration as _validate_runtime_security_configuration,
+)
+from .projectx_access import projectx_client_for_user as _projectx_client_for_user
 from .db import (
     SessionLocal,
     engine,
@@ -58,7 +61,6 @@ from .db import (
     guard_against_local_database_url,
     init_db,
     log_runtime_connection_targets,
-    resolve_database_host_mode,
 )
 from .bot_worker import (
     BotWorkerRuntime,
@@ -184,7 +186,6 @@ from .services.projectx_accounts import (
 from .services.projectx_credentials import (
     delete_projectx_credentials,
     get_projectx_credentials,
-    ProjectXCredentialsEncryptionKeyMissing,
     ProjectXCredentialsUnavailable,
     upsert_projectx_credentials,
 )
@@ -4333,61 +4334,6 @@ def get_projectx_account_pnl_calendar(
         raise _to_http_exception(exc) from exc
 
 
-def _projectx_client_for_user(db: Session, *, user_id: str) -> ProjectXClient:
-    allow_legacy_env = _allow_legacy_projectx_env_credentials()
-    try:
-        credentials = get_projectx_credentials(db, user_id=user_id)
-    except OperationalError:
-        db.rollback()
-        if allow_legacy_env:
-            logger.warning(
-                "projectx_provider_credentials_table_missing_using_legacy_env",
-                extra={"reason_code": "provider_credentials_table_missing"},
-            )
-            return ProjectXClient.from_env()
-        raise HTTPException(status_code=500, detail="provider_credentials_table_missing")
-    except ProjectXCredentialsUnavailable as exc:
-        db.rollback()
-        # A row exists for this user, so an env fallback would hide a changed or
-        # missing encryption key and test a different credential than the app owns.
-        logger.warning(
-            "projectx_credentials_unavailable",
-            extra={
-                "reason_code": "projectx_credentials_unavailable",
-                "encryption_key_missing": isinstance(
-                    exc,
-                    ProjectXCredentialsEncryptionKeyMissing,
-                ),
-            },
-        )
-        raise HTTPException(status_code=500, detail="projectx_credentials_unavailable") from exc
-
-    if credentials is None:
-        if allow_legacy_env:
-            logger.info(
-                "projectx_legacy_env_credentials_used",
-                extra={"reason_code": "projectx_credentials_not_configured"},
-            )
-            return ProjectXClient.from_env()
-        raise HTTPException(status_code=400, detail="projectx_credentials_not_configured")
-
-    base_url = _first_nonempty_env(
-        "PROJECTX_API_BASE_URL",
-        "PROJECTX_BASE_URL",
-        "PROJECTX_GATEWAY_URL",
-        "TOPSTEP_API_BASE_URL",
-        "TOPSTEPX_API_BASE_URL",
-    )
-    if not base_url:
-        raise HTTPException(status_code=500, detail="projectx_api_base_url_not_configured")
-
-    return ProjectXClient(
-        base_url=base_url,
-        username=credentials.username,
-        api_key=credentials.api_key,
-    )
-
-
 def _projectx_client_for_user_without_open_transaction(
     db: Session,
     *,
@@ -4398,72 +4344,6 @@ def _projectx_client_for_user_without_open_transaction(
     client = _projectx_client_for_user(db, user_id=user_id)
     db.rollback()
     return client
-
-
-def _allow_legacy_projectx_env_credentials() -> bool:
-    # Shared provider credentials are a single-user development escape hatch,
-    # never an authenticated/cloud fallback. CORS is not a trust boundary and
-    # must not decide whether one user's brokerage credentials serve another.
-    return (_read_bool_env("ALLOW_LEGACY_PROJECTX_ENV_CREDENTIALS", False)
-            and not auth_required() and _runtime_is_local_only())
-
-
-def _runtime_is_local_only() -> bool:
-    _, database_mode = resolve_database_host_mode()
-    return database_mode == "local"
-
-
-def _validate_runtime_security_configuration() -> None:
-    from .research_storage import validate_configuration
-    validate_configuration()
-    from .execution_storage import validate_authority
-    validate_authority(engine)
-    from .local_auth import validate_configuration as validate_local_auth
-    validate_local_auth()
-    from .services.probabilistic_observation import enabled as observation_enabled, stop_policy
-    observation_enabled()  # Fail startup on incompatible observation/live settings.
-    stop_policy()  # An observation-only risk policy must never activate in another mode.
-    local_only = _runtime_is_local_only()
-    runtime_environment = str(os.getenv("TOPSIGNAL_ENV") or "").strip().lower()
-    if runtime_environment == "production" and not auth_required():
-        raise RuntimeError(
-            "AUTH_REQUIRED=true is required when TOPSIGNAL_ENV=production."
-        )
-    if runtime_environment == "production":
-        for name in (
-            "ALLOW_LEGACY_PROJECTX_ENV_CREDENTIALS",
-            "ALLOW_INSECURE_LOCAL_CREDENTIALS_KEY",
-            "ALLOW_QUERY_BEARER_TOKENS",
-        ):
-            if os.getenv(name, "false").strip().lower() not in {"false", "0", "no", "off"}:
-                raise RuntimeError(f"{name} must be explicitly disabled in production")
-        try:
-            database_url = make_url(os.environ.get("DATABASE_URL", ""))
-            if database_url.drivername != "postgresql+psycopg":
-                raise ValueError("unsupported database")
-        except Exception:
-            raise RuntimeError("Production requires a valid postgresql+psycopg DATABASE_URL") from None
-        validate_production_database_configuration()
-        try:
-            Fernet(os.environ.get("CREDENTIALS_ENCRYPTION_KEY", "").encode("ascii"))
-        except (ValueError, TypeError, UnicodeError):
-            raise RuntimeError("Production requires a valid CREDENTIALS_ENCRYPTION_KEY") from None
-        from .local_auth import enabled as local_auth_enabled
-        if not local_auth_enabled():
-            raise RuntimeError("Production requires TOPSIGNAL_LOCAL_AUTH_DB")
-        if os.getenv("TOPSIGNAL_DB_SCHEMA_INIT", "skip").strip().lower() != "skip":
-            raise RuntimeError("Production requires TOPSIGNAL_DB_SCHEMA_INIT=skip; use the migration runner")
-        # Strictly validate worker timing and gate syntax before any startup
-        # database work, even when the operator has not enabled the worker.
-        BotWorkerSettings.from_env()
-    if not auth_required() and not local_only:
-        raise RuntimeError(
-            "AUTH_REQUIRED=false is allowed only with a local database."
-        )
-    if _read_bool_env("ALLOW_LEGACY_PROJECTX_ENV_CREDENTIALS", False) and not local_only:
-        raise RuntimeError(
-            "ALLOW_LEGACY_PROJECTX_ENV_CREDENTIALS=true is allowed only in a fully local runtime."
-        )
 
 
 def _resolve_amount_cents(amount_cents: int | None) -> int:
@@ -4830,14 +4710,6 @@ def _to_expense_integrity_http_exception(exc: IntegrityError) -> HTTPException:
 
 def _to_payout_integrity_http_exception(exc: IntegrityError) -> HTTPException:
     return HTTPException(status_code=400, detail="invalid_payout_payload")
-
-
-def _first_nonempty_env(*names: str) -> str | None:
-    for name in names:
-        value = os.getenv(name)
-        if value and value.strip():
-            return value.strip()
-    return None
 
 
 def _validate_account_id(account_id: int) -> None:
@@ -5312,18 +5184,6 @@ def _read_int_env(name: str, default: int) -> int:
     except ValueError:
         return default
     return value if value > 0 else default
-
-
-def _read_bool_env(name: str, default: bool) -> bool:
-    raw = os.getenv(name)
-    if raw is None:
-        return default
-    normalized = raw.strip().lower()
-    if normalized in {"1", "true", "yes", "y", "on"}:
-        return True
-    if normalized in {"0", "false", "no", "n", "off"}:
-        return False
-    return default
 
 
 def _start_streaming_runtime_if_enabled() -> None:

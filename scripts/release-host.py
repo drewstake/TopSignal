@@ -321,20 +321,43 @@ def open_research_windows(db, BotOrderAttempt, now: datetime) -> list[dict]:
     return windows
 
 
-def gate(stage: Path, config: dict, root: Path, record: bool, require_flat: bool,
-         allow_restart_disarm: bool = False, preview: bool = False, approved_commit: str | None = None,
-         recover_market_session: bool = False) -> dict:
-    # Application imports happen only inside the host gate, never at tool import time.
+def load_release_environment(root: Path) -> None:
     sys.path.insert(0, str(root / "backend"))
     from dotenv import load_dotenv
     load_dotenv(root / "backend/.env", override=True)
     os.environ["TOPSIGNAL_DB_SCHEMA_INIT"] = "skip"
     os.environ["TOPSIGNAL_ENV"] = "production"
+
+
+def check_application(root: Path) -> None:
+    # Import every candidate route before STOP. Importing does not run the ASGI
+    # lifespan, take the worker lease or bind a socket.
+    load_release_environment(root)
+    from app.main import _validate_runtime_security_configuration
+    _validate_runtime_security_configuration()
+
+
+def gate_client_factory(root: Path, previous: Path):
+    # A pre-upgrade serving release still owns its own preflight and rollback.
+    # Never fall back on a missing candidate module or a failed validation.
+    if root == previous and not (root / "backend/app/runtime_security.py").is_file():
+        from app.main import _projectx_client_for_user, _validate_runtime_security_configuration
+        _validate_runtime_security_configuration()
+        return _projectx_client_for_user
+    from app.runtime_security import validate_runtime_security_configuration
+    from app.projectx_access import projectx_client_for_user
+    validate_runtime_security_configuration()
+    return projectx_client_for_user
+
+
+def gate(stage: Path, config: dict, root: Path, record: bool, require_flat: bool,
+         allow_restart_disarm: bool = False, preview: bool = False, approved_commit: str | None = None,
+         recover_market_session: bool = False) -> dict:
+    load_release_environment(root)
     from sqlalchemy import text
     from app.db import SessionLocal
     from app.models import BotConfig, BotRun, BotOrderAttempt
-    from app.main import _projectx_client_for_user, _validate_runtime_security_configuration
-    _validate_runtime_security_configuration()
+    client_for_user = gate_client_factory(root, Path(config["previous_release"]).resolve())
     ids = {int(n) for n in config["bot_config_ids"]}
     if not ids:
         raise ValueError("Explicit bot_config_ids are required")
@@ -356,7 +379,7 @@ def gate(stage: Path, config: dict, root: Path, record: bool, require_flat: bool
                                  "stop_reason": run.stop_reason} if run else None
             key = (str(row.user_id), int(row.account_id))
             if key not in clients:
-                clients[key] = _projectx_client_for_user(db, user_id=str(row.user_id))
+                clients[key] = client_for_user(db, user_id=str(row.user_id))
         unresolved = db.query(BotOrderAttempt).filter(BotOrderAttempt.bot_config_id.in_(ids),
                            BotOrderAttempt.status.in_(["pending", "submission_unknown"])).count()
         database_bytes = db.execute(text("select pg_database_size(current_database())")).scalar()
@@ -684,7 +707,7 @@ def migration_check(root: Path) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["prepare", "verify", "gate", "window", "health", "recording",
+    parser.add_argument("command", choices=["prepare", "verify", "check-app", "gate", "window", "health", "recording",
                                            "verify-recording", "recover-market", "migration-check"])
     parser.add_argument("--stage", required=True, type=Path)
     parser.add_argument("--previous", action="store_true")
@@ -707,6 +730,8 @@ def main() -> None:
         prepare(stage, config, candidate, previous)
     elif args.command == "verify":
         verify(stage, candidate, previous)
+    elif args.command == "check-app":
+        check_application(candidate)
     elif args.command == "window":
         if (stage / "broker-before.json").exists():
             raise ValueError("Prior switch crossed preflight; inspect activation.log before recovery")

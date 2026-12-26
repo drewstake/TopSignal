@@ -24,6 +24,25 @@ foreach ($target in @($PSScriptRoot, $PSCommandPath)) {
 }
 Assert-Equal (Test-PrivateEnvironmentFile 'main.py') $false
 
+# A busy port in either slot blocks shutdown completion. Recheck the OS table
+# after closing each disposable listener, including IPv6 where available.
+& {
+    $addresses = @([Net.IPAddress]::Loopback)
+    if ([Net.Sockets.Socket]::OSSupportsIPv6) { $addresses += [Net.IPAddress]::IPv6Loopback }
+    foreach ($address in $addresses) {
+        $listener = [Net.Sockets.TcpListener]::new($address, 0)
+        try {
+            $listener.Start()
+            $busy = $listener.LocalEndpoint.Port
+            foreach ($pair in @(@($busy, 0), @(0, $busy))) {
+                try { Assert-ReleasePortsFree $pair; throw 'Occupied port accepted' }
+                catch { if ($_.Exception.Message -ne 'Unexpected listeners remain') { throw } }
+            }
+        } finally { $listener.Stop() }
+        Assert-ReleasePortsFree @($busy)
+    }
+}
+
 # Exercise real SID descriptors, including an identity Windows cannot resolve.
 & {
     $service = 'S-1-5-19'

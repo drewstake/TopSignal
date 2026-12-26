@@ -416,7 +416,7 @@ try {
     Write-SupervisorLog "Validating production security configuration."
     $securityCheckArguments = @(
         "-c",
-        "from app.main import _validate_runtime_security_configuration; _validate_runtime_security_configuration()"
+        "from app.runtime_security import validate_runtime_security_configuration; validate_runtime_security_configuration()"
     )
     $securityCheckArgumentLine = ($securityCheckArguments | ForEach-Object { Quote-ProcessArgument $_ }) -join " "
     $securityCheckProcess = Start-Process `

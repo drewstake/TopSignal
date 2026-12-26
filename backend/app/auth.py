@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 import jwt
-from fastapi import Request
+from starlette.requests import Request
 from jwt import PyJWTError
 
 DEFAULT_USER_ID = "00000000-0000-0000-0000-000000000000"

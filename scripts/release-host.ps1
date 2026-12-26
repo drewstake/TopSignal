@@ -31,6 +31,18 @@ function Remove-OwnedStop([string]$Runtime, [string]$Marker) {
     Remove-Item -LiteralPath (Join-Path $Runtime 'STOP')
 }
 
+function Assert-ReleasePortsFree([int[]]$Ports = @(8000, 4173)) {
+    # Take a fresh OS listener snapshot after the supervisor releases its lock.
+    # Include wildcard and non-loopback bindings on both IP families. Errors
+    # must reach the shutdown retry loop, never count as proof of a free port.
+    $network = [System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties()
+    $listeners = $network.GetActiveTcpListeners()
+    if ($null -eq $listeners) { throw 'Listener inventory unavailable' }
+    foreach ($endpoint in $listeners) {
+        if ($endpoint.Port -in $Ports) { throw 'Unexpected listeners remain' }
+    }
+}
+
 function Request-GracefulStop([string]$Runtime, [string]$Marker, [string]$TaskName) {
     $handle = [IO.File]::Open((Join-Path $Runtime 'STOP'), 'CreateNew', 'Write', 'None')
     try {
@@ -44,9 +56,7 @@ function Request-GracefulStop([string]$Runtime, [string]$Marker, [string]$TaskNa
         try {
             $lock = [IO.File]::Open((Join-Path $Runtime 'supervisor.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
             $lock.Dispose()
-            if (Get-NetTCPConnection -State Listen -LocalPort 8000,4173 -ErrorAction SilentlyContinue) {
-                throw 'Unexpected listeners remain'
-            }
+            Assert-ReleasePortsFree
             return
         } catch { Start-Sleep -Milliseconds 500 }
     } while ([DateTimeOffset]::UtcNow -lt $deadline)
@@ -283,6 +293,7 @@ function Assert-Sidecars {
 try {
     $watchRoot = Join-Path (Split-Path $runtime) 'tools\recovery-watch'
     Invoke-ReleaseSwitch -WatchRoot $watchRoot -Revision $config.git_commit -Preflight {
+        Invoke-ReleaseTool $python $tool 'check-app' $Stage
         Invoke-ReleaseTool $previousPython $tool 'gate' $Stage $preflightArgs
         Log 'Broker flat, runner configuration recorded; requesting graceful switch.'
     } -Stop {

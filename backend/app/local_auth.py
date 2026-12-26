@@ -6,7 +6,6 @@ permissions. Passwords, setup codes and bearer tokens are never written to logs.
 from __future__ import annotations
 
 import hashlib
-from contextlib import contextmanager
 import hmac
 import os
 from pathlib import Path
@@ -22,6 +21,7 @@ import jwt
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
+from .local_auth_store import connect, enabled, mode, validate_configuration
 from .local_request_security import anonymous_request_error
 
 KID = "topsignal-local-v1"
@@ -29,17 +29,6 @@ ISSUER = "urn:topsignal:local"
 AUDIENCE = "topsignal-local"
 SESSION_SECONDS = 12 * 60 * 60
 _HASH_SLOTS = BoundedSemaphore(2)
-
-
-def enabled() -> bool:
-    return bool(os.getenv("TOPSIGNAL_LOCAL_AUTH_DB", "").strip())
-
-
-def mode() -> str:
-    value = os.getenv("TOPSIGNAL_LOCAL_AUTH_MODE", "password").strip()
-    if value not in {"password", "trusted_device"}:
-        raise RuntimeError("Invalid TOPSIGNAL_LOCAL_AUTH_MODE")
-    return value
 
 
 def _local_origin(origin: str) -> bool:
@@ -51,34 +40,6 @@ def _local_origin(origin: str) -> bool:
                     and (parsed.hostname == "localhost" or ip_address(parsed.hostname).is_loopback))
     except ValueError:
         return False
-
-
-@contextmanager
-def connect():
-    path = Path(os.environ.get("TOPSIGNAL_LOCAL_AUTH_DB", ""))
-    if not enabled() or not path.is_absolute() or not path.is_file():
-        raise RuntimeError("Local authentication store unavailable")
-    db = sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=5)
-    db.row_factory = sqlite3.Row
-    try:
-        with db:
-            yield db
-    finally:
-        db.close()
-
-
-def validate_configuration() -> None:
-    if mode() == "trusted_device":
-        from .auth import auth_required
-        if not enabled() or not auth_required():
-            raise RuntimeError("Trusted-device access requires an owner store and AUTH_REQUIRED=true")
-    if not enabled():
-        return
-    with connect() as db:
-        owner = db.execute("SELECT * FROM owner WHERE id=1").fetchone()
-        if (owner is None or UUID(owner["user_id"]).int == 0
-                or len(owner["signing_key"]) < 32):
-            raise RuntimeError("Invalid local authentication owner")
 
 
 def provision(path: Path, user_id: str, email: str | None) -> str:
