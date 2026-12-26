@@ -404,6 +404,9 @@ try {
     # the virtual environment. Prevent imports from attempting __pycache__
     # writes into that immutable tree.
     $env:PYTHONDONTWRITEBYTECODE = "1"
+    # Use the release-owned prefix only. CPython rechecks source hashes on
+    # every import and -B keeps the explicitly hardened tree read-only.
+    $pythonOptions = @("-B", "--check-hash-based-pycs", "always", "-X", "pycache_prefix=$(Join-Path $resolvedRoot 'bc')")
     $env:TOPSIGNAL_ENV = "production"
     Write-RuntimeLoggingConfig
     Push-Location $resolvedRoot
@@ -414,7 +417,7 @@ try {
     # but doing it here turns an unsafe AUTH_REQUIRED=false deployment into one
     # clear supervisor failure instead of a child-process restart loop.
     Write-SupervisorLog "Validating production security configuration."
-    $securityCheckArguments = @(
+    $securityCheckArguments = $pythonOptions + @(
         "-c",
         "from app.runtime_security import validate_runtime_security_configuration; validate_runtime_security_configuration()"
     )
@@ -431,9 +434,10 @@ try {
     Wait-StartupCommand -Process $securityCheckProcess -Description "Production security configuration validation"
 
     Write-SupervisorLog "Applying checked migrations before backend startup."
+    $migrationArgumentLine = (($pythonOptions + @($migrationTool)) | ForEach-Object { Quote-ProcessArgument $_ }) -join " "
     $migrationProcess = Start-Process `
         -FilePath $resolvedPython `
-        -ArgumentList (Quote-ProcessArgument $migrationTool) `
+        -ArgumentList $migrationArgumentLine `
         -WorkingDirectory $resolvedRoot `
         -WindowStyle Hidden `
         -RedirectStandardOutput (Join-Path $logDir "migration.stdout.log") `
@@ -467,7 +471,7 @@ try {
         # even when a direct child exited before taskkill could traverse it.
         $killOnCloseJob = [TopSignalProcessJob]::CreateKillOnClose()
         Remove-Item -LiteralPath $shutdownPath -Force -ErrorAction SilentlyContinue
-        $backendArguments = @(
+        $backendArguments = $pythonOptions + @(
             $backendServer,
             "--app-dir", $backendDir,
             "--host", "127.0.0.1",

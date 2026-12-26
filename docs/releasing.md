@@ -187,6 +187,15 @@ diagnosis and separately reviewed transitions.
   copied file is still compared with a fresh source inventory. Copy failures or
   nested links reject the candidate. Shared environment junctions are not created
   or recursively hardened. Changed runtime dependencies get a fresh environment.
+- During private staging the candidate interpreter imports startup modules
+  offline, with dotenv disabled and an in-memory database URL. It compiles
+  verified application and dependency sources into a new `bc/` directory.
+  Windows paths too long for safe ACL handling use source imports. Each
+  generated file has a checked source hash and a separate SHA-256 digest of
+  the complete bytecode. The regular ACL and inventory checks include every
+  file in this prefix, including nested dependency paths, on both releases.
+  The integrity verifier runs independently of this cache. Candidate checks,
+  security validation, migrations and the API still run on every switch.
 - Staging and candidate directories are private before copying configuration.
   The existing installer validates the limited service identity and every
   candidate ACL. Runtime ACL validation remains unchanged. The running release

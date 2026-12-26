@@ -59,23 +59,34 @@ def retire_cloud_configuration(candidate: Path) -> None:
             path.write_text(text, encoding='utf-8')
 
 
+def _walk_failed(error):
+    raise error
+
+
 def inventory(root: Path, *, workers: int = 8) -> dict[str, str]:
     if not root.is_dir():
         raise ValueError(f"Release directory is missing: {root}")
     files_to_check = []
-    for directory, dirs, files in os.walk(root, followlinks=False):
-        dirs[:] = [d for d in dirs if d not in {".venv", "__pycache__"}]
+    for directory, dirs, files in os.walk(root, followlinks=False, onerror=_walk_failed):
+        # The dedicated prefix mirrors absolute paths, including nested .venv.
+        # Every byte in it belongs to the release, never to a disposable cache.
+        sealed = Path(directory).is_relative_to(root / "bc")
+        if not sealed:
+            dirs[:] = [d for d in dirs if d not in {".venv", "__pycache__"}]
         for name in dirs:
             path = Path(directory) / name
             if is_link(path):
                 raise ValueError(f"Linked release content: {path}")
         for name in files:
-            files_to_check.append(Path(directory) / name)
+            files_to_check.append((Path(directory) / name, sealed))
 
-    def inspect(path):
+    def inspect(item):
+        path, sealed = item
         if is_link(path):
             raise ValueError(f"Linked release content: {path}")
-        return None if path.suffix == ".pyc" else (path.relative_to(root).as_posix(), sha256(path))
+        if not sealed and path.suffix == ".pyc":
+            return None
+        return path.relative_to(root).as_posix(), sha256(path)
 
     # Every invocation still reads and hashes every file. Parallelize bounded
     # filesystem I/O, never reuse mtime/size or prior acceptance as a checksum.
@@ -106,6 +117,27 @@ def copy_environment(source: Path, destination: Path) -> None:
     # copied file against a fresh source inventory before issuing its receipt.
     with ThreadPoolExecutor(max_workers=8) as pool:
         list(pool.map(lambda pair: shutil.copy2(*pair), files))
+
+
+def precompile_startup(candidate: Path, python: str, files: dict, dependencies: dict) -> dict:
+    cache = candidate / "bc"
+    cache.mkdir()  # Never merge a supplied or previous cache into the sealed tree.
+    sources = {name.removeprefix("backend/"): digest for name, digest in files.items()
+               if name.startswith("backend/") and name.endswith(".py")}
+    sources.update({".venv/" + name: digest for name, digest in dependencies.items() if name.endswith(".py")})
+    env = {k: v for k, v in os.environ.items() if k.upper() in {
+        "PATH", "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "TEMP", "TMP", "COMSPEC", "PROGRAMFILES",
+        "APPDATA", "LOCALAPPDATA", "USERPROFILE"}}
+    env.update(DATABASE_URL="sqlite+pysqlite:///:memory:", PYTHON_DOTENV_DISABLED="1",
+               TOPSIGNAL_ENV="test", OPENBLAS_NUM_THREADS="1")
+    result = subprocess.run([python, "-I", "-B", "-X", f"pycache_prefix={cache}",
+                             str(candidate / "scripts/precompile-release.py")], cwd=candidate,
+                            input=json.dumps(sources), text=True, stdout=subprocess.PIPE,
+                            env=env, timeout=120, check=True)
+    generated = json.loads(result.stdout)
+    if not generated or any(not path.startswith("bc/") or not path.endswith(".pyc") for path in generated):
+        raise ValueError("Invalid startup bytecode inventory")
+    return generated
 
 
 def prepare(stage: Path, config: dict, candidate: Path, previous: Path) -> None:
@@ -194,6 +226,11 @@ def prepare(stage: Path, config: dict, candidate: Path, previous: Path) -> None:
            for name, digest in manifest[group].items()):
         raise ValueError("Installed files differ from verified bundle")
     mark("compare_installed_files")
+    generated = precompile_startup(candidate, python, candidate_files, dependencies)
+    candidate_files.update(generated)
+    if inventory(candidate) != candidate_files or inventory(target_venv) != dependencies:
+        raise ValueError("Installed files changed during precompilation")
+    mark("precompile_startup")
     write_json(stage / "preparation-seconds.json", timings)
     write_json(stage / "prepared.json", {"manifest_sha256": config["manifest_sha256"],
                "previous": str(previous), "candidate": str(candidate), "previous_files": baseline,
@@ -726,6 +763,10 @@ def main() -> None:
             or candidate.exists() and candidate.resolve() != candidate):
         raise ValueError("Release paths must be distinct and inside releases_root")
     root = previous if args.previous else candidate
+    # Only the candidate app checks following full verification use its cache.
+    # Keep the verifier, early window checks and previous release independent.
+    if args.command in {"check-app", "gate"} and not args.previous:
+        sys.pycache_prefix = str(candidate / "bc")
     if args.command == "prepare":
         prepare(stage, config, candidate, previous)
     elif args.command == "verify":

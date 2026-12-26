@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import tempfile
 import subprocess
+import sys
 import unittest
 from unittest.mock import Mock, patch
 import zipfile
@@ -684,19 +685,32 @@ class ReleaseTests(unittest.TestCase):
         (previous / "frontend/.env.production.local").write_text("VITE_DEMO_MODE=false\n")
         (previous / "backend/requirements.txt").write_text("fixture==1\n")
         (previous / "backend/.venv/Scripts/python.exe").write_bytes(b"fixture interpreter")
+        (previous / "backend/.venv/dependency.py").write_bytes(b"value = 42\n")
+        old_cache = previous / "bc/backend/.venv/old.pyc"
+        old_cache.parent.mkdir(parents=True)
+        old_cache.write_bytes(b"previous")
         (previous / "frontend/dist/index.html").write_text("previous UI")
         (previous / "frontend/dist/assets/previous.js").write_text("previous asset")
-        source = {"backend/requirements.txt": b"fixture==1\n", "backend/app.py": b"candidate",
+        source = {"backend/requirements.txt": b"fixture==1\n", "backend/app/__init__.py": b"",
+                  "backend/app/main.py": (b"import os, sys\nassert os.environ['PYTHON_DOTENV_DISABLED']=='1'\n"
+                                          b"sys.path.insert(0, os.path.abspath('backend/.venv'))\nimport dependency\n"),
+                  "backend/app/runtime_security.py": b"", "backend/app/projectx_access.py": b"",
+                  "backend/app/services/probabilistic_observation.py": b"", "backend/uvicorn.py": b"",
+                  "scripts/precompile-release.py": Path(__file__).with_name("precompile-release.py").read_bytes(),
                   "scripts/preserve-frontend-assets.py": Path(__file__).with_name("preserve-frontend-assets.py").read_bytes()}
         self.bundle_fixture(source)
         config = {"manifest_sha256": sha256(self.bundle / "manifest.json"), "git_commit": "a" * 40, "companion_files": {}}
         (self.bundle / "host.json").write_text(json.dumps(config))
         baseline = host.inventory(previous)
         commands = []
+        run = subprocess.run
         def command(args, **kwargs):
             commands.append(args)
             if args[0] == "icacls.exe":
                 self.assertFalse((candidate / "backend/.env").exists())
+            if args[-1].endswith("precompile-release.py"):
+                self.assertEqual(args[0], str(candidate / "backend/.venv/Scripts/python.exe"))
+                return run([sys.executable, *args[1:]], **kwargs)
             return subprocess.CompletedProcess(args, 0)
         with patch.object(host.subprocess, "run", side_effect=command), patch.object(host.subprocess, "check_output", return_value=str(candidate / "backend/.venv") + "\n"):
             host.prepare(self.bundle, config, candidate, previous)
@@ -706,10 +720,41 @@ class ReleaseTests(unittest.TestCase):
         self.assertTrue((candidate / "frontend/dist/assets/previous.js").is_file())
         self.assertFalse((candidate / "backend/.venv").is_symlink())
         self.assertEqual(commands[0][0], "icacls.exe")
-        self.assertEqual(commands[-1][-3:], ["-m", "pip", "check"])
+        self.assertEqual(commands[-2][-3:], ["-m", "pip", "check"])
+        self.assertEqual(commands[-1][1:4], ["-I", "-B", "-X"])
         host.verify(self.bundle, candidate, previous)
         # Idempotent only after preparation completed and all hashes still match.
         host.prepare(self.bundle, config, candidate, previous)
+        receipt = json.loads((self.bundle / "prepared.json").read_text())
+        cache = next((candidate / "bc").rglob("dependency.*.pyc"))
+        data = cache.read_bytes()
+        self.assertEqual(data[:8], importlib.util.MAGIC_NUMBER + (3).to_bytes(4, "little"))
+        self.assertEqual(data[8:16], importlib.util.source_hash(b"value = 42\n"))
+        self.assertEqual(receipt["candidate_files"][cache.relative_to(candidate).as_posix()], sha256(cache))
+        self.assertTrue(list((candidate / "bc").rglob("main.*.pyc")))
+        # Preserve the CPython header and size. Only whole-file verification
+        # detects modified executable bytes with a matching source hash.
+        cache.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+        with self.assertRaisesRegex(ValueError, "inventory changed"):
+            host.verify(self.bundle, candidate, previous)
+        cache.unlink()
+        with self.assertRaisesRegex(ValueError, "inventory changed"):
+            host.verify(self.bundle, candidate, previous)
+        cache.write_bytes(data)
+        extra = cache.parent / "__pycache__/untracked.pyc"
+        extra.parent.mkdir()
+        extra.write_bytes(data)
+        with self.assertRaisesRegex(ValueError, "inventory changed"):
+            host.verify(self.bundle, candidate, previous)
+        extra.unlink()
+        old_cache.write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "inventory changed"):
+            host.verify(self.bundle, candidate, previous)
+        old_cache.write_bytes(b"previous")
+        with patch.object(host, "is_link", side_effect=lambda path: path == cache.parent):
+            with self.assertRaisesRegex(ValueError, "Linked release"):
+                host.verify(self.bundle, candidate, previous)
+        host.verify(self.bundle, candidate, previous)
         (candidate / "backend/.venv/Scripts/python.exe").write_bytes(b"tampered interpreter")
         with self.assertRaisesRegex(ValueError, "dependency files"):
             host.verify(self.bundle, candidate, previous)

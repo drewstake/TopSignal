@@ -84,6 +84,17 @@ test("full switch checks candidate imports before stopping and rechecks broker a
   }
 });
 
+test("production startup uses checked read-only bytecode for security, migrations and the API", () => {
+  const supervisor = read("scripts/run-production.ps1");
+  const host = read("scripts/release-host.ps1");
+  assert.match(supervisor, /\$pythonOptions = @\("-B", "--check-hash-based-pycs", "always", "-X", "pycache_prefix=\$\(Join-Path \$resolvedRoot 'bc'\)"/);
+  assert.match(supervisor, /\$securityCheckArguments = \$pythonOptions \+/);
+  assert.match(supervisor, /\$migrationArgumentLine = \(\(\$pythonOptions \+ @\(\$migrationTool\)/);
+  assert.match(supervisor, /-ArgumentList \$migrationArgumentLine/);
+  assert.match(supervisor, /\$backendArguments = \$pythonOptions \+/);
+  assert.match(host, /& \$Python -B --check-hash-based-pycs always \$Tool \$Command/);
+});
+
 test("production frontend server is loopback-only and supplies control-plane headers", () => {
   const server = read("scripts/serve-production-frontend.py");
   const builder = read("scripts/build-production-frontend.ps1");

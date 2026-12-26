@@ -106,7 +106,7 @@ function Set-ReleaseAcl([string]$Release, [string]$ServiceSid) {
 
 function Invoke-ReleaseTool([string]$Python, [string]$Tool, [string]$Command, [string]$StagePath, [string[]]$Extra = @()) {
     Invoke-TimedReleaseStep $Command {
-        & $Python -B $Tool $Command --stage $StagePath @Extra
+        & $Python -B --check-hash-based-pycs always $Tool $Command --stage $StagePath @Extra
         if ($LASTEXITCODE -ne 0) { throw "Release $Command check failed ($LASTEXITCODE)" }
     }
 }
