@@ -83,6 +83,64 @@ BOOK = [(0, 'connect', {}), (0.1, *depth('bid', 100.0, 5)), (0.1, *depth('bid', 
         (0.1, *depth('ask', 100.25, 3)), (0.1, *depth('ask', 100.5, 9))]
 
 
+@pytest.mark.parametrize("receipt,lag", [(119.95, 100), (119.95, -100), (120, 0), (122.25, 2300)])
+def test_profile_handoff_uses_live_print_time_at_successive_cuts(tmp_path, monkeypatch, receipt, lag):
+    from decimal import Decimal
+    from app.services import session_references as refs
+    from app.services.projectx_market_trades import MarketTradePublisher, MarketTradeQueue
+
+    monkeypatch.setenv("TOPSIGNAL_DATABENTO_CACHE_DIR", str(tmp_path))
+    queue, publisher = MarketTradeQueue(), MarketTradePublisher()
+    events = [(s-10, kind, payload) for s, kind, payload in BOOK]
+    events += [(s+.15, *depth('bid', 100, 6+s%2)) for s in range(-10, 185)]
+    for received, delay, price, size in [(90, 100, 100, 2), (receipt, lag, 101, 5)]:
+        provider = at(received)-timedelta(milliseconds=delay)
+        payload = dict(timestamp=provider.isoformat(), type=0, price=price, volume=size)
+        events.append((received, 'trade', payload))
+        publisher.publish([queue], CONTRACT, payload, Decimal(price), provider, lambda: at(received))
+    write(tmp_path, sorted(events, key=lambda e: e[0]), owner=refs.scope_hash("test"))
+    derive(tmp_path)
+    prints = [queue.get_nowait()["data"] for _ in range(2)]
+    for seconds in (120, 180):
+        monkeypatch.setattr(refs, "time", lambda: at(seconds+5).timestamp())
+        history = refs.references("test", CONTRACT, 931)
+        assert history["cut"] == BASE_MS+seconds*1000
+        tail = [p for p in prints if heatmap.iso_ms(p["timestamp"]) >= history["cut"]]
+        volume = sum(p["volume"] for p in tail)
+        assert sum(v for _, v in history["day"])+volume == 7
+        assert history["volume"]+volume == 7
+        assert history["weighted"]+sum(p["volume"]*p["price"] for p in tail) == 705
+        assert history["partial"] == [True, False, False]
+
+
+def test_profile_uncertainty_stays_in_the_affected_minute_without_retiming_heatmap(tmp_path, monkeypatch):
+    from app.services import session_references as refs
+
+    monkeypatch.setenv("TOPSIGNAL_DATABENTO_CACHE_DIR", str(tmp_path))
+    events = [(s-10, kind, payload) for s, kind, payload in BOOK]
+    events += [(s+.15, *depth('bid', 100, 6+s%2)) for s in range(-10, 125)]
+    events += [(10, 'trade', dict(price=100, volume=7, timestamp='bad')),
+               (20, 'trade', dict(price=100, volume=11, lag_ms=-6000)),
+               (30, 'trade', dict(price=100, volume=1.5)),
+               (64, 'trade', dict(price=101, volume=5, lag_ms=4100)),
+               (90, 'trade', dict(price=102, volume=2))]
+    owner = refs.scope_hash("test")
+    write(tmp_path, sorted(events, key=lambda e: e[0]), owner=owner)
+    derive(tmp_path)
+    monkeypatch.setattr(refs, "time", lambda: at(122.999).timestamp())
+    assert refs.references("test", CONTRACT, 931)["cut"] == BASE_MS+60_000
+    monkeypatch.setattr(refs, "time", lambda: at(123).timestamp())
+    result = refs.references("test", CONTRACT, 931)
+    assert result["cut"] == BASE_MS+120_000
+    assert result["day"] == [(101, 5), (102, 2)]
+    assert result["volume"] == 2 and result["weighted"] == 204
+    assert result["partial"] == [True, True, False]
+    assert refs.references("test", CONTRACT, 930)["partial"][2]
+    # The heatmap still uses its original receipt fallback for the late print.
+    heat = read(tmp_path, 60, 120, owner=owner, tier=2)
+    assert column(heat, "trades", "volume", "f") == [5, 2]
+
+
 def test_frames_match_live_sampler_semantics_and_never_fill_silence(tmp_path):
     # Provider trade times 1.26/1.35/1.37 s share one 250 ms group per price and side.
     write(tmp_path, BOOK + [(1.2, *depth('bid', 100.0, 6)), (1.36, 'trade', dict(type=0, price=100.25, volume=2)),

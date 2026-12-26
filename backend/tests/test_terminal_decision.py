@@ -58,14 +58,20 @@ def test_only_completed_minutes_before_handoff_and_no_cross_capture_overlap(monk
     regular = start+930*60000
     path = heat.owner_dir(refs.heatmap_cache_root(), refs.scope_hash(OWNER))/"sessions"/(heat.session_key(start)+".sqlite3")
     path.parent.mkdir(parents=True)
-    groups = {(at//250,px,1):[at,vol,1] for at,px,vol in [
+    groups = {(at//60000,px):vol for at,px,vol in [
         (regular-1,400,3), (regular,404,5), (regular+60000,408,8), (regular+120000,412,99)]}
     with sqlite3.connect(path) as db:
         db.executescript(heat.SESSION_SCHEMA)
         db.execute("INSERT INTO meta VALUES('derived_version',?)",(heat.DERIVED_VERSION,))
         db.execute("INSERT INTO chunks VALUES(1,'s',?,0,'c',1,?,?,?,?)",
-                   (CONTRACT,start,regular+122001,json.dumps([[start+1,start+5,"gap"]]),"[]"))
-        db.execute("INSERT INTO tier_data VALUES(1,'trades2',?)",(heat.encode_trades(groups,2),))
+                   (CONTRACT,start,regular+120000+heat.PROFILE_SETTLE_MS+heat.FRAME_MS,
+                    json.dumps([[start+1,start+5,"gap"]]),"[]"))
+        db.execute("INSERT INTO tier_data VALUES(1,'trades2',?)",
+                   (heat.encode_trades({(regular//250,404,1):[regular,99,1]},2),))
+    legacy = refs.references(OWNER,CONTRACT,931)
+    assert legacy["cut"] == start and not legacy["day"] and not legacy["volume"]
+    with sqlite3.connect(path) as db:
+        db.execute("INSERT INTO tier_data VALUES(1,?,?)",(heat.PROFILE_KIND,heat.encode_profile(groups,[])))
     result = refs.references(OWNER,CONTRACT,931)
     assert result["cut"] == regular+120000
     assert result["overnight"] == [(100,3)] and result["day"] == [(101,5),(102,8)]

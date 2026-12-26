@@ -1,4 +1,4 @@
-"""Price profiles from untruncated, sealed, minute-aligned heatmap trade groups."""
+"""Price profiles from sealed provider-time minutes and a disjoint live tail."""
 from collections import Counter
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
@@ -43,9 +43,12 @@ def _load(path, contract, result, now):
             raise ValueError("Chunk budget")
         if not rows:
             return result
-        # Leave the last two receipt seconds to settle. Every historical group
-        # belongs to a whole minute strictly before the live handoff.
-        cut = min(now, max(r[3] for r in rows)-heat.TRADE_TIME_TOLERANCE_MS,
+        # Do not retire a live minute until the recorder has also sealed the
+        # late-receipt allowance. A still later print marks its minute partial.
+        # Chunk end includes the final 500 ms frame, even when only its
+        # leading edge is covered by receipts.
+        sealed = max(r[3] for r in rows) - heat.FRAME_MS
+        cut = min(min(now, sealed)-heat.PROFILE_SETTLE_MS,
                   heat.session_close_ms(start)) // MINUTE * MINUTE
         if cut <= start:
             return result
@@ -69,15 +72,19 @@ def _load(path, contract, result, now):
             gaps.extend((a,b+1) for a,b,*_ in json.loads(holes))
             if json.loads(notes):
                 gaps.append((lo,hi+1))
-            blob = db.execute("SELECT data FROM tier_data WHERE chunk_id=? AND kind='trades2'", (chunk,)).fetchone()
+            blob = db.execute("SELECT data FROM tier_data WHERE chunk_id=? AND kind=?",
+                              (chunk, heat.PROFILE_KIND)).fetchone()
             if not blob:
-                raise ValueError("Missing trade group")
+                # Older heatmaps can silently mix receipt and provider clocks.
+                # Retain the tape from session start instead of joining them.
+                return result
             budget -= len(blob[0])
             if budget < 0:
                 raise ValueError("Profile budget")
             meta, columns = heat.unpack(blob[0])
-            if meta["tier"] != 2:
-                raise ValueError("Wrong trade tier")
+            if meta.get("kind") != heat.PROFILE_KIND:
+                raise ValueError("Wrong profile clock")
+            gaps.extend((bucket*MINUTE, (bucket+1)*MINUTE) for bucket in columns["uncertain"])
             for bucket, price, volume in zip(columns["bucket"], columns["tick"], columns["volume"], strict=True):
                 at = bucket*MINUTE
                 if not start <= at < cut:

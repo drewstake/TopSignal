@@ -58,6 +58,11 @@ LEVEL_LIMIT = 80
 FRESH_MS = 2_000
 FUTURE_MS = 1_000
 TRADE_TIME_TOLERANCE_MS = 2_000
+# Terminal joins minute profiles to the provider-clock tape. Keep the
+# heatmap's separate receipt-time fallback out of those aggregates.
+PROFILE_KIND = 'provider-minute-v1'
+PROFILE_SETTLE_MS = 3_000
+PROFILE_FUTURE_MS = 5_000  # TradeTape.add
 PRE_ROLL_MS = 5 * 60_000
 MAX_SILENCE_SLOTS = 8 * 24 * 3600 * 1000 // FRAME_MS
 MAX_RANGE_MS = (10 * 60_000, 3 * 3600_000, 26 * 3600_000)
@@ -233,7 +238,7 @@ class ChunkSink:
         part = self.parts.get(key)
         if part is None:
             part = self.parts[key] = dict(contract=contract, session_start=start, frames=[], gaps=[], trades={},
-                                          first=at_ms, last=at_ms, notes=[])
+                                          profile={}, uncertain=set(), first=at_ms, last=at_ms, notes=[])
         part['first'] = min(part['first'], at_ms)
         part['last'] = max(part['last'], at_ms)
         return part
@@ -272,6 +277,26 @@ class ChunkSink:
             group[0] = min(group[0], at_ms)
             group[1] += volume
             group[2] += 1
+
+    def profile_trade(self, contract, received, provider, tick, volume):
+        # Attach to the receipt chunk without extending its coverage into
+        # the future. The bucket itself always belongs to provider time.
+        part = self._part(contract, received)
+        if part is None:
+            return
+        minute = TRADE_GROUP_MS[2]
+        start, close = self._session(received)
+        if provider is None or not start <= provider < close or provider > received + PROFILE_FUTURE_MS:
+            part['uncertain'].add(received // minute)
+            return
+        bucket = provider // minute
+        if tick is None or not float(volume).is_integer():
+            part['uncertain'].add(bucket)
+            return
+        if received - provider > PROFILE_SETTLE_MS:
+            part['uncertain'].add(bucket)
+        key = (bucket, tick)
+        part['profile'][key] = part['profile'].get(key, 0) + int(volume)
 
     def note(self, contract, at_ms, kind):
         part = self._part(contract, at_ms) if contract else None
@@ -447,20 +472,22 @@ class HeatmapEngine:
             self.book.apply(payload)
         elif kind == 'trade' and sink is not None:
             price, volume = payload.get('price'), payload.get('volume')
+            try:
+                provider = iso_ms(event.get('provider_at'))
+            except (TypeError, ValueError, OverflowError, OSError):
+                provider = None
+            tick = None
             if (all(type(v) in (int, float) and not isinstance(v, bool) and math.isfinite(v) and v > 0 for v in (price, volume))
                     and volume <= MAX_TRADE_VOLUME):
                 tick = self._tick(Decimal(str(price)))
                 if tick is not None:
                     at = received
-                    try:
-                        provider = iso_ms(event['provider_at'])
-                        if 0 <= received - provider <= TRADE_TIME_TOLERANCE_MS:
-                            at = provider
-                    except (TypeError, ValueError):
-                        pass
+                    if provider is not None and 0 <= received - provider <= TRADE_TIME_TOLERANCE_MS:
+                        at = provider
                     typ = payload.get('type')
                     side = 1 if typ == 0 and type(typ) is int else 2 if typ == 1 and type(typ) is int else 0
                     sink.trade(contract, at, tick, side, float(volume))
+            sink.profile_trade(contract, received, provider, tick, volume)
         self.last_received = received if self.last_received is None else max(self.last_received, received)
         if type(mono) is int:
             self.last_mono = mono
@@ -528,6 +555,14 @@ def encode_buckets(buckets, tier) -> bytes:
             sides.append(side)
     return pack(dict(time=times, valid=valid, count=count, best_bid=best_bid, best_ask=best_ask, last=last,
                      tick=ticks, sum=sums, seen=counts, side=sides), dict(tier=tier))
+
+
+def encode_profile(groups, uncertain) -> bytes:
+    # One count per provider minute and tick, independent of reported side.
+    return pack(dict(bucket=array('q', (bucket for bucket, _ in groups)),
+                     tick=array('i', (tick for _, tick in groups)),
+                     volume=array('q', groups.values()),
+                     uncertain=array('q', sorted(uncertain))), dict(kind=PROFILE_KIND))
 
 
 def encode_trades(groups, tier) -> bytes:
@@ -1022,6 +1057,7 @@ class Deriver:
                     blobs.append((f'depth{tier}', encode_buckets(_aggregate(frames, TIER_MS[tier]), tier)))
                 for tier in (0, 1, 2):
                     blobs.append((f'trades{tier}', encode_trades(part['trades'], tier)))
+                blobs.append((PROFILE_KIND, encode_profile(part['profile'], part['uncertain'])))
                 connection.executemany('INSERT INTO tier_data VALUES (?,?,?)', [(chunk, kind, blob) for kind, blob in blobs])
         except sqlite3.OperationalError as exc:
             if 'full' in str(exc).lower():

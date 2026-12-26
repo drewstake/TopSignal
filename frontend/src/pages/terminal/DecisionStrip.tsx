@@ -135,7 +135,7 @@ function SessionWindow({desk,now,alert,change}:{desk:Desk; now:number; alert?:Al
     </label>
     <p className="tm-ref-note">{refs.cut > (history?.start ?? Infinity)
       ? "Recorded groups before "+etClock.format(refs.cut)+" ET · tape from that minute" : "Retained tape only"}
-      . Overnight ends at 09:30 ET. Regular hours end by 16:00 ET. Recorded groups can use receipt time. Exchange totals are unverified.</p>
+      . Trades use provider time. Overnight ends at 09:30 ET. Regular hours end by 16:00 ET. Exchange totals are unverified.</p>
     <h3>Level alert</h3>
     <form onSubmit={e => {
       e.preventDefault();

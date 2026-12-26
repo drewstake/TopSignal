@@ -54,10 +54,15 @@ are listed separately. Missing calendar coverage says nothing about risk.
 Open **Profiles & alerts** on a single chart. Overnight starts at 18:00 ET.
 Regular hours run from 09:30 through the earlier of 16:00 and a scheduled
 futures close. Choose a minute in the session for anchored VWAP. The MNQ
-heatmap store supplies untruncated minute groups on the exact delivery.
-Its groups can use receipt time when provider time is unverified. The
-cutoff is a whole minute after allowing two seconds for late receipts.
-History ends strictly before the cutoff. The retained tape starts there.
+heatmap store supplies untruncated provider-time minutes on the exact
+delivery. Each new sealed chunk carries a separate `provider-minute-v1`
+aggregate. The heatmap's own receipt-time fallback stays separate.
+History ends strictly before a whole-minute cutoff. The retained tape
+starts at that instant. History advances after three more seconds of
+sealed receipts. A later same-session print is counted in its original
+minute and marks it partial. Unusable timestamps and invalid prints
+leave gaps. A session with older, unverified groups uses retained tape
+alone. No historical files need to be rebuilt.
 Gaps, evictions and missing starts remain partial. MES has retained tape
 only until independent coverage exists. No synthetic profile is made from
 OHLC bars. The local crossing alert watches one fixed price, including
