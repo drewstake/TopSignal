@@ -7,8 +7,9 @@ import logging
 from collections import deque
 from queue import Empty, Full, Queue
 import threading
-from time import monotonic
+from time import monotonic, sleep
 
+from ..shutdown import start_stop, timing
 from . import trade_progress_store as store
 from .trade_progress import ProgressEngine
 from .projectx_hubs import ProjectXHubRunner
@@ -187,6 +188,7 @@ class AccountRecorder:
         self.committer = committer
         self.queue = LifecycleQueue()
         self.quiescing = threading.Event()
+        self.shutdown_slot = None
         self.overflow = threading.Event()
         self.refresh = threading.Event()
         self.metrics_lock = threading.Lock()
@@ -245,17 +247,27 @@ class AccountRecorder:
         self.runtime.start()
         self.snapshot_thread.start()
 
-    def stop(self):
+    def request_stop(self):
         self.quiescing.set()
         self.refresh.set()
+
+    def stop(self):
+        self.request_stop()
+        began = monotonic()
         stopped = self.runtime.stop()
+        timing("progress_user_socket", began, complete=stopped, worker_id=self.shutdown_slot)
+        began = monotonic()
         self.snapshot_thread.join(timeout=20)
+        timing("progress_snapshot_join", began, complete=not self.snapshot_thread.is_alive(),
+               worker_id=self.shutdown_slot)
         if not stopped or self.snapshot_thread.is_alive():
             return False
         # Keep the writer alive until the last user callback and in-flight
         # reconciliation have been admitted. The manager still owns the lock.
+        began = monotonic()
         self.stop_event.set()
         self.thread.join(timeout=5)
+        timing("progress_writer", began, complete=not self.thread.is_alive(), worker_id=self.shutdown_slot)
         return stopped and not self.thread.is_alive() and not self.snapshot_thread.is_alive()
 
     def reconcile(self):
@@ -264,6 +276,7 @@ class AccountRecorder:
             if self.quiescing.is_set():
                 return
             started = store.now()
+            began = monotonic()
             try:
                 rows = self.client_factory().search_open_positions(account_id=self.account)
                 with self.metrics_lock:
@@ -275,6 +288,11 @@ class AccountRecorder:
                     self.metrics['snapshot_failures'] += 1
                 self.submit("gap", "position_snapshot_failed")
                 logger.warning("trade_progress_snapshot_failed error_type=%s", type(exc).__name__)
+                if self.quiescing.is_set():
+                    timing("progress_snapshot_read", began, error=exc, worker_id=self.shutdown_slot)
+            else:
+                if self.quiescing.is_set():
+                    timing("progress_snapshot_read", began, worker_id=self.shutdown_slot)
             self.refresh.wait(15)
 
     def flush(self, engine, **kwargs):
@@ -416,12 +434,16 @@ class AccountRecorder:
                         return
                 self.stop_event.wait(2)
         if engine is not None:
+            began = monotonic()
             try:
                 _read_with_retry(self.stop_event, store.verify_destination)
                 engine.gap("recorder_stopped", store.now())
                 self.flush(engine, error="recorder_stopped")
             except Exception as exc:
+                timing("progress_final_flush", began, error=exc, worker_id=self.shutdown_slot)
                 logger.error("trade_progress_final_flush_failed error_type=%s", type(exc).__name__)
+            else:
+                timing("progress_final_flush", began, worker_id=self.shutdown_slot)
 
 
 class SharedRecorderMarket:
@@ -539,6 +561,8 @@ class TradeProgressRecorder:
             while not self.stop_event.is_set():
                 wanted = set()
                 for owner, account in _read_with_retry(self.stop_event, store.scopes):
+                    if self.stop_event.is_set():
+                        return
                     with self.session_factory() as db:
                         valid = db.query(Account.id).filter(Account.user_id==owner, Account.external_id==str(account),
                             Account.provider=="projectx", Account.trade_data_source=="projectx").first()
@@ -559,6 +583,8 @@ class TradeProgressRecorder:
                         from .trade_capture import pending_plans
                         self.workers[owner,account].planned_contracts = frozenset(
                             plan['contract'] for plan in _read_with_retry(self.stop_event, pending_plans, owner, account))
+                if self.stop_event.is_set():
+                    return
                 for key in list(self.workers):
                     if key not in wanted and self.workers[key].stop():
                         self.markets[key[0]].remove(self.workers[key])
@@ -571,14 +597,50 @@ class TradeProgressRecorder:
                         del self.markets[owner]
                 self.stop_event.wait(5)
         finally:
-            # Retain the cross-process lock until all callbacks are reaped.
-            for worker in self.workers.values():
-                while not worker.stop():
-                    self.stop_event.wait(1)
-            self.workers.clear()
-            for market in self.markets.values():
-                while not market.runtime.stop():
-                    self.stop_event.wait(1)
-            self.markets.clear()
-            while not committer.stop():
-                self.stop_event.wait(1)
+            self._drain_recorders(committer)
+
+    def _drain_recorders(self, committer):
+        # Fence every refresh before a disconnect callback can request a new
+        # read. Existing reads and lifecycle events still go to live writers.
+        workers = list(self.workers.values())
+        for slot, worker in enumerate(workers, 1):
+            worker.shutdown_slot = slot
+            worker.request_stop()
+        for worker in workers:
+            worker.runtime.request_stop()
+        for market in self.markets.values():
+            market.runtime.request_stop()
+
+        # The shared connection can fan out a final disconnect to every writer.
+        # Reap it first, while every account still accepts lifecycle events.
+        self._reap("progress_market", [(slot, market.runtime.stop)
+                                      for slot, market in enumerate(self.markets.values(), 1)])
+        self._reap("progress_account", [(w.shutdown_slot, w.stop) for w in workers])
+        self.workers.clear()
+        self.markets.clear()
+        self._reap("progress_committer", [(None, committer.stop)])
+
+    @staticmethod
+    def _reap(stage, pending):
+        # Bounded daemon joiners, never concurrent attempts on the same handle.
+        # A timeout or error retains the manager lock and WAL anchor for retry.
+        while pending:
+            retry = []
+            for offset in range(0, len(pending), 8):
+                jobs = []
+                for slot, stop in pending[offset:offset+8]:
+                    try:
+                        jobs.append((slot, stop, start_stop(stage, stop, worker_id=slot)))
+                    except RuntimeError:
+                        # No joiner available. Retain ownership and try again.
+                        retry.append((slot, stop))
+                for slot, stop, job in jobs:
+                    try:
+                        if job.result():
+                            continue
+                    except Exception as exc:
+                        logger.error("trade_progress_stop_failed error_type=%s", type(exc).__name__)
+                    retry.append((slot, stop))
+            pending = retry
+            if pending:
+                sleep(.1)

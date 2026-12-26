@@ -405,7 +405,7 @@ async def app_lifespan(_: FastAPI):
         await _bot_worker_runtime.start()
         yield
     finally:
-        from .shutdown import drain
+        from .shutdown import drain, timing
         request_shutdown()
         heatmap_deriver.request_stop()
         stops = dict(trade_progress_recorder=progress_recorder.stop,
@@ -422,9 +422,11 @@ async def app_lifespan(_: FastAPI):
             if "bot_worker" in stopped:
                 _bot_worker_runtime = None
         finally:
+            started = monotonic()
             close = asyncio.gather(_order_book_registry.close(), _market_price_registry.close(),
                                    *collectors, return_exceptions=True)
             await asyncio.wait([close], timeout=max(0., _shutdown_deadline-monotonic()-2))
+            timing("collectors", started, complete=close.done())
             from .services.market_observations import writer as market_observation_writer
             remaining = dict(streaming=_stop_streaming_runtime,
                              market_observation=lambda: market_observation_writer.shutdown(timeout_seconds=5.0))

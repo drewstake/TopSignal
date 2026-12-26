@@ -64,11 +64,8 @@ class StreamingRuntime:
         self.thread = threading.Thread(target=self._run_thread, name="projectx-streaming", daemon=True)
         self.thread.start()
 
-    def stop(self, *, timeout_seconds: float = 5.0) -> bool:
-        if self.thread is None:
-            return True
-
-        thread = self.thread
+    def request_stop(self) -> None:
+        """Signal the producer without dropping any handles. stop() must still reap it."""
         if self.stop_event is not None:
             self.stop_event.set()
         if self.loop is not None:
@@ -78,6 +75,13 @@ class StreamingRuntime:
                 # A crashed runtime may already have closed its event loop.
                 # Still join/reap the thread instead of abandoning its handles.
                 pass
+
+    def stop(self, *, timeout_seconds: float = 5.0) -> bool:
+        if self.thread is None:
+            return True
+
+        thread = self.thread
+        self.request_stop()
         thread.join(timeout=max(0.5, timeout_seconds))
         if thread.is_alive():
             # Keep every handle so callers can retry/reap this exact runtime.

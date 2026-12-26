@@ -62,7 +62,8 @@ def test_lifespan_cleans_ancillary_resources_and_preserves_incomplete_worker(mon
             asyncio.run(exercise())
 
 
-def test_hung_auxiliary_join_does_not_delay_entry_fence_or_critical_drain():
+def test_hung_auxiliary_join_does_not_delay_entry_fence_or_critical_drain(caplog):
+    import json
     from threading import Event
     from time import monotonic
     from app.shutdown import drain
@@ -78,11 +79,17 @@ def test_hung_auxiliary_join_does_not_delay_entry_fence_or_critical_drain():
         return True
 
     worker = SimpleNamespace(request_stop=fenced.set, stop=stop)
+    caplog.set_level("INFO", logger="app.shutdown")
     start = monotonic()
     try:
         result = asyncio.run(drain(worker, {"progress": progress, "optional": lambda: release.wait(60)},
                                    start+.25))
         assert result == {"bot_worker", "progress"} and finished.is_set()
         assert monotonic()-start < 5
+        timings = [json.loads(r.getMessage()) for r in caplog.records
+                   if r.name == "app.shutdown" and r.getMessage().startswith("{")]
+        assert {r["stage"]: r["state"] for r in timings} == {
+            "bot_worker": "complete", "progress": "complete", "optional": "incomplete"}
+        assert all(r["duration_ms"] >= 0 for r in timings)
     finally:
         release.set()

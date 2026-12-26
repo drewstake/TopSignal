@@ -269,6 +269,15 @@ on shutdown, retaining received bars and its old cursor for an idempotent retry.
 Both archive producers are asked to drain even if either one times out; a failed
 drain still prevents the worker from releasing its lease as a clean shutdown.
 
+The trade progress recorder stops new position checks across all accounts
+before signalling sockets. It reaps shared callbacks, then joins account
+readers and writers concurrently, retaining the recorder lock and group
+committer through the final writes. In the app log, `shutdown_timing` records
+elapsed milliseconds for each component, including overlapping position
+reads, socket joins and final flushes. Worker numbers are local to that stop.
+Compare overlapping durations with the overall drain time instead of summing
+them. A read's duration includes any time spent before shutdown began.
+
 Long-lived browser SSE readers observe the existing shutdown request and
 close subscriptions through their normal cleanup. The worker, archive and
 recorder drains and Uvicorn's 30-second grace limit remain intact.

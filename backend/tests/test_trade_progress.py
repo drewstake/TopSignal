@@ -72,7 +72,9 @@ def test_manager_busy_scope_refresh_preserves_live_recorder(local, monkeypatch):
     from app.services import trade_progress_recorder as runtime
     manager = runtime.TradeProgressRecorder(None, None)
     stops = []
-    manager.workers["owner", 1] = SimpleNamespace(stop=lambda: stops.append(1) or True)
+    runtime_stub = SimpleNamespace(stop=lambda: True, request_stop=lambda: None)
+    manager.workers["owner", 1] = SimpleNamespace(stop=lambda: stops.append(1) or True,
+                                                  request_stop=lambda: None, runtime=runtime_stub)
     attempts = []
     def scopes():
         assert not stops
@@ -84,7 +86,7 @@ def test_manager_busy_scope_refresh_preserves_live_recorder(local, monkeypatch):
         manager.stop_event.set()
         return []
     monkeypatch.setattr(store, "scopes", scopes)
-    market = SimpleNamespace(remove=lambda _: None, workers=[], runtime=SimpleNamespace(stop=lambda: True))
+    market = SimpleNamespace(remove=lambda _: None, workers=[], runtime=runtime_stub)
     manager.markets["owner"] = market
     manager.run_owned()
     assert len(attempts) == 2 and stops == [1] and not manager.workers
@@ -884,3 +886,90 @@ def test_group_commit_shutdown_drains_accepted_batch_before_releasing_writer(loc
     finally:
         release.set()
         assert committer.stop()
+
+
+def test_stop_all_fences_refresh_and_drains_late_events_before_commit(local, monkeypatch, caplog):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    from app.services import trade_progress_recorder as runtime
+    from app.services.projectx_client import ProjectXClientError
+
+    caplog.set_level("INFO", logger="app.shutdown")
+    monkeypatch.setattr(store, "verify_destination", lambda: {})
+    owner = "private-owner"
+    manager = runtime.TradeProgressRecorder(None, None)
+    market = manager.markets[owner] = runtime.SharedRecorderMarket(owner, None)
+    committer = runtime.GroupCommitter()
+    reads = []
+    entered = threading.Barrier(3)
+    release = threading.Event()
+
+    class Client:
+        def search_open_positions(self, *, account_id):
+            reads.append(account_id)
+            entered.wait(timeout=5)
+            if account_id == 1:
+                release.wait(10)
+                raise ProjectXClientError("private-response", status_code=504)
+            return []
+
+    def disconnect():
+        market.connection("market", "disconnected")
+        return True
+
+    monkeypatch.setattr(market.runtime, "stop", disconnect)
+    workers = []
+    for account in (1, 2):
+        store.enroll(owner, account, True)
+        worker = runtime.AccountRecorder(owner, account, {"MNQ": 2}, Client, market=market, committer=committer)
+        manager.workers[owner, account] = worker
+        workers.append(worker)
+        market.add(worker)
+
+        def last_order(w=worker):
+            w.submit("order", dict(id=11, accountId=w.account, contractId=C, status=1,
+                                   creationTimestamp=iso(T), price=100, size=2))
+            w.connection("user", "disconnected")
+            return True
+
+        monkeypatch.setattr(worker.runtime, "start", lambda: None)
+        monkeypatch.setattr(worker.runtime, "stop", last_order)
+    committer.start()
+    for worker in workers:
+        worker.start()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        entered.wait(timeout=5)
+        drain = pool.submit(manager._drain_recorders, committer)
+        try:
+            workers[1].thread.join(timeout=5)
+            assert not workers[1].thread.is_alive()
+            assert workers[0].thread.is_alive() and not workers[0].stop_event.is_set()
+            assert not drain.done() and manager.workers and not committer.halt.is_set()
+        finally:
+            release.set()
+        drain.result(timeout=5)
+    assert sorted(reads) == [1, 2]
+    assert not manager.workers and not manager.markets and not committer.thread.is_alive()
+    assert all(w.queue.empty() and not w.snapshot_thread.is_alive() for w in workers)
+    with store.connect() as db:
+        assert db.execute("SELECT count(*) FROM trade_progress_scopes WHERE error='recorder_stopped'").fetchone()[0] == 2
+        assert db.execute("SELECT count(DISTINCT account) FROM trade_progress_execution_events WHERE kind='order'").fetchone()[0] == 2
+    timings = [json.loads(r.getMessage()) for r in caplog.records if r.name == "app.shutdown"]
+    assert {r["worker_id"] for r in timings if r["stage"] == "progress_final_flush"} == {1, 2}
+    failure = next(r for r in timings if r["stage"] == "progress_snapshot_read" and r["worker_id"] == 1)
+    assert failure["state"] == "failed" and failure["status_code"] == 504
+    assert failure["error_type"] == "ProjectXClientError" and "private-" not in json.dumps(timings)
+
+
+def test_drain_retries_only_unreaped_handles():
+    from app.services.trade_progress_recorder import TradeProgressRecorder
+    attempts = []
+
+    def retry():
+        attempts.append("retry")
+        if attempts.count("retry") == 1:
+            raise RuntimeError("failed join")
+        return attempts.count("retry") == 3
+
+    TradeProgressRecorder._reap("progress_account", [(1, retry), (2, lambda: attempts.append("done") or True)])
+    assert attempts.count("done") == 1 and attempts.count("retry") == 3
