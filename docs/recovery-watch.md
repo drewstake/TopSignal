@@ -114,6 +114,24 @@ backup freshness. The monitor reads this setting every cycle. Set it to
 Check `email_muted` in `state\status.json` for the active exclusions.
 Windows events, probe results, other mail and backup schedules are unchanged.
 
+### Planned deployments
+
+During a full release, the host delays new **worker** and **trade progress**
+emails from the start of the graceful stop through startup checks or rollback.
+Windows Event Viewer records both transitions. A check that recovers in that
+window produces no email. If it still fails on the first fresh check after
+the switch, the monitor sends one alert and emails again when it recovers.
+It normally checks every 30 seconds. Existing incidents, pending deliveries
+and all other checks keep their usual behavior.
+
+The release script writes `release-switch.json` in the administrator-controlled
+monitor directory after preflight. It removes its notice on success or error.
+The monitor shows the commit in `state\status.json` under `release_switch`
+while the notice applies. A missing, invalid or future-dated notice leaves
+alerts on. A notice expires five minutes after it starts even if the release
+process dies. Staging, research waits, dashboard updates and manual stops
+never start this window.
+
 ## Full release proposal
 
 December 23 timing receipts showed 29 of 55 activation attempts in regular

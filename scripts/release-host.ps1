@@ -119,27 +119,47 @@ function Invoke-ReleaseSwitch(
     [scriptblock]$Preflight, [scriptblock]$Stop, [scriptblock]$PostStop,
     [scriptblock]$StartCandidate, [scriptblock]$VerifyCandidate,
     [scriptblock]$CanRollback, [scriptblock]$StopCandidate,
-    [scriptblock]$RestorePrevious, [scriptblock]$VerifyPrevious
+    [scriptblock]$RestorePrevious, [scriptblock]$VerifyPrevious,
+    [string]$WatchRoot, [string]$Revision
 ) {
     & $Preflight
-    & $Stop
-    $candidateStarted = $false
+    # Only a gated full switch under publish.lock can announce a restart.
+    # The monitor is optional. On notice failure keep normal email delivery.
+    $noticePath = $null
     try {
-        & $PostStop
-        # Mark before starting: a start command can partially succeed then throw.
-        $candidateStarted = $true
-        & $StartCandidate
-        & $VerifyCandidate
-    } catch {
-        $activationError = $_
-        if ($candidateStarted) {
-            # Never interrupt a newly opened position just to roll code back.
-            & $CanRollback
-            & $StopCandidate
+        if ($WatchRoot -and [IO.Directory]::Exists($WatchRoot)) {
+            try {
+                $path = Join-Path $WatchRoot 'release-switch.json'
+                $notice = @{commit=$Revision; started=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()} | ConvertTo-Json -Compress
+                [IO.File]::WriteAllText($path, $notice)
+                $noticePath = $path
+            } catch { Write-Warning 'Recovery Watch could not be notified of the planned switch.' }
         }
-        & $RestorePrevious
-        & $VerifyPrevious
-        throw "Candidate activation failed; previous release restored: $activationError"
+        & $Stop
+        $candidateStarted = $false
+        try {
+            & $PostStop
+            # Mark before starting: a start command can partially succeed then throw.
+            $candidateStarted = $true
+            & $StartCandidate
+            & $VerifyCandidate
+        } catch {
+            $activationError = $_
+            if ($candidateStarted) {
+                # Never interrupt a newly opened position just to roll code back.
+                & $CanRollback
+                & $StopCandidate
+            }
+            & $RestorePrevious
+            & $VerifyPrevious
+            throw "Candidate activation failed; previous release restored: $activationError"
+        }
+    } finally {
+        if ($noticePath) {
+            try {
+                if ([IO.File]::ReadAllText($noticePath) -ceq $notice) { [IO.File]::Delete($noticePath) }
+            } catch { Write-Warning 'Recovery Watch switch notice could not be cleared. It expires automatically.' }
+        }
     }
 }
 
@@ -261,7 +281,8 @@ function Assert-Sidecars {
     if (Compare-Object $recorders $after -Property ProcessId,CreationDate) { throw 'Independent recorder changed' }
 }
 try {
-    Invoke-ReleaseSwitch -Preflight {
+    $watchRoot = Join-Path (Split-Path $runtime) 'tools\recovery-watch'
+    Invoke-ReleaseSwitch -WatchRoot $watchRoot -Revision $config.git_commit -Preflight {
         Invoke-ReleaseTool $previousPython $tool 'gate' $Stage $preflightArgs
         Log 'Broker flat, runner configuration recorded; requesting graceful switch.'
     } -Stop {

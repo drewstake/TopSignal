@@ -209,6 +209,10 @@ diagnosis and separately reviewed transitions.
   shutdown. A pre-existing or replaced operator STOP is never removed. The task
   keeps its existing principal, triggers, settings and arguments except release
   paths. No force-kill is used to meet a deadline.
+- After preflight, a full switch sends [Recovery Watch](recovery-watch.md#planned-deployments)
+  a temporary notice for worker and trade progress emails. The switch clears
+  it after verification or rollback, including on errors. The notice has no
+  effect on release gates, STOP ownership or independent recording.
 - After startup, the broker gate accepts the existing worker safeguard that
   stops a provider-routing run with `worker_restart_requires_rearm` and disables
   its configuration. It requires the same run ID and unchanged trading settings;

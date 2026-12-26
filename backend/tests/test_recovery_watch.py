@@ -116,6 +116,92 @@ def test_muting_existing_backup_mail_drops_only_its_retries_without_false_recove
     assert mail[-1] == dict(incident="execution_backup", state="alert", at=190)
 
 
+@pytest.fixture
+def receiver(tmp_path, monkeypatch):
+    (tmp_path / "state").mkdir()
+    (tmp_path / "gmail.dpapi").write_bytes(b"fixture")
+    (tmp_path / "host.json").write_text('{"mute_backup_emails":true}')
+    local, mail = [], []
+    monkeypatch.setattr(host, "event_log", local.append)
+    monkeypatch.setattr(host, "email_adapter", mail.append)
+    return local, mail
+
+
+def test_switch_logs_restart_without_alert_or_orphan_recovery(tmp_path, receiver):
+    local, mail = receiver
+    notice = tmp_path / "release-switch.json"
+    watch.replace(notice, dict(commit="a"*40, started=100))
+    healthy = dict.fromkeys(watch.CHECKS, True)
+    interrupted = dict(healthy, worker=False, trade_progress=False)
+    host.cycle(tmp_path, dict(at=110, checks=interrupted), 110)
+    status = watch.read(tmp_path / "state/status.json")
+    assert status["release_switch"] == "a"*40
+    assert status["open"] == ["trade_progress", "worker"]
+    assert status["email_muted"] == ["execution_backup", "off_device_backup"]
+    # The switch ends during a probe. Only a fresh post-switch observation counts.
+    start = host.release_notice(tmp_path)
+    notice.unlink()
+    host.cycle(tmp_path, dict(at=140, checks=interrupted), 141, notice_at_start=start)
+    host.cycle(tmp_path, dict(at=170, checks=healthy), 170)
+    assert [e["state"] for e in local] == ["alert", "alert", "recovered", "recovered"]
+    assert mail == []
+    assert watch.read(tmp_path / "state/email.json") == {"open": [], "pending": []}
+    assert watch.read(tmp_path / "state/status.json")["release_switch"] is None
+
+
+@pytest.mark.parametrize("end", ["finished", "crashed"])
+def test_failed_restart_alerts_once_then_recovers(tmp_path, receiver, end):
+    _, mail = receiver
+    notice = tmp_path / "release-switch.json"
+    watch.replace(notice, dict(commit="b"*40, started=100))
+    now = 160 if end == "finished" else 100 + host.MAX_SWITCH_SECONDS
+    healthy = dict.fromkeys(watch.CHECKS, True)
+    interrupted = dict(healthy, worker=False, trade_progress=False)
+    host.cycle(tmp_path, dict(at=now-30, checks=interrupted), now-30)
+    assert mail == []
+    if end == "finished":
+        notice.unlink()
+    for at in (now, now+30):
+        host.cycle(tmp_path, dict(at=at, checks=interrupted), at)
+    host.cycle(tmp_path, dict(at=now+60, checks=healthy), now+60)
+    assert mail == [dict(incident=key, state=state, at=at)
+                    for state, at in [("alert", now), ("recovered", now+60)]
+                    for key in ("trade_progress", "worker")]
+
+
+def test_switch_keeps_prior_incidents_retries_and_unrelated_alerts(tmp_path, receiver, monkeypatch):
+    _, mail = receiver
+    healthy = dict.fromkeys(watch.CHECKS, True)
+
+    def offline(event):
+        raise OSError("offline")
+
+    monkeypatch.setattr(host, "email_adapter", offline)
+    host.cycle(tmp_path, dict(at=80, checks=dict(healthy, worker=False)), 80)
+    monkeypatch.setattr(host, "email_adapter", mail.append)
+    watch.replace(tmp_path / "release-switch.json", dict(commit="c"*40, started=100))
+    host.cycle(tmp_path, dict(at=110, checks=dict.fromkeys(watch.CHECKS, False)), 110)
+    host.cycle(tmp_path, {}, 140)
+    host.cycle(tmp_path, dict(at=170, checks=healthy), 170)
+    assert mail[0] == dict(incident="worker", state="alert", at=80)
+    assert {e["incident"] for e in mail} == {
+        "worker", "recorder", "transport", "depth_data", "durable_write",
+        "capacity", "exposure_resolved", "host_heartbeat",
+    }
+    for key in {e["incident"] for e in mail}:
+        assert [e["state"] for e in mail if e["incident"] == key] == ["alert", "recovered"]
+
+
+@pytest.mark.parametrize("notice", ["{", "[]", '{"started":100}', '{"commit":"bad","started":100}',
+                                    json.dumps(dict(commit="a"*40, started=101)),
+                                    json.dumps(dict(commit="a"*40, started="100"))])
+def test_invalid_switch_notice_leaves_alerts_on(tmp_path, receiver, notice):
+    _, mail = receiver
+    (tmp_path / "release-switch.json").write_text(notice)
+    host.cycle(tmp_path, dict(at=100, checks=dict(dict.fromkeys(watch.CHECKS, True), worker=False)), 100)
+    assert mail == [dict(incident="worker", state="alert", at=100)]
+
+
 def test_no_viewer_or_api_required_for_host_outage_and_recovery(tmp_path):
     sample = tmp_path / "private.json"
     log = tmp_path / "alerts"

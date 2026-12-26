@@ -77,16 +77,35 @@ Assert-Equal (Test-PrivateEnvironmentFile 'main.py') $false
 
 function Run-Case([string]$Failure, [string]$Expected, [bool]$ShouldThrow) {
     $script:events = New-Object 'System.Collections.Generic.List[string]'
+    $watchDir = Join-Path ([IO.Path]::GetTempPath()) ('ts-watch-' + [guid]::NewGuid().ToString('N'))
+    $switchFile = Join-Path $watchDir 'release-switch.json'
+    $commit = 'a' * 40
+    $before = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    New-Item -ItemType Directory -Path $watchDir | Out-Null
     function Step([string]$Name) {
+        if ($Name -eq 'gate') {
+            Assert-Equal (Test-Path -LiteralPath $switchFile) $false
+        } else {
+            $record = [IO.File]::ReadAllText($switchFile) | ConvertFrom-Json
+            Assert-Equal $record.commit $commit
+            Assert-Equal ($record.started -ge $before -and $record.started -le [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()) $true
+        }
         $script:events.Add($Name)
         if ($Name -eq $Failure) { throw "injected $Name failure" }
     }
     $threw = $false
     try {
-        Invoke-ReleaseSwitch -Preflight { Step 'gate' } -Stop { Step 'stop' } -PostStop { Step 'stopped-gate' } `
+        Invoke-ReleaseSwitch -WatchRoot $watchDir -Revision $commit -Preflight { Step 'gate' } `
+            -Stop { Step 'stop' } -PostStop { Step 'stopped-gate' } `
             -StartCandidate { Step 'start' } -VerifyCandidate { Step 'verify' } -CanRollback { Step 'rollback-gate' } `
             -StopCandidate { Step 'stop-new' } -RestorePrevious { Step 'restore' } -VerifyPrevious { Step 'verify-old' }
-    } catch { $threw = $true }
+    } catch {
+        if ($_.Exception.Message -notlike "*injected $Failure failure*") { throw }
+        $threw = $true
+    } finally {
+        Assert-Equal (Test-Path -LiteralPath $switchFile) $false
+        [IO.Directory]::Delete($watchDir)
+    }
     Assert-Equal $threw $ShouldThrow
     Assert-Equal ($script:events -join ',') $Expected
 }

@@ -143,7 +143,7 @@ def replace(path, state):
     os.replace(f.name, path)
 
 
-def observe(path, sample, now, deliver, *, muted=frozenset()):
+def observe(path, sample, now, deliver, *, muted=frozenset(), defer_new=frozenset()):
     state = json.loads(path.read_bytes()) if path.exists() else {"open": [], "pending": []}
     previous = set(state["open"])
     checks = sample.get("checks")
@@ -153,6 +153,9 @@ def observe(path, sample, now, deliver, *, muted=frozenset()):
         current = previous | {"host_heartbeat"}
     else:
         current = {key for key, healthy in checks.items() if not healthy}
+        # A planned interruption never opens an incident on this channel.
+        # Preserve existing incidents, real recoveries and queued deliveries.
+        current.difference_update(defer_new - previous)
     if muted:
         # Apply the channel preference after validating the complete probe.
         # Forget both sides so muting an open incident cannot send a recovery.

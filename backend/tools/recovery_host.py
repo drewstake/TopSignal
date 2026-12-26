@@ -19,6 +19,8 @@ from tools.storage_backup_crypto import dpapi
 
 ROOT = Path(__file__).resolve().parents[2]
 BACKUP_INCIDENTS = frozenset({"execution_backup", "off_device_backup"})
+RESTART_INCIDENTS = frozenset({"worker", "trade_progress"})
+MAX_SWITCH_SECONDS = 300
 TITLES = {
     "host_heartbeat": "Monitor cannot verify host health",
     "recorder": "Depth recorder heartbeat",
@@ -108,17 +110,34 @@ def muted_emails(root):
     return frozenset()
 
 
-def cycle(root, sample, now):
+def release_notice(root):
+    # Only the release administrator can write here, outside writable state/.
+    try:
+        notice = watch.read(root / "release-switch.json")
+    except (OSError, ValueError):
+        return None
+    if (isinstance(notice, dict) and type(notice.get("started")) is int
+            and isinstance(notice.get("commit"), str) and re.fullmatch("[0-9a-f]{40}", notice["commit"])):
+        return notice
+    return None
+
+
+def cycle(root, sample, now, *, notice_at_start=None):
     state = root / "state"
     muted = muted_emails(root)
+    # A probe can straddle either edge of the switch. Never extend the deadline
+    # on a monitor restart or depend on a crashed publisher to clear its notice.
+    notice = release_notice(root) or notice_at_start
+    switching = notice is not None and now - MAX_SWITCH_SECONDS < notice["started"] <= now
     status = dict(at=now, checks=sample.get("checks"), email_configured=(root / "gmail.dpapi").is_file(),
-                  email_muted=sorted(muted))
-    channels = [("windows", event_log, frozenset())]
+                  email_muted=sorted(muted), release_switch=notice["commit"] if switching else None)
+    channels = [("windows", event_log, frozenset(), frozenset())]
     if status["email_configured"]:
-        channels.append(("email", email_adapter, muted))
-    for name, deliver, excluded in channels:
+        channels.append(("email", email_adapter, muted, RESTART_INCIDENTS if switching else frozenset()))
+    for name, deliver, excluded, deferred in channels:
         try:
-            opened = watch.observe(state / (name + ".json"), sample, now, deliver, muted=excluded)
+            opened = watch.observe(state / (name + ".json"), sample, now, deliver,
+                                   muted=excluded, defer_new=deferred)
             status.setdefault("open", opened)  # Prefer the complete Windows incident list.
             status[name] = "ok"
         except (OSError, ValueError, KeyError, subprocess.SubprocessError):
@@ -129,6 +148,7 @@ def cycle(root, sample, now):
 def run():
     while True:
         start = time.monotonic()
+        notice = release_notice(ROOT)
         try:
             raw = subprocess.run([sys.executable, "-I", "-B", str(ROOT / "backend/tools/recovery_watch.py"),
                                   "probe", str(ROOT / "host.json")],
@@ -136,7 +156,7 @@ def run():
             sample = json.loads(raw.stdout)
         except (OSError, ValueError, subprocess.SubprocessError):
             sample = {}
-        cycle(ROOT, sample if isinstance(sample, dict) else {}, time.time())
+        cycle(ROOT, sample if isinstance(sample, dict) else {}, time.time(), notice_at_start=notice)
         time.sleep(max(1, 30 - (time.monotonic() - start)))
 
 
