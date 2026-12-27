@@ -131,14 +131,30 @@ the recovery. The worker, market, recorder and host health checks continue
 to log changes immediately in Windows. Their email waits for the summary.
 The existing backup mute applies to the whole report.
 
-The report lists still-open checks, alert and recovery counts, and the last
+Recording issues must last **at least two minutes** to appear in the
+summary. This covers trade progress, the depth recorder heartbeat, market
+connection, depth updates, durable writes and recording storage reserve.
+Each check has its own timer from the first failed observation. A recovery
+before 120 seconds excludes both changes, even if several short incidents
+occur. A recovery at exactly 120 seconds qualifies. A newer incident still
+under two minutes at 5 PM stays out of the open list and can qualify for
+the next report. Timers survive restarts. Windows logs every change, and
+the threshold never delays order or exit warnings.
+
+On upgrade, check the current recording totals against Windows events.
+The old summary stores no duration for completed incidents, so the new
+receiver starts those counts fresh and keeps the last known start of
+ongoing recording issues. Other checks retain their counts.
+
+The report lists qualifying open checks, alert and recovery counts, and the last
 change per check since the previous successful summary. The receiver saves
 these counts and any pending urgent warning in `state\email.json` across
 restarts. It retries a failed summary that evening with the same message ID.
 If it misses the evening, the next scheduled report includes those counts.
-Check `daily_email_summary`, `last_summary` (last successful date) and `email`
-in `state\status.json`. Set the preference to `false` to return to individual
-messages. Updating the independent task requires verifying both
+Check `daily_email_summary`, `recording_min_seconds`, `last_summary` (last
+successful date) and `email` in `state\status.json`. Set `daily_email_summary`
+to `false` to return to individual messages.
+Updating the independent task requires verifying both
 `recovery_watch.py` and `recovery_host.py` against the reviewed release.
 
 ### Planned deployments
@@ -147,8 +163,8 @@ During a full release, the host delays new **worker** and **trade progress**
 emails from the start of the graceful stop through startup checks or rollback.
 Windows Event Viewer records both transitions. A check that recovers in that
 window produces no email. If it still fails on the first fresh check after
-the switch, the monitor counts the alert and subsequent recovery in the
-summary or sends them individually according to the email preference.
+the switch, the monitor applies the usual email rules. In daily mode
+the two-minute trade progress timer starts on that fresh check.
 It normally checks every 30 seconds. Existing incidents, pending deliveries
 and all other checks keep their usual behavior.
 

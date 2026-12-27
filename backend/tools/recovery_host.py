@@ -21,6 +21,9 @@ from tools.storage_backup_crypto import dpapi
 ROOT = Path(__file__).resolve().parents[2]
 BACKUP_INCIDENTS = frozenset({"execution_backup", "off_device_backup"})
 RESTART_INCIDENTS = frozenset({"worker", "trade_progress"})
+RECORDING_INCIDENTS = frozenset({"trade_progress", "recorder", "transport", "depth_data",
+                                 "durable_write", "capacity"})
+RECORDING_MIN_SECONDS = 120
 MAX_SWITCH_SECONDS = 300
 TITLES = {
     "host_heartbeat": "Monitor cannot verify host health",
@@ -150,11 +153,49 @@ def email_preferences(root):
     return muted, config.get("daily_email_summary") is True
 
 
+def reportable_events(state, events, now):
+    # Only the email summary waits. Keep the raw open list intact so the next
+    # probe can distinguish a continuing fault from a new one after recovery.
+    waiting = state["recording_since"]
+    for event in events:
+        key = event["incident"]
+        if key in RECORDING_INCIDENTS:
+            if event["state"] == "alert":
+                waiting[key] = event["at"]
+                continue
+            started = waiting.pop(key, None)
+            if started is not None:
+                # The first check at or past two minutes can be the recovery.
+                if event["at"] - started < RECORDING_MIN_SECONDS:
+                    continue
+                yield dict(incident=key, state="alert", at=started)
+        yield event
+
+    # An unavailable probe cannot confirm a continuing recorder failure.
+    if "host_heartbeat" not in state["open"]:
+        for key, started in list(waiting.items()):
+            if key not in state["open"]:
+                # Individual email mode may have handled this recovery.
+                del waiting[key]
+            elif now - started >= RECORDING_MIN_SECONDS:
+                del waiting[key]
+                yield dict(incident=key, state="alert", at=started)
+
+
 def daily_email(path, sample, now, *, muted, defer_new):
     state, events = watch.transitions(path, sample, now, muted=muted, defer_new=defer_new)
     # Fold undelivered individual emails into the report when changing modes.
     # Already counted urgent retries retain their original timestamp and ID.
     summary = state.setdefault("summary", dict(since=now, totals={}))
+    if "recording_since" not in state:
+        # Older totals have no durations for completed incidents. Only an
+        # ongoing incident's last change identifies a usable start time.
+        waiting = state["recording_since"] = {}
+        previously_open = set(state["open"]) ^ {e["incident"] for e in events}
+        for key in RECORDING_INCIDENTS:
+            prior = summary["totals"].pop(key, None)
+            if prior and key in previously_open:
+                waiting[key] = prior["at"]
     pending = state["pending"]
     if pending:
         events = [e for e in pending if e != summary.get("urgent")] + events
@@ -162,7 +203,7 @@ def daily_email(path, sample, now, *, muted, defer_new):
     totals = summary["totals"]
     for key in muted:
         totals.pop(key, None)
-    for event in events:
+    for event in reportable_events(state, events, now):
         key = event["incident"]
         summary["since"] = min(summary["since"], event["at"])
         item = totals.setdefault(key, dict(alert=0, recovered=0))
@@ -186,8 +227,9 @@ def daily_email(path, sample, now, *, muted, defer_new):
     if local.weekday() < 5 and local.hour >= 17 and day > summary.get("last_sent", ""):
         holiday = futures_holiday_schedule(local.date(), symbol="MNQ")
         if not (holiday and holiday.full_close):
+            opened = [key for key in state["open"] if key not in state["recording_since"]]
             email_adapter(dict(state="summary", date=day, at=now, since=summary["since"],
-                               open=state["open"], totals=totals))
+                               open=opened, totals=totals))
             state["summary"] = dict(since=now, last_sent=day, totals={})
             watch.replace(path, state)
     return state["open"], state["summary"].get("last_sent")
@@ -215,6 +257,8 @@ def cycle(root, sample, now, *, notice_at_start=None):
     status = dict(at=now, checks=sample.get("checks"), email_configured=(root / "gmail.dpapi").is_file(),
                   email_muted=sorted(muted), daily_email_summary=daily,
                   release_switch=notice["commit"] if switching else None)
+    if daily:
+        status["recording_min_seconds"] = RECORDING_MIN_SECONDS
     channels = [("windows", event_log, frozenset(), frozenset())]
     if status["email_configured"]:
         channels.append(("email", email_adapter, muted, RESTART_INCIDENTS if switching else frozenset()))

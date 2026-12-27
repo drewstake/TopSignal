@@ -156,17 +156,82 @@ def test_weekend_alerts_become_one_monday_email_at_five_eastern(tmp_path, receiv
     daily("2026-12-28T23:59:59-05:00")
     assert len(mail) == 1
     assert mail[0]["open"] == ["worker"]
-    assert set(mail[0]["totals"]) == {"trade_progress", "worker"}
+    assert set(mail[0]["totals"]) == {"worker"}
     subject, body = host.message(mail[0])
     assert subject == "TopSignal Daily Summary | 2026-12-28 | 1 open"
-    assert "14 alerts · 13 recoveries" in body
-    assert "Trade progress recording\n  13 alerts · 13 recoveries" in body
+    assert "1 alert · 0 recoveries" in body
+    assert "Trade progress recording" not in body
     assert "Still open\n- Worker lease and heartbeat" in body
     assert "backup" not in body.lower()
     daily("2026-12-29T17:00-05:00")
     assert len(mail) == 2 and mail[1]["open"] == []
     assert "0 alerts · 1 recovery" in host.message(mail[1])[1]
     assert watch.read(tmp_path / "state/email.json")["summary"]["totals"] == {}
+
+
+@pytest.mark.parametrize("key", ["trade_progress", "recorder", "transport", "depth_data",
+                                 "durable_write", "capacity"])
+def test_only_individual_recording_faults_lasting_two_minutes_count(receiver, daily, key):
+    local, mail = receiver
+    daily("2026-12-28T14:00:00-05:00", key)
+    daily("2026-12-28T14:01:59.999-05:00")
+    daily("2026-12-28T14:02:00-05:00", key)
+    daily("2026-12-28T14:03:59-05:00")
+    daily("2026-12-28T15:00:00-05:00", key)
+    daily("2026-12-28T15:02:00-05:00")
+    daily("2026-12-28T16:59:30-05:00", key)
+    status = daily("2026-12-28T17:00:00-05:00", key)
+    assert len(local) == 7 and status["open"] == [key]
+    assert status["recording_min_seconds"] == 120
+    assert len(mail) == 1 and mail[0]["open"] == []
+    assert mail[0]["totals"] == {key: dict(alert=1, recovered=1, at=local[5]["at"])}
+    daily("2026-12-28T17:00:30-05:00")
+    daily("2026-12-29T17:00:00-05:00")
+    assert mail[1]["totals"] == {} and mail[1]["open"] == []
+
+
+def test_open_recording_timers_survive_summary_and_restart_without_delaying_orders(tmp_path, receiver, daily):
+    local, mail = receiver
+    daily("2026-12-28T16:58:00-05:00", "trade_progress")
+    daily("2026-12-28T16:59:30-05:00", "trade_progress", "recorder", "exposure_resolved")
+    assert len(mail) == 1 and mail[0]["incident"] == "exposure_resolved" and mail[0]["state"] == "alert"
+    daily("2026-12-28T17:00:00-05:00", "trade_progress", "recorder")
+    assert mail[1]["open"] == ["trade_progress"]
+    assert set(mail[1]["totals"]) == {"trade_progress", "exposure_resolved"}
+    assert mail[1]["totals"]["trade_progress"] == dict(alert=1, recovered=0, at=local[0]["at"])
+    assert watch.read(tmp_path / "state/email.json")["recording_since"] == {"recorder": local[2]["at"]}
+    daily("2026-12-28T17:01:30-05:00", "trade_progress", "recorder")
+    daily("2026-12-28T17:02:00-05:00", "recorder")
+    daily("2026-12-29T17:00:00-05:00", "recorder")
+    assert len(mail) == 3 and mail[2]["open"] == ["recorder"]
+    assert mail[2]["totals"]["recorder"] == dict(alert=1, recovered=0, at=local[2]["at"])
+    assert mail[2]["totals"]["trade_progress"] == dict(alert=0, recovered=1, at=local[-1]["at"])
+    assert watch.read(tmp_path / "state/email.json")["recording_since"] == {}
+
+
+def test_upgrade_excludes_untimed_recording_counts_and_preserves_other_mail(tmp_path, receiver, daily):
+    _, mail = receiver
+    now = datetime.fromisoformat("2026-12-28T16:59:00-05:00").timestamp()
+    brief = dict(alert=1, recovered=1, at=now-300)
+    totals = dict(trade_progress=brief, worker=brief, recorder=dict(alert=1, recovered=0, at=now-70))
+    watch.replace(tmp_path / "state/email.json",
+                  dict(open=["recorder"], pending=[], summary=dict(since=now-600, totals=totals)))
+    daily("2026-12-28T16:59:00-05:00", "recorder")
+    daily("2026-12-28T17:00:00-05:00", "recorder")
+    assert mail[0]["open"] == ["recorder"]
+    assert mail[0]["totals"] == {"worker": brief, "recorder": totals["recorder"]}
+
+
+def test_missing_probe_cannot_promote_a_new_recording_issue(receiver, daily):
+    _, mail = receiver
+    daily("2026-12-28T16:58:00-05:00", "depth_data")
+    daily("2026-12-28T17:00:00-05:00", "offline")
+    assert mail[0]["open"] == ["host_heartbeat"]
+    assert set(mail[0]["totals"]) == {"host_heartbeat"}
+    daily("2026-12-28T17:00:30-05:00", "depth_data")
+    daily("2026-12-28T17:01:00-05:00")
+    daily("2026-12-29T17:00:00-05:00")
+    assert mail[1]["totals"]["depth_data"]["alert"] == mail[1]["totals"]["depth_data"]["recovered"] == 1
 
 
 def test_critical_order_warning_is_immediate_even_on_weekends_recovery_is_summarized(
@@ -262,7 +327,7 @@ def test_summary_migrates_retries_and_preserves_deployment_and_mute_rules(tmp_pa
     _, mail = receiver
     now = datetime.fromisoformat("2026-12-28T16:59-05:00").timestamp()
     opened = ["transport", "exposure_resolved", "off_device_backup"]
-    pending = [dict(incident=key, state="alert", at=now-30) for key in opened]
+    pending = [dict(incident=key, state="alert", at=now-60) for key in opened]
     watch.replace(tmp_path / "state/email.json", dict(open=opened, pending=pending))
     watch.replace(tmp_path / "release-switch.json", dict(commit="a"*40, started=int(now)))
     daily("2026-12-28T16:59-05:00", "worker", "trade_progress", *opened)
@@ -271,7 +336,7 @@ def test_summary_migrates_retries_and_preserves_deployment_and_mute_rules(tmp_pa
     assert len(mail) == 2
     assert set(mail[1]["totals"]) == {"transport", "exposure_resolved"}
     assert mail[1]["totals"]["transport"]["recovered"] == 1
-    assert mail[1]["since"] == now-30
+    assert mail[1]["since"] == now-60
 
 
 def test_switch_logs_restart_without_alert_or_orphan_recovery(tmp_path, receiver):
