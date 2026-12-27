@@ -14,6 +14,7 @@ import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from app.services.trading_day import TRADING_TZ, futures_holiday_schedule
 from tools import recovery_watch as watch
 from tools.storage_backup_crypto import dpapi
 
@@ -37,7 +38,37 @@ TITLES = {
 }
 
 
+def summary_message(event):
+    def local(stamp):
+        return datetime.fromtimestamp(stamp, TRADING_TZ).strftime("%b %d, %I:%M %p")
+
+    def counts(alerts, recoveries):
+        return (f"{alerts} {'alert' if alerts == 1 else 'alerts'} · "
+                f"{recoveries} {'recovery' if recoveries == 1 else 'recoveries'}")
+
+    opened = set(event["open"])
+    totals = event["totals"]
+    subject = f"TopSignal Daily Summary | {event['date']} | {len(opened)} open"
+    lines = [f"peteamdpc · {local(event['since'])} to {local(event['at'])} ET", "",
+             "Still open" if opened else "No open issues to report."]
+    for key in sorted(opened):
+        lines.append(f"- {TITLES[key]}")
+    if totals:
+        lines += ["", counts(sum(v["alert"] for v in totals.values()),
+                            sum(v["recovered"] for v in totals.values()))]
+        for key, item in sorted(totals.items()):
+            lines.append(f"- {TITLES[key]}\n  {counts(item['alert'], item['recovered'])}"
+                         f" · Last change {local(item['at'])} ET")
+    else:
+        lines += ["", "No alerts or recoveries during this period."]
+    if "exposure_resolved" in opened or "exposure_resolved" in totals:
+        lines += ["", "Check positions, working orders and protection directly in ProjectX."]
+    return subject, "\n".join(lines)
+
+
 def message(event):
+    if event["state"] == "summary":
+        return summary_message(event)
     title = TITLES[event["incident"]]
     state = {"alert": "Alert", "recovered": "Recovered", "test": "Test"}[event["state"]]
     stamp = datetime.fromtimestamp(event["at"], timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
@@ -69,7 +100,9 @@ def send_email(address, password, event):
     mail = EmailMessage()
     mail["From"] = mail["To"] = address
     mail["Subject"], body = message(event)
-    identity = json.dumps(event, sort_keys=True).encode()
+    # Retries can include more activity but still represent the same daily email.
+    identity = (f"summary:{event['date']}".encode() if event["state"] == "summary"
+                else json.dumps(event, sort_keys=True).encode())
     mail["Message-ID"] = f"<{sha256(identity).hexdigest()}@topsignal.local>"
     mail.set_content(body)
     with smtplib.SMTP_SSL("smtp.gmail.com", 465, context=ssl.create_default_context(), timeout=10) as smtp:
@@ -100,14 +133,64 @@ def email_adapter(event):
                    input=json.dumps(event).encode(), timeout=20, capture_output=True)
 
 
-def muted_emails(root):
+def email_preferences(root):
     try:
         config = watch.read(root / "host.json")
+        if not isinstance(config, dict):
+            raise ValueError("Invalid host configuration")
     except (OSError, ValueError):
-        return frozenset()
-    if isinstance(config, dict) and config.get("mute_backup_emails") is True:
-        return BACKUP_INCIDENTS
-    return frozenset()
+        # A transient read failure must not reactivate individual or muted mail.
+        try:
+            previous = watch.read(root / "state/status.json")
+            muted = BACKUP_INCIDENTS.intersection(previous["email_muted"])
+            return muted, previous["daily_email_summary"] is True
+        except (OSError, ValueError, TypeError, KeyError):
+            return frozenset(), False
+    muted = BACKUP_INCIDENTS if config.get("mute_backup_emails") is True else frozenset()
+    return muted, config.get("daily_email_summary") is True
+
+
+def daily_email(path, sample, now, *, muted, defer_new):
+    state, events = watch.transitions(path, sample, now, muted=muted, defer_new=defer_new)
+    # Fold undelivered individual emails into the report when changing modes.
+    # Already counted urgent retries retain their original timestamp and ID.
+    summary = state.setdefault("summary", dict(since=now, totals={}))
+    pending = state["pending"]
+    if pending:
+        events = [e for e in pending if e != summary.get("urgent")] + events
+        state["pending"] = [e for e in pending if e == summary.get("urgent")]
+    totals = summary["totals"]
+    for key in muted:
+        totals.pop(key, None)
+    for event in events:
+        key = event["incident"]
+        summary["since"] = min(summary["since"], event["at"])
+        item = totals.setdefault(key, dict(alert=0, recovered=0))
+        item[event["state"]] += 1
+        item["at"] = event["at"]
+        if key == "exposure_resolved" and event["state"] == "alert" and not state["pending"]:
+            state["pending"].append(event)
+            summary["urgent"] = event
+
+    # Persist counts and open checks together before SMTP. A mail outage can
+    # retain at most one urgent warning and one counter pair per check.
+    watch.replace(path, state)
+    if state["pending"]:
+        email_adapter(state["pending"][0])
+        state["pending"].clear()
+        summary.pop("urgent", None)
+        watch.replace(path, state)
+
+    local = datetime.fromtimestamp(now, TRADING_TZ)
+    day = local.date().isoformat()
+    if local.weekday() < 5 and local.hour >= 17 and day > summary.get("last_sent", ""):
+        holiday = futures_holiday_schedule(local.date(), symbol="MNQ")
+        if not (holiday and holiday.full_close):
+            email_adapter(dict(state="summary", date=day, at=now, since=summary["since"],
+                               open=state["open"], totals=totals))
+            state["summary"] = dict(since=now, last_sent=day, totals={})
+            watch.replace(path, state)
+    return state["open"], state["summary"].get("last_sent")
 
 
 def release_notice(root):
@@ -124,20 +207,25 @@ def release_notice(root):
 
 def cycle(root, sample, now, *, notice_at_start=None):
     state = root / "state"
-    muted = muted_emails(root)
+    muted, daily = email_preferences(root)
     # A probe can straddle either edge of the switch. Never extend the deadline
     # on a monitor restart or depend on a crashed publisher to clear its notice.
     notice = release_notice(root) or notice_at_start
     switching = notice is not None and now - MAX_SWITCH_SECONDS < notice["started"] <= now
     status = dict(at=now, checks=sample.get("checks"), email_configured=(root / "gmail.dpapi").is_file(),
-                  email_muted=sorted(muted), release_switch=notice["commit"] if switching else None)
+                  email_muted=sorted(muted), daily_email_summary=daily,
+                  release_switch=notice["commit"] if switching else None)
     channels = [("windows", event_log, frozenset(), frozenset())]
     if status["email_configured"]:
         channels.append(("email", email_adapter, muted, RESTART_INCIDENTS if switching else frozenset()))
     for name, deliver, excluded, deferred in channels:
         try:
-            opened = watch.observe(state / (name + ".json"), sample, now, deliver,
-                                   muted=excluded, defer_new=deferred)
+            path = state / (name + ".json")
+            if name == "email" and daily:
+                opened, status["last_summary"] = daily_email(path, sample, now,
+                                                            muted=excluded, defer_new=deferred)
+            else:
+                opened = watch.observe(path, sample, now, deliver, muted=excluded, defer_new=deferred)
             status.setdefault("open", opened)  # Prefer the complete Windows incident list.
             status[name] = "ok"
         except (OSError, ValueError, KeyError, subprocess.SubprocessError):

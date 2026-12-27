@@ -2,6 +2,7 @@ import hashlib
 import json
 import sys
 import time
+from datetime import datetime
 
 import pytest
 
@@ -125,6 +126,152 @@ def receiver(tmp_path, monkeypatch):
     monkeypatch.setattr(host, "event_log", local.append)
     monkeypatch.setattr(host, "email_adapter", mail.append)
     return local, mail
+
+
+@pytest.fixture
+def daily(tmp_path, receiver):
+    watch.replace(tmp_path / "host.json", dict(daily_email_summary=True, mute_backup_emails=True))
+
+    def check(when, *failed):
+        now = datetime.fromisoformat(when).timestamp()
+        checks = {key: key not in failed for key in watch.CHECKS}
+        host.cycle(tmp_path, {} if "offline" in failed else dict(at=now, checks=checks), now)
+        return watch.read(tmp_path / "state/status.json")
+
+    return check
+
+
+def test_weekend_alerts_become_one_monday_email_at_five_eastern(tmp_path, receiver, daily):
+    local, mail = receiver
+    for minute in range(13):
+        daily(f"2026-12-26T12:{minute:02}:00-05:00", "trade_progress")
+        daily(f"2026-12-26T12:{minute:02}:30-05:00")
+    daily("2026-12-26T17:00-05:00", "worker", "execution_backup")
+    daily("2026-12-27T18:00-05:00", "worker")
+    daily("2026-12-28T21:59:59Z", "worker")
+    assert mail == [] and len(local) == 29
+    status = daily("2026-12-28T22:00:10Z", "worker")
+    assert status["daily_email_summary"] and status["last_summary"] == "2026-12-28"
+    daily("2026-12-28T22:00:40Z")
+    daily("2026-12-28T23:59:59-05:00")
+    assert len(mail) == 1
+    assert mail[0]["open"] == ["worker"]
+    assert set(mail[0]["totals"]) == {"trade_progress", "worker"}
+    subject, body = host.message(mail[0])
+    assert subject == "TopSignal Daily Summary | 2026-12-28 | 1 open"
+    assert "14 alerts · 13 recoveries" in body
+    assert "Trade progress recording\n  13 alerts · 13 recoveries" in body
+    assert "Still open\n- Worker lease and heartbeat" in body
+    assert "backup" not in body.lower()
+    daily("2026-12-29T17:00-05:00")
+    assert len(mail) == 2 and mail[1]["open"] == []
+    assert "0 alerts · 1 recovery" in host.message(mail[1])[1]
+    assert watch.read(tmp_path / "state/email.json")["summary"]["totals"] == {}
+
+
+def test_critical_order_warning_is_immediate_even_on_weekends_recovery_is_summarized(
+        receiver, daily, monkeypatch):
+    local, mail = receiver
+    attempts = []
+
+    def offline(event):
+        attempts.append(event)
+        raise OSError("mail offline")
+
+    monkeypatch.setattr(host, "email_adapter", offline)
+    status = daily("2026-12-26T10:00-05:00", *watch.CHECKS)
+    assert status["email"] == "retry" and len(local) == len(watch.CHECKS)
+    monkeypatch.setattr(host, "email_adapter", mail.append)
+    daily("2026-12-26T10:01-05:00", "offline")
+    daily("2026-12-26T10:02-05:00", "exposure_resolved")
+    daily("2026-12-27T17:00-05:00")
+    assert mail == attempts and len(mail) == 1
+    assert mail[0]["incident"] == "exposure_resolved" and mail[0]["state"] == "alert"
+    assert "ProjectX" in host.message(mail[0])[1]
+    daily("2026-12-28T17:00-05:00")
+    assert len(mail) == 2 and mail[1]["state"] == "summary"
+    assert mail[1]["totals"]["exposure_resolved"]["alert"] == 1
+    assert mail[1]["totals"]["exposure_resolved"]["recovered"] == 1
+    assert mail[1]["totals"]["host_heartbeat"]["alert"] == 1
+    assert "ProjectX" in host.message(mail[1])[1]
+
+
+def test_digest_uses_eastern_dst_and_skips_full_closures_but_reports_quiet_days(receiver, daily):
+    _, mail = receiver
+    daily("2026-07-02T20:59:59Z")
+    assert mail == []
+    daily("2026-07-02T21:00:00Z")
+    daily("2026-07-03T21:00:00Z")  # Shortened session
+    daily("2026-07-04T21:00:00Z")
+    daily("2026-07-05T21:00:00Z")
+    daily("2026-12-25T22:00:00Z")  # Full closure
+    assert len(mail) == 2
+    assert "No alerts or recoveries" in host.message(mail[0])[1]
+    daily("2026-12-28T22:00:00Z")
+    assert [e["date"] for e in mail] == ["2026-07-02", "2026-07-03", "2026-12-28"]
+
+
+def test_summary_retry_carries_over_weekend_and_keeps_new_activity(receiver, daily, monkeypatch):
+    _, mail = receiver
+
+    def offline(event):
+        assert event["state"] == "summary"
+        raise OSError("offline")
+
+    monkeypatch.setattr(host, "email_adapter", offline)
+    assert daily("2026-12-18T17:00-05:00", "worker")["email"] == "retry"
+    monkeypatch.setattr(host, "email_adapter", mail.append)
+    daily("2026-12-19T17:01-05:00")
+    daily("2026-12-20T17:00-05:00", "transport")
+    daily("2026-12-21T16:59-05:00", "transport")
+    assert not mail
+    daily("2026-12-21T17:04-05:00", "transport")
+    assert len(mail) == 1 and mail[0]["date"] == "2026-12-21"
+    assert mail[0]["totals"]["worker"]["recovered"] == 1
+    assert mail[0]["open"] == ["transport"]
+    daily("2026-12-22T17:00-05:00", "transport")
+    assert mail[1]["open"] == ["transport"] and mail[1]["totals"] == {}
+
+
+def test_summary_retries_with_one_message_id_and_only_clears_on_success(tmp_path, daily, monkeypatch):
+    from unittest.mock import MagicMock
+    smtp = MagicMock()
+    server = smtp.return_value.__enter__.return_value
+    server.send_message.side_effect = [OSError("offline"), {}]
+    monkeypatch.setattr(host.smtplib, "SMTP_SSL", smtp)
+    monkeypatch.setattr(host, "email_adapter", lambda event: host.send_email("fixture@gmail.com", "", event))
+    assert daily("2026-12-28T17:00-05:00", "worker")["email"] == "retry"
+    assert daily("2026-12-28T17:00:30-05:00")["email"] == "ok"
+    daily("2026-12-28T18:00-05:00")
+    first, retry = [call.args[0] for call in server.send_message.call_args_list]
+    assert first["Message-ID"] == retry["Message-ID"]
+    assert "1 alert · 1 recovery" in retry.get_content()
+    assert watch.read(tmp_path / "state/email.json")["summary"]["totals"] == {}
+
+
+def test_summary_remembers_mutes_during_a_config_read_error(tmp_path, daily, receiver):
+    local, mail = receiver
+    daily("2026-12-26T10:00-05:00")
+    (tmp_path / "host.json").write_text("{")
+    daily("2026-12-26T10:01-05:00", "trade_progress", "execution_backup")
+    assert len(local) == 2 and not mail
+    assert watch.read(tmp_path / "state/email.json")["open"] == ["trade_progress"]
+
+
+def test_summary_migrates_retries_and_preserves_deployment_and_mute_rules(tmp_path, receiver, daily):
+    _, mail = receiver
+    now = datetime.fromisoformat("2026-12-28T16:59-05:00").timestamp()
+    opened = ["transport", "exposure_resolved", "off_device_backup"]
+    pending = [dict(incident=key, state="alert", at=now-30) for key in opened]
+    watch.replace(tmp_path / "state/email.json", dict(open=opened, pending=pending))
+    watch.replace(tmp_path / "release-switch.json", dict(commit="a"*40, started=int(now)))
+    daily("2026-12-28T16:59-05:00", "worker", "trade_progress", *opened)
+    assert mail == [pending[1]]
+    daily("2026-12-28T17:00-05:00")
+    assert len(mail) == 2
+    assert set(mail[1]["totals"]) == {"transport", "exposure_resolved"}
+    assert mail[1]["totals"]["transport"]["recovered"] == 1
+    assert mail[1]["since"] == now-30
 
 
 def test_switch_logs_restart_without_alert_or_orphan_recovery(tmp_path, receiver):

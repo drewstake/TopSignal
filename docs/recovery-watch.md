@@ -102,9 +102,10 @@ restricted tool directory. It picks up changes on the next cycle.
 Check for the test email and verify that `email_configured` is true.
 Revoke that app password in Google when retiring this integration.
 
-Event Viewer and email track incidents separately. A transport failure
-leaves the transition pending, with a stable message ID for retries.
-Enabling mail reports currently open, unmuted incidents once.
+Event Viewer and email track incidents separately. Without the daily summary,
+enabling mail reports currently open, unmuted incidents once, then emails
+each alert and recovery. A delivery failure leaves the transition pending
+with a stable message ID for retries.
 
 On peteamdpc, `"mute_backup_emails": true` in the protected
 `C:\ProgramData\TopSignal\tools\recovery-watch\host.json` suppresses email
@@ -114,13 +115,40 @@ backup freshness. The monitor reads this setting every cycle. Set it to
 Check `email_muted` in `state\status.json` for the active exclusions.
 Windows events, probe results, other mail and backup schedules are unchanged.
 
+### Daily email on peteamdpc
+
+Set `"daily_email_summary": true` in the same protected `host.json`. The
+receiver sends one summary on the first check at or after **5 PM New York
+time** each trading day, including quiet days and shortened sessions. It
+skips Saturday, Sunday and full closures on TopSignal's MNQ calendar.
+Weekend activity rolls into the next trading day's report.
+
+Only a new **Order or exit reconciliation** alert goes out immediately,
+including on weekends. This covers unresolved submissions, failed or
+unconfirmed exits and emergency actions, and failure to read the execution
+checks. Verify orders and protection in ProjectX. The next summary includes
+the recovery. The worker, market, recorder and host health checks continue
+to log changes immediately in Windows. Their email waits for the summary.
+The existing backup mute applies to the whole report.
+
+The report lists still-open checks, alert and recovery counts, and the last
+change per check since the previous successful summary. The receiver saves
+these counts and any pending urgent warning in `state\email.json` across
+restarts. It retries a failed summary that evening with the same message ID.
+If it misses the evening, the next scheduled report includes those counts.
+Check `daily_email_summary`, `last_summary` (last successful date) and `email`
+in `state\status.json`. Set the preference to `false` to return to individual
+messages. Updating the independent task requires verifying both
+`recovery_watch.py` and `recovery_host.py` against the reviewed release.
+
 ### Planned deployments
 
 During a full release, the host delays new **worker** and **trade progress**
 emails from the start of the graceful stop through startup checks or rollback.
 Windows Event Viewer records both transitions. A check that recovers in that
 window produces no email. If it still fails on the first fresh check after
-the switch, the monitor sends one alert and emails again when it recovers.
+the switch, the monitor counts the alert and subsequent recovery in the
+summary or sends them individually according to the email preference.
 It normally checks every 30 seconds. Existing incidents, pending deliveries
 and all other checks keep their usual behavior.
 

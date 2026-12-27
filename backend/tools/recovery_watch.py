@@ -143,7 +143,8 @@ def replace(path, state):
     os.replace(f.name, path)
 
 
-def observe(path, sample, now, deliver, *, muted=frozenset(), defer_new=frozenset()):
+def transitions(path, sample, now, *, muted=frozenset(), defer_new=frozenset()):
+    """Apply one probe. The caller persists open checks and its delivery queue together."""
     state = json.loads(path.read_bytes()) if path.exists() else {"open": [], "pending": []}
     previous = set(state["open"])
     checks = sample.get("checks")
@@ -162,15 +163,22 @@ def observe(path, sample, now, deliver, *, muted=frozenset(), defer_new=frozense
         previous.difference_update(muted)
         current.difference_update(muted)
         state["pending"] = [e for e in state["pending"] if e["incident"] not in muted]
-    for key in sorted(previous ^ current):
-        event = {"incident": key, "at": now, "state": "alert" if key in current else "recovered"}
+    state["open"] = sorted(current)
+    events = [{"incident": key, "at": now, "state": "alert" if key in current else "recovered"}
+              for key in sorted(previous ^ current)]
+    return state, events
+
+
+def observe(path, sample, now, deliver, *, muted=frozenset(), defer_new=frozenset()):
+    state, events = transitions(path, sample, now, muted=muted, defer_new=defer_new)
+    for event in events:
+        key = event["incident"]
         # During adapter downtime keep the first alert and latest transition
         # per incident. A flapping feed must not fill the receiver disk.
         state["pending"] = [item for item in state["pending"]
                             if item["incident"] != key or item["state"] == "alert"]
         if not any(item["incident"] == key and item["state"] == event["state"] for item in state["pending"]):
             state["pending"].append(event)
-    state["open"] = sorted(current)
     replace(path, state)
     while state["pending"]:
         deliver(state["pending"][0])
