@@ -2507,13 +2507,14 @@ export const botsApi = {
     requestJson<ManualOrderResult>(`/api/accounts/${accountId}/manual-order-tests`, { method: "POST", body: payload }),
   reviewTopBot: (accountId: number, body: { config_id: number; version: string } & (
     { action: "revoke" } | { action: "approve"; expires_at: string; confirmed_practice_owner: true;
-      confirmed_direct_device: true; confirmed_no_copier: true }
+      confirmed_direct_device: true; confirmed_no_copier: true;
+      session_ends?: string[]; confirmed_automatic_entries?: true }
   )) => requestJson<{ account_id: number; config_id: number; approved: boolean; expires_at: string | null }>(
     `/api/accounts/${accountId}/topbot/practice-review`, { method: "POST", body }),
-  startTopBot: (accountId: number, dryRun: boolean) =>
+  startTopBot: (accountId: number, dryRun: boolean, scheduleVersion?: string) =>
     requestJson<BotEvaluation>(`/api/accounts/${accountId}/topbot/start`, {
       method: "POST",
-      body: { dry_run: dryRun, confirm_live_order_routing: !dryRun },
+      body: { dry_run: dryRun, confirm_live_order_routing: !dryRun, schedule_version: scheduleVersion },
     }),
   searchContracts: (query: ContractSearchQuery, options: RequestSignalOptions = {}) =>
     requestJson<ProjectXContract[]>("/api/projectx/contracts/search", {

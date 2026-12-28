@@ -118,10 +118,15 @@ function TopBotDashboard({ accountId, pending, unavailable, demoMode, emergency 
   const positionPausesEntries = visible && monitor.status.color === "green" && run?.status === "running" && !run.dry_run
     && guard?.available && !guard.error && !guard.trigger && guard.has_open_position && guardAge >= 0 && guardAge <= 30_000;
   const submissionWarning = monitor.activity?.submission_warning;
-  const decisionOverdue = run?.status === "running" && stale && !positionPausesEntries;
+  const review = monitor.activity?.practice_review;
+  const scheduled = monitor.status.color === "green" && run?.status === "running" && !run.dry_run
+    && review?.approved && Boolean(review.session_ends?.length);
+  const waitingForSession = scheduled && !review.session_verified;
+  const decisionOverdue = run?.status === "running" && stale && !positionPausesEntries && !waitingForSession;
   let waiting = "No decision recorded.";
   if (strategyUnconfigured) waiting = "Waiting for entry, exit and risk rules.";
   else if (monitor.error) waiting = monitor.updatedAt ? "Showing the last confirmed account state." : "Waiting for an account status update.";
+  else if (waitingForSession) waiting = "Waiting for the next approved entry window and account checks.";
   else if (monitor.status.color === "green") waiting = "Waiting for the first recorded evaluation.";
   return <div className="topbot-dashboard" aria-label="Bot workspace">
     <header className="glance-panel">
@@ -130,7 +135,7 @@ function TopBotDashboard({ accountId, pending, unavailable, demoMode, emergency 
         <div><dt>{monitor.error && monitor.bot ? "Last known mode" : "Execution mode"}</dt><dd>{modeLabel}</dd></div>
         <div><dt>Bot status</dt><dd role="status" title={monitor.status.label}>
           <span aria-hidden="true" className={`mr-2 inline-block h-2 w-2 rounded-full ${dotColors[monitor.status.color]}`} />
-          {monitor.status.color === "green" ? "Running" : monitor.status.label}
+          {monitor.status.color === "green" && !scheduled ? "Running" : monitor.status.label}
         </dd></div>
         <TopBotPosition key={market?.contract_id} accountId={reportAccount} contractId={market?.contract_id} demoMode={demoMode} />
       </dl>
@@ -160,7 +165,7 @@ function TopBotDashboard({ accountId, pending, unavailable, demoMode, emergency 
     <div className="bot-live-workspace">
       <section className="topbot-chart-shell" aria-label="Live market chart">
         {monitor.bot ? <SignalChart key={monitor.bot.id} monitorOnly bot={monitor.bot} authenticatedCacheScope={monitor.scope}
-          monitorDecision={monitor.status.color === "green" && !stale ? decision : null}
+          monitorDecision={monitor.status.color === "green" && !stale && !waitingForSession ? decision : null}
           activity={monitor.activity} lastEvaluation={null} refreshToken={0} onMarketData={setSnapshot} />
           : <MarketChart monitorOnly enabled={!demoMode} onMarketData={setSnapshot} onMarketResolved={onMarketResolved} />}
       </section>

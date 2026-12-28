@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { botsApi } from "../../lib/api";
 import type { BotActivity, BotConfig } from "../../lib/types";
-import { PracticeReview } from "./PracticeReview";
+import { PracticeReview, PracticeSchedule } from "./PracticeReview";
 import { easternTime, lastWallEntry } from "./topBotPresentation";
 import { boundedBotRequest } from "./botPageRequests";
 import { usePageVisibility } from "./usePageVisibility";
@@ -96,7 +96,9 @@ export function BotRunControl({ accountId, configId, review, stopId, startBlock,
         }
         onChanged(null);
       } else {
-        const { config, run } = await botsApi.startTopBot(accountId, false);
+        const { config, run } = review?.approved && review.session_ends?.length
+          ? await botsApi.startTopBot(accountId, false, review.version)
+          : await botsApi.startTopBot(accountId, false);
         if (current !== action.current) return;
         if (!config?.enabled || config.account_id !== accountId || run?.account_id !== accountId
           || run.bot_config_id !== config.id || run.status !== "running" || run.dry_run !== false) {
@@ -118,7 +120,8 @@ export function BotRunControl({ accountId, configId, review, stopId, startBlock,
       title={controlNote ?? undefined}
       aria-description={controlNote ?? undefined}
       onClick={() => void act()}>{busy ? "Updating…" : stopId != null ? "Stop new entries" : "Start practice bot"}</button>}
-    {reviewing && <PracticeReview key={`${accountId}:${configId}:${review.version}:${review.expires_at}`}
+    {stopId != null && review && <PracticeSchedule review={review} />}
+    {reviewing && <PracticeReview key={`${accountId}:${configId}:${review.version}:${review.expires_at}:${review.session_ends}`}
       accountId={accountId} configId={configId} review={review} busy={busy} blocked={startBlock !== null}
       onChange={changeReview} />}
     {controlNote && disabled && !busy && <small>{controlNote}</small>}

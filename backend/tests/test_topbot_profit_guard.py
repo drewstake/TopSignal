@@ -192,6 +192,7 @@ def test_position_closing_during_pnl_read_does_not_falsely_trigger_zero(monkeypa
     (False, -500, "daily_loss_limit_reached"), (True, -500, "daily_loss_limit_reached"),
 ])
 def test_profit_stop_closes_owned_position_before_deadline_even_when_stopped(db_session, dom_entry, monkeypatch, arm, pnl, reason):
+    from app.services import practice_session
     from app.services.topbot_time_exit import process_time_exit
     result, client, token = dom_entry
     entry = result.order_attempt
@@ -203,8 +204,11 @@ def test_profit_stop_closes_owned_position_before_deadline_even_when_stopped(db_
         parent_order_id=entry.provider_order_id, side=1, status=1, size=1, raw_payload={"stopPrice":19975})]
     # Fill statistics are independent of proving the close and residual-order cleanup.
     monkeypatch.setattr("app.services.topbot_runner.finalize", lambda *a, **kw: True)
+    cancelled = []
+    monkeypatch.setattr(practice_session, "end_schedule", cancelled.append)
     db_session.commit()
     assert process_time_exit(db_session, entry_id=entry.id, client=client, worker_lease_token=token)
+    assert cancelled == [result.run.id]
     assert client.close_position_calls == [{"account_id":9001, "contract_id":CONTRACT_ID}]
     assert entry.raw_request["timeExit"]["runner_exit_reason"] == reason
     assert not client.positions and not client.open_orders

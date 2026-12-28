@@ -3226,7 +3226,7 @@ def start_account_topbot(
             db, user_id=user_id, account_id=account_id,
             dry_run=payload.dry_run, contract_id=contract_id,
         )
-        return start_trading_bot(config.id, body, db=db)
+        return _start_trading_bot(config.id, body, db, schedule_version=payload.schedule_version)
     except ProjectXClientError as exc:
         db.rollback()
         raise _to_http_exception(exc) from exc
@@ -3281,6 +3281,10 @@ def start_trading_bot(
     payload: BotStartIn | None = None,
     db: Session = Depends(get_db),
 ):
+    return _start_trading_bot(bot_config_id, payload, db)
+
+
+def _start_trading_bot(bot_config_id, payload, db, *, schedule_version=None):
     user_id = get_authenticated_user_id()
     if bot_config_id <= 0:
         raise HTTPException(status_code=400, detail="bot_config_id must be a positive integer")
@@ -3313,6 +3317,7 @@ def start_trading_bot(
             dry_run=body.dry_run,
             confirm_live_order_routing=body.confirm_live_order_routing,
             continuous=body.continuous,
+            **({"schedule_version": schedule_version} if schedule_version else {}),
         )
         db.commit()
     except BotRunEvaluationError as exc:

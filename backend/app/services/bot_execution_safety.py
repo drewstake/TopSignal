@@ -115,6 +115,9 @@ def transition_bot_run(
 
     changed_at = _as_utc(now or datetime.now(timezone.utc))
     run.status = normalized_target
+    if isinstance(getattr(run, "raw_state", None), dict) and run.raw_state.get("practice_schedule") is True:
+        from .practice_session import end_schedule
+        end_schedule(run.id)
     run.stopped_at = changed_at
     run.stop_reason = reason or f"transitioned_to_{normalized_target}"
     run.last_heartbeat_at = changed_at

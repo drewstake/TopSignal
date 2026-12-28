@@ -286,6 +286,10 @@ def process_time_exit(db, *, entry_id, client, worker_lease_token, now=None, clo
                 plan["profit_stop_reason"] = guard["trigger"]
                 plan["runner_exit_reason"] = guard["trigger"]
                 save()
+                # A daily stop can occur after entry hours. Cancel any remaining
+                # scheduled dates independently of this position's saved exit.
+                from .practice_session import end_schedule
+                end_schedule(entry.bot_run_id)
             plan.pop("profit_monitor_error", None)
         except Exception:
             # Failed telemetry cannot disable the existing stop/session exits.

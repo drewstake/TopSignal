@@ -256,3 +256,48 @@ it("keeps Stop available during a review and blocks stale or unavailable approva
   expect((screen.getByRole("button", { name: "Stop new entries" }) as HTMLButtonElement).disabled).toBe(false);
   expect(screen.queryByRole("button", { name: "Review practice account" })).toBeNull();
 });
+
+it("requires exact dates and a separate versioned Start for automatic Practice entries", async () => {
+  const start = vi.spyOn(botsApi, "startTopBot").mockResolvedValue({ config: { id: 44, enabled: true, account_id: 123 },
+    run: { bot_config_id: 44, account_id: 123, status: "running", dry_run: false } } as BotEvaluation);
+  const change = vi.spyOn(botsApi, "reviewTopBot").mockResolvedValue({
+    account_id: 123, config_id: 44, approved: true, expires_at: review.expires_at,
+  });
+  const props = { accountId: 123, configId: 44, stopId: null, startBlock: null, demoMode: false, onChanged: vi.fn() };
+  const session_ends = ["2026-12-24T18:00:00Z", review.expires_at];
+  const view = render(<BotRunControl {...props} review={{...review, expires_at: null, session_ends}} />);
+  const dialog = view.container.querySelector("dialog")!;
+  dialog.showModal = () => { dialog.open = true; };
+  dialog.close = () => { dialog.open = false; };
+  fireEvent.click(screen.getByRole("button", { name: "Review practice account" }));
+  const select = screen.getByRole("combobox", { name: "Entry schedule" });
+  expect((screen.getByRole("button", { name: "Approve dates" }) as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.change(select, { target: { value: "1" } });
+  for (const box of screen.getAllByRole("checkbox")) fireEvent.click(box);
+  fireEvent.change(select, { target: { value: "2" } });
+  expect(screen.getByText("12:57:54 PM ET")).toBeTruthy();
+  expect(screen.getByText("2:27:54 PM ET")).toBeTruthy();
+  const approve = screen.getByRole<HTMLButtonElement>("button", { name: "Approve 2 sessions" });
+  const boxes = screen.getAllByRole("checkbox");
+  expect(boxes).toHaveLength(4);
+  for (const box of boxes) {
+    expect(approve.disabled).toBe(true);
+    fireEvent.click(box);
+  }
+  fireEvent.click(approve);
+  await waitFor(() => expect(props.onChanged).toHaveBeenCalledOnce());
+  expect(change).toHaveBeenCalledWith(123, { action: "approve", config_id: 44, version: review.version,
+    confirmed_practice_owner: true, confirmed_no_copier: true, confirmed_direct_device: true,
+    confirmed_automatic_entries: true, session_ends, expires_at: review.expires_at });
+  const approved = { ...review, approved: true, version: "b".repeat(32), session_ends };
+  view.rerender(<BotRunControl {...props} review={approved} />);
+  expect(start).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "Start practice bot" }));
+  await waitFor(() => expect(props.onChanged).toHaveBeenCalledWith(44));
+  expect(start).toHaveBeenCalledWith(123, false, approved.version);
+  view.rerender(<BotRunControl {...props} review={approved} stopId={44} />);
+  expect(screen.getByText(/Waiting for a verified session/)).toBeTruthy();
+  view.rerender(<BotRunControl {...props} review={{ ...approved, session_verified: true }} stopId={44} />);
+  expect(screen.getByText(/Session verified/)).toBeTruthy();
+  expect(screen.getByRole<HTMLButtonElement>("button", {name: "Stop new entries"}).disabled).toBe(false);
+});

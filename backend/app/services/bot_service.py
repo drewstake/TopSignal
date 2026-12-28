@@ -1029,7 +1029,9 @@ def start_bot_run(
     dry_run: bool | None = None,
     confirm_live_order_routing: bool = False,
     continuous: bool = False,
+    schedule_version: str | None = None,
 ) -> EvaluationResult:
+    from . import practice_session
     correlation_id = new_correlation_id()
     config = _require_bot_config(db, user_id=user_id, bot_config_id=bot_config_id, lock_for_update=True)
     if str(config.strategy_type) == "topbot_adaptive":
@@ -1050,6 +1052,9 @@ def start_bot_run(
         account_id=int(config.account_id),
     )
     resolved_dry_run = effective_dry_run(requested_dry_run=dry_run)
+    scheduled = None
+    if schedule_version and (resolved_dry_run or not continuous or not confirm_live_order_routing):
+        raise ValueError(practice_accounts.DENIED)
     if not resolved_dry_run:
         _require_strategy_available(str(config.strategy_type))
         from .topbot_mathematical import selected, require_live_worker
@@ -1064,10 +1069,15 @@ def start_bot_run(
             raise ValueError(shared_account_block.code)
         if account.archived_at is not None or _looks_like_live_funded_account(account):
             raise ValueError(practice_accounts.DENIED)
-        approval = practice_accounts.probe(client, user_id, int(config.account_id),
-                                           config_id=practice_accounts.review_config(config))
-        if account.name != approval.provider_name:
-            raise ValueError(practice_accounts.DENIED)
+        if schedule_version:
+            scheduled = practice_session.prepare_start(db, config, client, schedule_version)
+        else:
+            if practice_session.has_schedule(config):
+                raise ValueError(practice_accounts.DENIED)
+            approval = practice_accounts.probe(client, user_id, int(config.account_id),
+                                               config_id=practice_accounts.review_config(config))
+            if account.name != approval.provider_name:
+                raise ValueError(practice_accounts.DENIED)
     now = datetime.now(timezone.utc)
     config.enabled = True
     config.updated_at = now
@@ -1155,7 +1165,14 @@ def start_bot_run(
         raise ValueError("bot_run_start_conflict: another request already started this bot") from exc
     # The enabled config and running audit row must be durable before evaluation
     # releases its database connection for market-provider I/O.
-    db.commit()
+    if scheduled:
+        practice_session.bind_start(scheduled, run)
+    try:
+        db.commit()
+    except Exception:
+        if scheduled:
+            practice_session.end_schedule(run.id)
+        raise
     if str(config.strategy_type) == "topbot_adaptive":
         from .topbot_audit import record
         record(user_id, config.account_id, "run_started", config_id=config.id, run_id=run.id,
@@ -11683,11 +11700,12 @@ def evaluate_risk_gates(
         live_preflight_required and perform_live_preflight and preflight is not None
     )
     if authoritative_entry_risk_required and not position_reducing and account_automation_eligible is True:
+        from .practice_session import settings_match
         try:
             approval = practice_accounts.verify(user_id, int(config.account_id), preflight.provider_accounts,
                                                 preflight.provider_probe_started,
                                                 config_id=practice_accounts.review_config(config))
-            if account.name != approval.provider_name or account.archived_at is not None:
+            if account.name != approval.provider_name or account.archived_at is not None or not settings_match(config):
                 raise ValueError(practice_accounts.DENIED)
             if dispatch is not None:
                 dispatch.entry = approval
@@ -13259,12 +13277,14 @@ def _create_order_attempt(
 
 def _submit_order_attempt(*, client: ProjectXClient, order_attempt: BotOrderAttempt,
                           approval: practice_accounts.PracticeApproval | None, decision=None) -> None:
+    from .practice_session import permits_run
     from .projectx_client import OrderWindowClosed
     from .topbot_audit import EntrySignalExpired, client_for
     request_payload = order_attempt.raw_request or {}
     def permitted():
         return (approval is not None and order_attempt.account_id == request_payload.get("accountId")
                 and (approval.config_id is None or approval.config_id == order_attempt.bot_config_id)
+                and (approval.config_id is None or permits_run(approval.config_id, order_attempt.bot_run_id))
                 and approval.current(order_attempt.user_id, order_attempt.account_id))
 
     if not permitted():

@@ -160,6 +160,21 @@ it("explains the open-position pause and keeps yesterday's risk event in history
   expect(banner.getByRole("button", { name: "Stop new entries" })).toBeTruthy();
 });
 
+it.each([true, false])("distinguishes scheduled waiting from a verified Practice session (%s)", async verified => {
+  const end = "2026-12-29T19:30:00Z";
+  vi.mocked(botsApi.getActivity).mockResolvedValue({
+    ...activity, runs: [{ ...activity.runs[0], dry_run: false }],
+    practice_review: { approved: true, expires_at: end, session_verified: verified,
+      session_ends: [end], provider_name: "PRAC-V2-123-456", version: "a".repeat(32) },
+    decisions: [{ id: 51, bot_config_id: 10, account_id: 1, bot_run_id: 1, action: "HOLD",
+      reason: "Prior session", created_at: "2026-01-01T12:00:00Z", candle_timestamp: null }] as BotActivity["decisions"],
+  });
+  render(<MemoryRouter><BotPage /></MemoryRouter>);
+  await waitFor(() => expect(botStatus().textContent).toBe(verified ? "Practice session verified" : "Practice scheduled"));
+  if (!verified) expect(screen.queryByText(/Decision update overdue/)).toBeNull();
+  expect(stopButton().disabled).toBe(false);
+});
+
 it("shows green only for a confirmed running bot and healthy worker", async () => {
   render(<MemoryRouter><BotPage /></MemoryRouter>);
   expect(screen.getByRole("heading", { name: "TopBot" })).not.toBeNull();

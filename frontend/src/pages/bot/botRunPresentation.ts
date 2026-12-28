@@ -48,6 +48,10 @@ export function botRunStatus(bot: BotConfig | null, activity: BotActivity | null
     return { label: "Re-arm required", variant: "warning" as const };
   }
   if (run?.status === "running" && bot.enabled) {
+    const review = activity.practice_review;
+    if (!run.dry_run && review?.approved && review.session_ends?.length) {
+      return { label: review.session_verified ? "Practice session verified" : "Practice scheduled", variant: "positive" as const };
+    }
     return { label: run.dry_run ? "Dry Run active" : "Live Run active", variant: "positive" as const };
   }
   if (run?.status === "blocked" || run?.status === "error") {

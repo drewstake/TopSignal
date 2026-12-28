@@ -283,6 +283,8 @@ class PracticeReviewIn(BaseModel):
     confirmed_practice_owner: StrictBool = False
     confirmed_direct_device: StrictBool = False
     confirmed_no_copier: StrictBool = False
+    session_ends: list[datetime] = Field(default_factory=list, max_length=5)
+    confirmed_automatic_entries: StrictBool = False
 
     @model_validator(mode="after")
     def require_review(self):
@@ -291,6 +293,10 @@ class PracticeReviewIn(BaseModel):
             and self.expires_at and self.expires_at.tzinfo
         ):
             raise ValueError("Confirm the Practice account, personal device, copier and session cutoff.")
+        if (bool(self.session_ends) != self.confirmed_automatic_entries
+                or self.session_ends and (self.action != "approve" or self.expires_at != self.session_ends[-1]
+                                          or any(end.tzinfo is None for end in self.session_ends))):
+            raise ValueError("Confirm automatic Practice entries for the displayed sessions.")
         return self
 
 
@@ -299,6 +305,8 @@ class PracticeReviewOut(BaseModel):
     provider_name: str
     approved: bool
     expires_at: datetime | None
+    session_ends: list[datetime] = Field(default_factory=list)
+    session_verified: bool = False
 
 
 class TopBotStartIn(BaseModel):
@@ -306,9 +314,12 @@ class TopBotStartIn(BaseModel):
 
     dry_run: StrictBool = True
     confirm_live_order_routing: StrictBool = False
+    schedule_version: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
 
     @model_validator(mode="after")
     def require_live_confirmation(self):
+        if self.schedule_version and self.dry_run:
+            raise ValueError("Scheduled runs require explicit Practice routing.")
         if not self.dry_run and not self.confirm_live_order_routing:
             raise ValueError("Live Run requires explicit order-routing confirmation")
         return self

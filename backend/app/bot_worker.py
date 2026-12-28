@@ -16,7 +16,7 @@ from uuid import uuid4
 
 from .bot_worker_settings import BotWorkerSettings, worker_bool_env
 from .bot_diagnostics import error_frames, event as diagnostic_event
-from .services import practice_accounts
+from .services import practice_accounts, practice_session
 
 from sqlalchemy import case, func, or_
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
@@ -740,6 +740,18 @@ class BotWorkerRuntime:
                 return {"evaluated": False, "provider_ok": False}
 
             state = dict(run.raw_state) if isinstance(run.raw_state, dict) else {}
+            schedule = None
+            if state.get("practice_schedule") is True:
+                schedule = practice_session.schedule_state(run, config)
+                if (not _background_live_execution_enabled() or state.get("practice_auto_resume_pending")
+                        or (schedule == "verify" and (str(run.user_id), int(run.account_id)) in blocked_accounts)):
+                    schedule = "blocked"
+                if schedule in ("expired", "blocked"):
+                    config.enabled = False
+                    transition_bot_run(run, "stopped" if schedule == "expired" else "blocked",
+                                       reason=f"practice_schedule_{schedule}", now=now)
+                    db.commit()
+                    return {"evaluated": False, "provider_ok": False}
             if startup_recovery:
                 state["worker_recovered_at"] = now.isoformat()
                 state["worker_recovered_stale_heartbeat"] = _heartbeat_is_stale(
@@ -793,10 +805,12 @@ class BotWorkerRuntime:
             reviewed_until = None
             ticket = None
             marks = None
-            if wall:
+            if wall and schedule in (None, "ready"):
                 if profit_guard_live:
-                    from .services import practice_session
                     reviewed_until = practice_session.reviewed_until(config)
+                    if schedule and not reviewed_until:
+                        db.commit()
+                        return {"evaluated": False, "provider_ok": False}
                 filled = reclaim.filled_levels(db, run, now)
                 ticket = reclaim.checkpoint(run, config, self._wake_for_entry, now, filled,
                                             reviewed_until=reviewed_until)
@@ -827,13 +841,21 @@ class BotWorkerRuntime:
         # A protected position or scheduled entry pause must not suppress the
         # read-only connectivity probe. Otherwise readiness expires even while
         # independent position management is successfully contacting the broker.
-        if probe_provider and user_id not in probed_users:
+        opening = schedule == "verify" and not account_blocked
+        if opening or (probe_provider and user_id not in probed_users):
             probed_users.add(user_id)
             try:
+                started = monotonic()
                 accounts = client.list_accounts(only_active_accounts=False)
                 self._refresh_account_classifications(user_id, accounts, datetime.now(timezone.utc))
+                if schedule:
+                    practice_session.check_provider(run_id, client, accounts, started, opening=opening)
+                    if opening:
+                        self._check_scheduled_run(run_id, accounts=accounts, started=started)
             except Exception as exc:
                 route(ticket, "provider_check_failed")
+                if schedule and (opening or isinstance(exc, ValueError)):
+                    self._check_scheduled_run(run_id, block="practice_verification_failed")
                 self._schedule_provider_retry(user_id, exc)
                 raise
             provider_ok = True
@@ -845,6 +867,10 @@ class BotWorkerRuntime:
             from .services.topbot_depth import feed
             feed.ensure(user_id, archive_contract, client, dom_params.get("imbalance_threshold", .1),
                         persistence_seconds=30 if wall else dom_params.get("persistence_seconds", 30))
+            if schedule in ("waiting", "verify"):
+                # Keep the running bot's capture and independent protection alive.
+                # Only a verified cycle may attach a detector for a fresh approach.
+                return {"evaluated": False, "provider_ok": provider_ok}
             if profit_guard_live and _background_live_execution_enabled():
                 from .services import topbot_profit_guard
                 if wall and isinstance(client, ProjectXClient):
@@ -871,6 +897,10 @@ class BotWorkerRuntime:
                     logger.warning("topbot_profit_guard_unavailable", extra={"bot_run_id": run_id})
                     route(ticket, "daily_limits_unavailable")
                     return {"evaluated": False, "provider_ok": False}
+                if schedule and guard["trigger"]:
+                    self._check_scheduled_run(run_id, block="practice_daily_stop")
+                    route(ticket, guard["trigger"])
+                    return {"evaluated": False, "provider_ok": True}
                 if roll_target and not guard.get("has_open_position"):
                     monitor = self._delivery_monitors.setdefault(run_id, DeliveryMonitor())
                     token = BotWorkerLeaseToken(
@@ -1110,6 +1140,27 @@ class BotWorkerRuntime:
             return {"evaluated": False, "provider_ok": provider_ok, "lease_lost": True}
         self._clear_provider_retry(user_id)
         return {"evaluated": True, "provider_ok": True, "lease_lost": False}
+
+    def _check_scheduled_run(self, run_id, *, accounts=None, started=None, block=None):
+        """A delayed check cannot approve or stop a replacement run."""
+        with self.session_factory() as db:
+            row = (db.query(BotRun, BotConfig).join(BotConfig, BotConfig.id == BotRun.bot_config_id)
+                   .filter(BotRun.id == run_id, BotRun.status == "running").with_for_update().one_or_none())
+            if row is None:
+                return
+            run, config = row
+            if not (run.raw_state or {}).get("practice_schedule"):
+                return
+            reason = block or _run_disarm_reason(run, config)
+            if not reason:
+                try:
+                    practice_session.verify_open(db, run, config, accounts, started)
+                except ValueError:
+                    reason = "practice_verification_failed"
+            if reason:
+                config.enabled = False
+                transition_bot_run(run, "blocked", reason=reason)
+            db.commit()
 
     def _validate_practice_resume(self, run_id, user_id, account_id, client, now):
         from .services import bot_service
@@ -1941,6 +1992,7 @@ def _active_armed_run_count(db: Session) -> int:
 def _practice_auto_resume_authorized(run: BotRun, config: BotConfig) -> bool:
     from .services.topbot_strategy import selected
     return (not bool(run.dry_run) and _run_disarm_reason(run, config) is None
+            and not (run.raw_state or {}).get("practice_schedule")
             and str(run.user_id) == str(config.user_id) and run.account_id == config.account_id
             and config.strategy_type == "topbot_adaptive" and selected(config.strategy_params)
             and config.strategy_params.get("practice_auto_resume") is True
