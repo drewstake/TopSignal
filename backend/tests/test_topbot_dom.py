@@ -388,6 +388,13 @@ def test_reviewed_wall_position_deadline_requires_verified_protection(db_session
                                                         "initial_stop_points": 50, "take_profit_points": 70})
     config.trading_end_time = "14:30"
     plan = runner_plan(prepared, exit_mode="fixed", params=config.strategy_params, config=config)
+    if afternoon:
+        # Current entries cannot use a later review. Reconstruct an existing
+        # order from the prior version to check its saved management policy.
+        assert "reviewed_entry_cutoff" not in plan and datetime.fromisoformat(plan["deadline"]) == end
+        plan.update(deadline=close.isoformat(), reviewed_entry_cutoff=close.isoformat(),
+                    session_cutoff=close.isoformat())
+        plan["runner"]["cutoff_policy"] = "equity_close"
     snapshot = topbot_study.entry_snapshot(config, account=entry.account_id, contract=entry.contract_id,
                                            side=entry.side, quantity=1, plan=plan, now=prepared)
     assert datetime.fromisoformat(plan["deadline"]) == expiry

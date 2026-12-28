@@ -80,10 +80,10 @@ def session_cutoff(now, hours=None, *, reviewed_until=None):
         hours = equity_window(now)
     if not hours:
         return now
-    if reviewed_until is not None:
-        return min(reviewed_until, position_cutoff(now))
     _, cutoff = runner_window(now)
-    return min(cutoff, datetime.fromtimestamp(hours[1], timezone.utc))
+    cutoff = min(cutoff, datetime.fromtimestamp(hours[1], timezone.utc))
+    # A review can shorten the runner window. A position deadline cannot extend it.
+    return min(cutoff, reviewed_until) if reviewed_until is not None else cutoff
 
 
 def position_cutoff(prepared):

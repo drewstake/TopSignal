@@ -19,7 +19,6 @@ from ..auth import get_authenticated_user
 from ..models import Account, BotConfig, BotOrderAttempt, BotRun
 from . import practice_accounts as practice
 from . import topbot_audit, topbot_reclaim
-from .topbot_session import RUNNER_CLOSE
 from .trading_day import TRADING_TZ
 
 
@@ -69,8 +68,10 @@ def active_name(owner, account_id, config_id):
         if not review:
             return None
         scope = review.scope
+        now = _now()
         if ((owner, account_id, config_id) == (scope.owner, scope.account_id, scope.config_id)
-                and review.reviewed_at <= _now() < review.expires_at and monotonic() < review.deadline
+                and review.reviewed_at <= now < review.expires_at <= topbot_reclaim.session_cutoff(now)
+                and monotonic() < review.deadline
                 and scope.pinned()):
             return scope.name
         return None
@@ -102,20 +103,15 @@ def _candidate(db, config, *, lock=False):
     return scope if scope.pinned() else None
 
 
-def _cutoffs(config, now):
-    """Offer the regular preset first. Only an explicit review can select today's later close."""
+def _cutoff(config, now):
+    """Offer one entry expiry, only while an entry can still pass the buffer."""
     try:
         end = time.fromisoformat(config.trading_end_time)
     except (TypeError, ValueError):
-        return ()
+        return None
     local_end = datetime.combine(now.astimezone(TRADING_TZ).date(), end, TRADING_TZ)
-    regular = min(topbot_reclaim.session_cutoff(now), local_end.astimezone(timezone.utc))
-    options = [regular]
-    if end == RUNNER_CLOSE:
-        close = topbot_reclaim.position_cutoff(now)
-        if close > regular:
-            options.append(close)
-    return tuple(t for t in options if now + timedelta(seconds=topbot_reclaim.LAST_ENTRY_BUFFER) <= t)
+    cutoff = topbot_reclaim.session_cutoff(now, reviewed_until=local_end.astimezone(timezone.utc))
+    return cutoff if now + timedelta(seconds=topbot_reclaim.LAST_ENTRY_BUFFER) <= cutoff else None
 
 
 def status(db, config):
@@ -126,10 +122,8 @@ def status(db, config):
     with _lock:
         now = _now()
         active = active_name(scope.owner, scope.account_id, scope.config_id) == scope.name
-        options = (_review.expires_at,) if active else _cutoffs(config, now)
         return dict(version=_version, provider_name=scope.name, approved=active,
-                    expires_at=options[0] if options else None,
-                    extended_expires_at=options[1] if len(options) > 1 else None)
+                    expires_at=_review.expires_at if active else _cutoff(config, now))
 
 
 def _stopped(db, owner, account_id, config_id, *, lock=False):
@@ -158,7 +152,7 @@ def change(db, owner, account_id, payload, client_factory):
     approve = payload.action == "approve"
     if approve:
         now = _now()
-        if active_name(owner, account_id, config.id) or payload.expires_at not in _cutoffs(config, now):
+        if active_name(owner, account_id, config.id) or payload.expires_at != _cutoff(config, now):
             raise ValueError(practice.DENIED)
         # Factory releases the DB transaction before the single read-only observation.
         client = client_factory(db, user_id=owner)
@@ -180,7 +174,7 @@ def change(db, owner, account_id, payload, client_factory):
         if approve:
             end = payload.expires_at.astimezone(timezone.utc)
             row = practice.check_observation(account_id, scope.name, accounts, started)
-            if row.get("is_visible") is not True or end not in _cutoffs(config, now):
+            if row.get("is_visible") is not True or end != _cutoff(config, now):
                 raise ValueError(practice.DENIED)
             review = Review(scope, now, end, monotonic() + (end - now).total_seconds())
             topbot_audit.record(owner, account_id, "practice_review_confirmed", config_id=config.id,

@@ -211,19 +211,20 @@ def fake_run(**kwargs):
     return SimpleNamespace(user_id=USER_A, account_id=9001, bot_config_id=40, id=1, raw_state=kwargs)
 
 
-def test_afternoon_signal_requires_review_at_detection_evaluation_and_recheck(monkeypatch):
+def test_late_review_cannot_extend_detection_evaluation_or_recheck(monkeypatch):
     close = NOW.replace(hour=21)
-    last = close - timedelta(seconds=126)
+    last = close.replace(hour=19, minute=30) - timedelta(seconds=126)
     now = last - timedelta(seconds=1)
     run = fake_run()
     config = SimpleNamespace(contract_id=CONTRACT_ID)
-    assert not approach(monkeypatch, run, now)[2]
+    assert not approach(monkeypatch, run, NOW.replace(hour=20), reviewed_until=close)[2]
     _, detector, wakes = approach(monkeypatch, run, now, reviewed_until=close)
     assert wakes == [1]
     wall.release(wall.checkpoint(run, config, lambda: None, last, {}, reviewed_until=close))
     quote = wall.snapshot(USER_A, 9001, CONTRACT_ID, now=last)
     assert quote["ready"]
-    assert strategy.evaluate([], strategy_params=PARAMS, observation=quote, now=last).action == "HOLD"
+    assert strategy.evaluate([], strategy_params=PARAMS, observation=quote,
+                             now=last + timedelta(milliseconds=1), reviewed_until=close).action == "HOLD"
     assert strategy.evaluate([], strategy_params=PARAMS, observation=quote, now=last, reviewed_until=close).action == "BUY"
     assert not wall.snapshot(USER_A, 9001, CONTRACT_ID, now=last + timedelta(milliseconds=1))["ready"]
     wall.checkpoint(run, config, lambda: None, last, {})
@@ -400,7 +401,7 @@ def test_wall_settings_survive_start_on_another_delivery(db_session, monkeypatch
 
 
 @pytest.mark.parametrize("scenario", ["weaken", "incomplete", "expired", "session", "legacy", "take_profit", "initial_stop",
-                                      "reviewed_take_profit", "reviewed_initial_stop", "reviewed_afternoon"])
+                                      "reviewed_take_profit", "reviewed_initial_stop", "reviewed_late_expiry"])
 def test_broker_dispatch_brackets_and_session_close(db_session, monkeypatch, open_exchange_session, scenario):
     armed, client, token, _ = _arm_dom(db_session, monkeypatch)
     config = armed.config
@@ -423,10 +424,10 @@ def test_broker_dispatch_brackets_and_session_close(db_session, monkeypatch, ope
     if reviewed:
         from app.services import practice_session
         expiry = now + timedelta(hours=1)
-        if scenario == "reviewed_afternoon":
-            # Force the legacy window closed through the real adapter, risk gates and fake broker.
+        if scenario == "reviewed_late_expiry":
+            # A stale later approval cannot make the provider retry deadline later.
             monkeypatch.setattr("app.services.topbot_session.runner_window",
-                                lambda *a, **kw: (now - timedelta(hours=4), now - timedelta(minutes=10)))
+                                lambda *a, **kw: (now - timedelta(hours=4), now + timedelta(hours=1)))
             expiry = now + timedelta(minutes=90)
             monkeypatch.setattr(wall, "equity_window", lambda dt: (now.timestamp()-3600, expiry.timestamp()))
         monkeypatch.setattr(practice_session, "reviewed_until", lambda config: expiry)
@@ -506,7 +507,8 @@ def test_broker_dispatch_brackets_and_session_close(db_session, monkeypatch, ope
         assert entry.raw_request["strategySnapshot"]["rules"]["exit"]["cutoff_policy"] == "equity_close"
         assert datetime.fromisoformat(plan["deadline"]) == now + timedelta(minutes=90)
         monkeypatch.setattr(practice_session, "reviewed_until", lambda config: None)
-        assert check((cutoff-fill).total_seconds() - (1 if scenario == "reviewed_afternoon" else 0))["status"] == "pending"
+        assert cutoff <= now + timedelta(hours=1)
+        assert check((cutoff-fill).total_seconds())["status"] == "pending"
         assert not client.close_position_calls
         assert len(client.open_orders) == 2
         scenario = scenario.removeprefix("reviewed_")
@@ -532,5 +534,6 @@ def test_broker_dispatch_brackets_and_session_close(db_session, monkeypatch, ope
             assert closed["hold_seconds"] == held and closed["exit_price"] == price
             assert not client.close_position_calls
             return
-        assert check((cutoff-fill).total_seconds())["runner_exit_reason"] == "session_cutoff"
+        safety_close = now + timedelta(minutes=90) if reviewed else cutoff
+        assert check((safety_close-fill).total_seconds())["runner_exit_reason"] == "session_cutoff"
     assert client.close_position_calls == [dict(account_id=9001, contract_id=CONTRACT_ID)]

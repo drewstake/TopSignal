@@ -299,7 +299,6 @@ class PracticeReviewOut(BaseModel):
     provider_name: str
     approved: bool
     expires_at: datetime | None
-    extended_expires_at: datetime | None = None
 
 
 class TopBotStartIn(BaseModel):

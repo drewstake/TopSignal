@@ -118,7 +118,7 @@ export function BotRunControl({ accountId, configId, review, stopId, startBlock,
       title={controlNote ?? undefined}
       aria-description={controlNote ?? undefined}
       onClick={() => void act()}>{busy ? "Updating…" : stopId != null ? "Stop new entries" : "Start practice bot"}</button>}
-    {reviewing && <PracticeReview key={`${accountId}:${configId}:${review.version}:${review.expires_at}:${review.extended_expires_at}`}
+    {reviewing && <PracticeReview key={`${accountId}:${configId}:${review.version}:${review.expires_at}`}
       accountId={accountId} configId={configId} review={review} busy={busy} blocked={startBlock !== null}
       onChange={changeReview} />}
     {controlNote && disabled && !busy && <small>{controlNote}</small>}
@@ -178,7 +178,7 @@ export function TopBotStrategyPanel({ accountId, bot, demoMode, versionLabels }:
     {fixed && <p className="topbot-muted">{persistentFixed ? "Fixed exits stay selected across sessions and restarts. Open trades keep their saved exit settings." : "Applies to new entries. Trailing exits resume for new entries next session; open trades keep their saved exit settings."}</p>}
     <p className="topbot-muted">{reclaim && future?.reviewed_entry_cutoff
       ? `Last approved entry today at ${lastWallEntry(future.reviewed_entry_cutoff)}. `
-      : reclaim && future && !future.bot_enabled ? "Check today’s entry window when you review the Practice account. "
+      : reclaim && future && !future.bot_enabled ? "Entry approval ends by 2:30 PM ET. "
       : future?.trading_start_time && future.trading_end_time &&
       `TopBot trades from ${future.trading_start_time} to ${future.trading_end_time} New York time. `}
       {reclaim ? <>New entries stop 126 seconds before the cutoff. {positionCutoff

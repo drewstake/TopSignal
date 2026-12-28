@@ -13291,12 +13291,17 @@ def _submit_order_attempt(*, client: ProjectXClient, order_attempt: BotOrderAtte
         request_payload = {**request_payload, "entryEvidence": evidence}
         order_attempt.raw_request = request_payload
         submission_options["submit_before"] = _as_utc(datetime.fromisoformat(request_payload["timeExit"]["deadline"]))
-        if reclaim.selected(rules) and "reviewed_entry_cutoff" in request_payload["timeExit"]:
+        if reclaim.selected(rules):
             # ProjectX checks this even after authentication and on a permitted retry.
             # The detector admits the exact boundary, while submit_before is exclusive.
-            last = _as_utc(datetime.fromisoformat(request_payload["timeExit"]["reviewed_entry_cutoff"]))
-            submission_options["submit_before"] = min(submission_options["submit_before"],
-                last - timedelta(seconds=reclaim.LAST_ENTRY_BUFFER) + timedelta(microseconds=1))
+            plan = request_payload["timeExit"]
+            prepared = _as_utc(datetime.fromisoformat(plan["prepared_at"]))
+            reviewed = _as_utc(datetime.fromisoformat(plan.get("reviewed_entry_cutoff", plan["deadline"])))
+            cutoff = reclaim.session_cutoff(prepared, reviewed_until=reviewed)
+            submission_options["submit_before"] = min(
+                submission_options["submit_before"],
+                cutoff - timedelta(seconds=reclaim.LAST_ENTRY_BUFFER) + timedelta(microseconds=1),
+            )
 
         def check_at_dispatch():
             params = normalize_params(rules)

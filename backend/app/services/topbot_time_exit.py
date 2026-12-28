@@ -103,14 +103,18 @@ def _protected_wall_cutoff(plan, snapshot, prepared):
     try:
         saved = datetime.fromisoformat(plan["session_cutoff"])
         reviewed = datetime.fromisoformat(plan["reviewed_entry_cutoff"])
+        # Validate the recorded entry using its own window, including positions
+        # from older releases. Today's entry policy never rewrites a saved exit.
+        hours = reclaim.equity_window(prepared)
+        safety_close = min(saved, reclaim.position_cutoff(prepared))
         if (saved.tzinfo is None or reviewed.tzinfo is None or reviewed > saved
                 or plan["session_cutoff"] != snapshot.get("session_cutoff")
                 or plan["reviewed_entry_cutoff"] != snapshot.get("reviewed_entry_cutoff")
-                or not reclaim.entry_open(prepared, reviewed_until=reviewed)):
+                or not hours or prepared.timestamp() < hours[0]
+                or prepared + timedelta(seconds=reclaim.LAST_ENTRY_BUFFER) > min(reviewed, safety_close)):
             return None
     except (KeyError, ValueError, TypeError):
         return None
-    safety_close = min(saved, reclaim.position_cutoff(prepared))
     return min(reviewed, safety_close), safety_close
 
 

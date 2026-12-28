@@ -28,17 +28,17 @@ it("describes bracket and safety exits for new wall trades", async () => {
   expect(screen.getByText(/New entries stop 126 seconds before the cutoff/)).toBeTruthy();
   expect(screen.getByText(/Account profit target.*TopBot loss stop.*Only trades opened by this bot/)).toBeTruthy();
 });
-it("distinguishes the afternoon entry cutoff from an older trade's deadline", async () => {
+it("distinguishes the regular entry cutoff from the safety close and an older trade's deadline", async () => {
   vi.mocked(botsApi.getTopBotStatistics).mockResolvedValue({ ...stats, exit_settings: {
     ...stats.exit_settings!,
-    future_entries: { ...fixedFuture, trading_start_time: "09:30", trading_end_time: "16:00",
-      reviewed_entry_cutoff: "2026-12-28T21:00:00Z",
+    future_entries: { ...fixedFuture, trading_start_time: "09:30", trading_end_time: "14:30",
+      reviewed_entry_cutoff: "2026-12-28T19:30:00Z",
       protected_position_cutoff: "2026-12-28T21:00:00Z" },
     open_trades: [{ entry_id: 7, exit_mode: "fixed", exit_deadline: "2026-12-28T19:30:00Z" }],
   } });
   render(<TopBotStrategyPanel accountId={123}
     bot={{ id: 39, strategy_params: { revision: "qqq_wall_reclaim_v2" } } as BotConfig} demoMode={false} />);
-  expect(await screen.findByText(/3:57:54 PM ET.*verified stop and target.*4:00 PM ET/)).toBeTruthy();
+  expect(await screen.findByText(/2:27:54 PM ET.*verified stop and target.*4:00 PM ET/)).toBeTruthy();
   expect(screen.getByText(/Open entry 7.*Scheduled close 2:30 PM ET/)).toBeTruthy();
   expect(screen.queryByText(/closes any open position it manages at the cutoff/)).toBeNull();
 });
@@ -184,23 +184,22 @@ it("never routes orders or fetches practice stats in demo mode", () => {
 });
 
 const review = { version: "a".repeat(32), provider_name: "PRAC-V2-123-456",
-  approved: false, expires_at: "2026-12-28T21:00:00Z" };
+  approved: false, expires_at: "2026-12-28T19:30:00Z" };
 
-it("defaults to regular hours and only extends this review on explicit selection", async () => {
+it("ignores stale afternoon options and honors an early close", () => {
   const change = vi.spyOn(botsApi, "reviewTopBot").mockReturnValue(new Promise(() => {}));
-  const options = { ...review, expires_at: "2026-12-28T19:30:00Z", extended_expires_at: review.expires_at };
+  const options = { ...review, expires_at: "2026-12-24T18:00:00Z", extended_expires_at: "2026-12-24T21:00:00Z" };
   const view = render(<BotRunControl accountId={123} configId={44} stopId={null} startBlock={null}
     demoMode={false} onChanged={vi.fn()} review={options} />);
   const dialog = view.container.querySelector("dialog")!;
   dialog.showModal = () => { dialog.open = true; };
   dialog.close = () => { dialog.open = false; };
   fireEvent.click(screen.getByRole("button", { name: "Review practice account" }));
-  expect(screen.getByText(/Last entry 2:27:54 PM ET/)).toBeTruthy();
-  expect(screen.getByRole("button", { name: "Approve until 2:30 PM ET" })).toBeTruthy();
-  for (const box of screen.getAllByRole("checkbox")) fireEvent.click(box);
-  expect(screen.getByText(/Last entry 3:57:54 PM ET/)).toBeTruthy();
-  fireEvent.click(screen.getByRole("button", { name: "Approve until 4:00 PM ET" }));
-  expect(change).toHaveBeenCalledWith(123, expect.objectContaining({ expires_at: review.expires_at }));
+  expect(screen.getByText(/Last entry 12:57:54 PM ET/)).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Approve until 1:00 PM ET" })).toBeTruthy();
+  expect(screen.queryByText(/Allow afternoon entries/)).toBeNull();
+  expect(screen.queryByRole("button", { name: "Approve until 4:00 PM ET" })).toBeNull();
+  expect(change).not.toHaveBeenCalled();
 });
 
 it("requires all three confirmations and a separate Start after a new account poll", async () => {
@@ -214,9 +213,9 @@ it("requires all three confirmations and a separate Start after a new account po
   dialog.showModal = () => { dialog.open = true; };
   dialog.close = () => { dialog.open = false; };
   fireEvent.click(screen.getByRole("button", { name: "Review practice account" }));
-  expect(screen.getByText(/protected trade can stay open after entries stop/)).toBeTruthy();
-  expect(screen.getByText(/Last entry 3:57:54 PM ET/)).toBeTruthy();
-  const approve = screen.getByRole("button", { name: "Approve until 4:00 PM ET" }) as HTMLButtonElement;
+  expect(screen.getByText(/verified stop and target stays open when entry approval ends/)).toBeTruthy();
+  expect(screen.getByText(/Last entry 2:27:54 PM ET/)).toBeTruthy();
+  const approve = screen.getByRole("button", { name: "Approve until 2:30 PM ET" }) as HTMLButtonElement;
   expect(screen.queryByRole("button", { name: "Start practice bot" })).toBeNull();
   const boxes = screen.getAllByRole("checkbox");
   expect(boxes).toHaveLength(3);
@@ -245,6 +244,7 @@ it("keeps Stop available during a review and blocks stale or unavailable approva
   const props = { accountId: 123, configId: 44, stopId: null, startBlock: null, demoMode: false, onChanged: vi.fn() };
   const view = render(<BotRunControl {...props} review={{ ...review, expires_at: null }} />);
   expect(screen.queryByRole("button")).toBeNull();
+  expect(screen.getByText(/Entries are closed.*still manages protected trades/)).toBeTruthy();
   view.rerender(<BotRunControl {...props} review={review} startBlock="Worker unavailable" />);
   fireEvent.click(screen.getByRole("button", { name: "Review practice account" }));
   expect(change).not.toHaveBeenCalled();

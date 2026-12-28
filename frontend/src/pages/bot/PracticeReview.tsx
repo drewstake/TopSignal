@@ -14,26 +14,22 @@ export function PracticeReview({ accountId, configId, review, busy, blocked, onC
   const [owner, setOwner] = useState(false);
   const [direct, setDirect] = useState(false);
   const [noCopy, setNoCopy] = useState(false);
-  const [extended, setExtended] = useState(false);
-  const { version, extended_expires_at } = review;
-  const expires_at = extended && extended_expires_at ? extended_expires_at : review.expires_at;
-  if (!expires_at) return <small>Practice review is closed for this session.</small>;
+  const { version, expires_at } = review;
+  if (!expires_at) return <small>Entries are closed for this session. TopBot still manages protected trades.</small>;
   const end = easternTime(Date.parse(expires_at));
   if (review.approved) return <small>Last entry {lastWallEntry(expires_at)} · Approved until {end} · <button className="underline" disabled={busy}
     onClick={() => void onChange({ config_id: configId, version, action: "revoke" })}>Revoke approval</button></small>;
 
   return <>
     <button className="topbot-run-button" disabled={busy || blocked}
-      onClick={() => { setExtended(false); setOwner(false); setDirect(false); setNoCopy(false); dialog.current?.showModal(); }}>
+      onClick={() => { setOwner(false); setDirect(false); setNoCopy(false); dialog.current?.showModal(); }}>
       {busy ? "Verifying…" : "Review practice account"}
     </button>
     <dialog className="practice-review" ref={dialog} aria-labelledby="practice-heading">
       <h2 id="practice-heading">Review practice account</h2>
       <p>Check account {accountId} in TopstepX. Approval ends today at {end} or when the service restarts.</p>
-      {extended_expires_at && <label><input type="checkbox" checked={extended} onChange={e => setExtended(e.target.checked)} />
-        Allow afternoon entries through {lastWallEntry(extended_expires_at)} today.</label>}
       <p><strong>Last entry {lastWallEntry(expires_at)}.</strong> TopBot reserves the final 126 seconds.</p>
-      <p>A protected trade can stay open after entries stop. TopBot manages it until the stop, target, a risk limit or the safety close, normally 4 PM ET.</p>
+      <p>A trade with a verified stop and target stays open when entry approval ends. TopBot manages it until a stop, target, risk limit or the safety close, normally 4 PM ET.</p>
       <label><input type="checkbox" checked={owner} onChange={e => setOwner(e.target.checked)} />
         <span>I own {review.provider_name} and verified it is a Practice account.</span></label>
       <label><input type="checkbox" checked={noCopy} onChange={e => setNoCopy(e.target.checked)} />

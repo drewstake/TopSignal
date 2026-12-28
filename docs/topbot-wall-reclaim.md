@@ -8,7 +8,7 @@ The profit target still uses whole-account P&L. Account exposure, working orders
 
 ## Signal
 
-- Start at 09:30 New York. Reserve the final 126 seconds before the selected session cutoff. The regular preset ends at 14:30. A separate afternoon review can extend that session to the equity close. Normal exchange, daily P&L, position, account and worker checks still apply.
+- Start at 09:30 New York. Entry approval ends by 14:30, with the final 126 seconds reserved. Normal exchange, daily P&L, position, account and worker checks still apply.
 - Sample the worker's continuous MNQ book on incoming updates at least 250 ms apart. Require an uncrossed book, ten levels on each side and both best quotes at most two seconds old. A reset, a sequence break or a missing clock second clears the approach.
 - Use the current owner's successfully archived same-day QQQ publication for the exact MNQ delivery. Require both rank-one call and put levels, synchronized inputs less than 20 seconds old and contributing quotes less than 30 seconds old. Incomplete refreshes and unavailable inputs block entry. The [options study](options-study.md) and later historical downloads cannot trigger trades.
 - While a complete same-day refresh is being saved, both publications must pass the checks above. If both primary strikes match, the previous committed levels remain usable. If only the opposite strike changes, an existing approach, touch or confirmed signal can continue on its own unchanged strike and option type. This exception cannot start a new setup. The original prices and expiration deadlines still apply. A failed write or feed interruption blocks entries until a successful refresh commits.
@@ -47,9 +47,9 @@ try {
 
 The default is one MNQ and a fixed broker bracket of 24 points of risk and 36 points to target (96 and 144 ticks). Each order saves its configured stop and target. There is no trailing or break-even adjustment.
 
-Only the host-pinned Practice account can select afternoon entries. With the bot stopped, use **Review practice account**. The regular choice allows entries through 14:27:54 New York. For afternoon trading, select the later window and confirm the displayed expiry. Once the regular window has passed, only the later choice is offered. On a normal day the last possible entry is 15:57:54 and approval expires at 16:00. Select **Start practice bot** separately. The choice applies only to this session and clears on restart. An existing approval never extends itself.
+With the host-pinned Practice bot stopped, select **Review practice account** and confirm the displayed expiry. Select **Start practice bot** separately. Approval lasts for this session and clears on restart. The latest possible entry on a normal day is 14:27:54 New York. Approval expires at 14:30. The API rejects later approvals and closes review once the last possible entry has passed.
 
-Both choices respect the earlier of the equity close and the buffered futures flat deadline. A 13:00 equity close moves the last possible entry to 12:57:54. An earlier custom limit stays in force. The worker checks the reviewed window during detection and evaluation and again before dispatch, including broker retries.
+Earlier account limits, the equity close and the buffered futures flat deadline can shorten the entry window. A 13:00 equity close moves the last possible entry to 12:57:54. The worker checks the window during detection and evaluation and again before dispatch, including broker retries.
 
 Every new fixed wall order under an interactive review saves its entry cutoff and the safety close. The worker keeps the entry cutoff until it verifies the fill, stop and target before that deadline. It then manages the position until a bracket fill, a risk exit or the safety close, normally 16:00 New York.
 

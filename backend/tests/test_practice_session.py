@@ -98,52 +98,69 @@ def test_only_the_current_pinned_wall_review_can_save_a_later_position_cutoff(fi
     assert not session.active_name(OWNER, 101, 11)
 
 
-def test_extended_review_is_explicit_bounded_and_not_a_preference(fixture, monkeypatch):
+def test_practice_review_cannot_use_the_protected_position_deadline_for_entries(fixture, monkeypatch):
     from app.services.topbot_runner import runner_plan
     from app.services.topbot_study_report import exit_settings
     db, client, _, _ = fixture
     config = db.get(BotConfig, 11)
     config.strategy_params = {**config.strategy_params, "exit_mode": "fixed"}
     db.commit()
-    now = END + timedelta(minutes=30)
+    now = END - timedelta(minutes=5)
     monkeypatch.setattr(session, "_now", lambda: now)
     status = session.status(db, config)
-    assert status["expires_at"] == CLOSE and not status["approved"] and not status["extended_expires_at"]
-    for invalid in (END, CLOSE + timedelta(seconds=1), CLOSE - timedelta(minutes=1)):
+    assert status["expires_at"] == END and not status["approved"] and "extended_expires_at" not in status
+    for invalid in (CLOSE, END + timedelta(seconds=1), CLOSE - timedelta(minutes=1)):
         with pytest.raises(HTTPException):
             main.review_account_topbot(101, request(expires_at=invalid), db)
     client.list_accounts.assert_not_called()
-    main.review_account_topbot(101, request(expires_at=CLOSE), db)
-    assert session.reviewed_until(config) == CLOSE and not config.enabled
+    main.review_account_topbot(101, request(), db)
+    assert session.reviewed_until(config) == END and not config.enabled
     assert config.trading_end_time == "14:30"
     order = runner_plan(now, exit_mode="fixed", params=config.strategy_params, config=config)
-    assert order["deadline"] == order["reviewed_entry_cutoff"] == order["session_cutoff"] == CLOSE.isoformat()
+    assert order["deadline"] == order["reviewed_entry_cutoff"] == END.isoformat()
+    assert order["session_cutoff"] == CLOSE.isoformat()
     settings = exit_settings(db, OWNER, 101, [], now=now)["future_entries"]
-    assert settings["trading_end_time"] == "16:00"
+    assert settings["trading_end_time"] == "14:30"
+    assert settings["reviewed_entry_cutoff"] == END.isoformat()
     assert settings["protected_position_cutoff"] == CLOSE.isoformat()
-    monkeypatch.setattr(session, "_now", lambda: CLOSE)
+    monkeypatch.setattr(session, "_now", lambda: END)
     assert not session.reviewed_until(config)
     assert session.status(db, config)["expires_at"] is None
 
 
+@pytest.mark.parametrize("at", [END - timedelta(seconds=125), END, END + timedelta(minutes=30)])
+def test_late_review_fails_before_provider_read_even_with_later_config(fixture, monkeypatch, at):
+    db, client, _, _ = fixture
+    config = db.get(BotConfig, 11)
+    config.trading_end_time = "16:00"
+    db.commit()
+    monkeypatch.setattr(session, "_now", lambda: at)
+    assert session.status(db, config)["expires_at"] is None
+    for expiry in (END, CLOSE):
+        with pytest.raises(HTTPException):
+            main.review_account_topbot(101, request(expires_at=expiry), db)
+    client.list_accounts.assert_not_called()
+    assert session._review is None
+
+
 def test_review_cannot_cross_last_entry_during_provider_read(fixture, monkeypatch):
     db, client, _, _ = fixture
-    monkeypatch.setattr(session, "_now", lambda: CLOSE - timedelta(seconds=127))
+    monkeypatch.setattr(session, "_now", lambda: END - timedelta(seconds=127))
 
     def delayed(**kwargs):
-        monkeypatch.setattr(session, "_now", lambda: CLOSE - timedelta(seconds=125))
+        monkeypatch.setattr(session, "_now", lambda: END - timedelta(seconds=125))
         return [ROW]
 
     client.list_accounts.side_effect = delayed
     with pytest.raises(HTTPException):
-        main.review_account_topbot(101, request(expires_at=CLOSE), db)
+        main.review_account_topbot(101, request(), db)
     assert session._review is None and client.list_accounts.call_count == 1
 
 
 def test_approval_requires_separate_start_and_never_grants_manual_or_restart_access(fixture):
     db, client, pin, audit = fixture
     config = db.get(BotConfig, 11)
-    assert session.status(db, config) == dict(approved=False, expires_at=END, extended_expires_at=CLOSE,
+    assert session.status(db, config) == dict(approved=False, expires_at=END,
                                              provider_name=NAME, version="a"*32)
     assert not practice.reviewed_name(OWNER, 101, config_id=11)
     client.list_accounts.assert_not_called()
@@ -248,14 +265,12 @@ def test_wrong_scope_or_cutoff_never_calls_projectx(fixture, monkeypatch, reason
     if reason == "early":
         monkeypatch.setattr(session, "_now", lambda: NOW.replace(day=24))
         assert session.status(db, config)["expires_at"] == NOW.replace(day=24, hour=18)
-        assert session.status(db, config)["extended_expires_at"] is None
     if reason == "holiday":
         monkeypatch.setattr(session, "_now", lambda: NOW.replace(day=25))
         assert session.status(db, config)["expires_at"] is None
     if reason == "earlier_limit":
         config.trading_end_time = "13:15"
         assert session.status(db, config)["expires_at"] == END.replace(hour=18, minute=15)
-        assert session.status(db, config)["extended_expires_at"] is None
     db.commit()
     with pytest.raises(HTTPException):
         main.review_account_topbot(102 if reason == "account" else 101,

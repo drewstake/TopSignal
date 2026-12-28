@@ -81,13 +81,13 @@ def test_worker_checks_depth_after_io_and_preserves_entry_gates(
         assert evaluations == [side]
 
 
-@pytest.mark.parametrize("afternoon,reviewed", [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize("afternoon,reviewed", [(False, False), (False, True), (True, False), (True, True)])
 def test_neutral_wall_reclaim_wakes_worker_once_between_candles(session_factory, monkeypatch, afternoon, reviewed):
     from app.services import practice_session, topbot_profit_guard, topbot_reclaim as reclaim
 
     now = datetime(2026, 12, 17, 20 if afternoon else 15, 12, 35, tzinfo=timezone.utc)
     end = now.replace(hour=21, minute=0, second=0) if reviewed else None
-    _seed_run(session_factory, started_at=now - timedelta(minutes=30), dry_run=not afternoon)
+    _seed_run(session_factory, started_at=now - timedelta(minutes=30), dry_run=not (afternoon or reviewed))
     monkeypatch.setattr(practice_session, "reviewed_until", lambda config: end)
     monkeypatch.setattr(worker, "_background_live_execution_enabled", lambda: True)
     monkeypatch.setattr(topbot_profit_guard, "poll", lambda *args, **kw: {"trigger": None})
@@ -128,7 +128,7 @@ def test_neutral_wall_reclaim_wakes_worker_once_between_candles(session_factory,
     monkeypatch.setattr(worker, 'evaluate_bot_config', evaluate)
     arguments = dict(run_id=1, now=now, startup_recovery=False,
                      blocked_accounts=set(), probe_provider=False, probed_users=set())
-    expected = not afternoon or reviewed
+    expected = not afternoon
     assert runtime._process_run(**arguments)['evaluated'] is expected
     assert windows == [end]
     assert not runtime._process_run(**arguments)['evaluated']
