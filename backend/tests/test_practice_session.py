@@ -23,7 +23,7 @@ OWNER = "00000000-0000-0000-0000-000000000001"
 NAME = "PRAC-V2-123-456"
 NOW = datetime(2026, 12, 28, 15, tzinfo=timezone.utc)
 END = NOW.replace(hour=19, minute=30)
-CLOSE = NOW.replace(hour=21)
+CLOSE = NOW.replace(hour=21, minute=7)
 ROW = dict(id=101, name=NAME, simulated=True, is_visible=True, can_trade=True, status="ACTIVE")
 
 
@@ -85,9 +85,9 @@ def test_only_the_current_pinned_wall_review_can_save_a_later_position_cutoff(fi
     assert "session_cutoff" not in plan()
     main.review_account_topbot(101, request(), db)
     approved = plan()
-    assert approved["runner"]["cutoff_policy"] == "equity_close"
+    assert approved["runner"]["cutoff_policy"] == "protected_1607_et"
     assert datetime.fromisoformat(approved["deadline"]) == END
-    assert datetime.fromisoformat(approved["session_cutoff"]) == NOW.replace(hour=21)
+    assert datetime.fromisoformat(approved["session_cutoff"]) == CLOSE
     assert "session_cutoff" not in plan(END - timedelta(seconds=125))
     assert "session_cutoff" not in runner_plan(NOW, exit_mode="fixed", params=config.strategy_params)
     config.account_id = 102
@@ -109,7 +109,7 @@ def test_practice_review_cannot_use_the_protected_position_deadline_for_entries(
     monkeypatch.setattr(session, "_now", lambda: now)
     status = session.status(db, config)
     assert status["expires_at"] == END and not status["approved"] and "extended_expires_at" not in status
-    for invalid in (CLOSE, END + timedelta(seconds=1), CLOSE - timedelta(minutes=1)):
+    for invalid in (CLOSE, END + timedelta(seconds=1), CLOSE.replace(minute=0), CLOSE - timedelta(minutes=1)):
         with pytest.raises(HTTPException):
             main.review_account_topbot(101, request(expires_at=invalid), db)
     client.list_accounts.assert_not_called()

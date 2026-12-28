@@ -33,12 +33,12 @@ it("distinguishes the regular entry cutoff from the safety close and an older tr
     ...stats.exit_settings!,
     future_entries: { ...fixedFuture, trading_start_time: "09:30", trading_end_time: "14:30",
       reviewed_entry_cutoff: "2026-12-28T19:30:00Z",
-      protected_position_cutoff: "2026-12-28T21:00:00Z" },
+      protected_position_cutoff: "2026-12-28T21:07:00Z" },
     open_trades: [{ entry_id: 7, exit_mode: "fixed", exit_deadline: "2026-12-28T19:30:00Z" }],
   } });
   render(<TopBotStrategyPanel accountId={123}
     bot={{ id: 39, strategy_params: { revision: "qqq_wall_reclaim_v2" } } as BotConfig} demoMode={false} />);
-  expect(await screen.findByText(/2:27:54 PM ET.*verified stop and target.*4:00 PM ET/)).toBeTruthy();
+  expect(await screen.findByText(/2:27:54 PM ET.*verified stop and target.*4:07 PM ET/)).toBeTruthy();
   expect(screen.getByText(/Open entry 7.*Scheduled close 2:30 PM ET/)).toBeTruthy();
   expect(screen.queryByText(/closes any open position it manages at the cutoff/)).toBeNull();
 });
@@ -214,6 +214,7 @@ it("requires all three confirmations and a separate Start after a new account po
   dialog.close = () => { dialog.open = false; };
   fireEvent.click(screen.getByRole("button", { name: "Review practice account" }));
   expect(screen.getByText(/verified stop and target stays open when entry approval ends/)).toBeTruthy();
+  expect(screen.getByText(/safety close at 4:07 PM ET on regular days.*Short sessions close earlier/)).toBeTruthy();
   expect(screen.getByText(/Last entry 2:27:54 PM ET/)).toBeTruthy();
   const approve = screen.getByRole("button", { name: "Approve until 2:30 PM ET" }) as HTMLButtonElement;
   expect(screen.queryByRole("button", { name: "Start practice bot" })).toBeNull();

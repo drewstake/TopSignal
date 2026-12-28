@@ -15,6 +15,7 @@ from .topbot_reclaim_review import Review, observe as log_review, writer
 REVISION = "qqq_wall_reclaim_v2"
 FILL_COOLDOWN = 126
 LAST_ENTRY_BUFFER = 126
+POSITION_POLICY = "protected_1607_et"
 
 
 def selected(params):
@@ -86,13 +87,20 @@ def session_cutoff(now, hours=None, *, reviewed_until=None):
     return min(cutoff, reviewed_until) if reviewed_until is not None else cutoff
 
 
-def position_cutoff(prepared):
+def position_cutoff(prepared, *, policy=POSITION_POLICY):
     """Safety close for a protected wall position, anchored to the entry date."""
     from .topbot_session import CLOSE_BUFFER, flat_deadline
     hours = equity_window(prepared)
     if not hours:
         return prepared
-    return min(datetime.fromtimestamp(hours[1], timezone.utc), flat_deadline(prepared) - CLOSE_BUFFER)
+    equity_close = datetime.fromtimestamp(hours[1], TRADING_TZ)
+    regular = equity_close.replace(hour=16, minute=0, second=0, microsecond=0)
+    # Only new plans on a full session may run past the equity close.
+    # Keep the earlier close on short days and for saved equity_close plans.
+    close = min(equity_close, regular)
+    if policy == POSITION_POLICY and equity_close == regular:
+        close = regular.replace(minute=7)
+    return min(close.astimezone(timezone.utc), flat_deadline(prepared) - CLOSE_BUFFER)
 
 
 def entry_open(now, *, reviewed_until=None):

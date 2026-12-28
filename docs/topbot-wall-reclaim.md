@@ -51,7 +51,9 @@ With the host-pinned Practice bot stopped, select **Review practice account** an
 
 Earlier account limits, the equity close and the buffered futures flat deadline can shorten the entry window. A 13:00 equity close moves the last possible entry to 12:57:54. The worker checks the window during detection and evaluation and again before dispatch, including broker retries.
 
-Every new fixed wall order under an interactive review saves its entry cutoff and the safety close. The worker keeps the entry cutoff until it verifies the fill, stop and target before that deadline. It then manages the position until a bracket fill, a risk exit or the safety close, normally 16:00 New York.
+Every new fixed wall order under an interactive review saves its entry cutoff and the safety close. The worker keeps the entry cutoff until it verifies the fill, stop and target before that deadline. It then manages the position until a bracket fill, a risk exit or the safety close.
+
+On regular days the worker begins closing any remaining protected position at 16:07 New York. This leaves three minutes before [Topstep's 16:10 deadline](https://help.topstep.com/en/articles/8284206-when-and-what-products-can-i-trade). Earlier buffered futures limits still apply. A shortened equity session keeps its earlier close without the extra seven minutes. Existing orders saved under the equity-close rule remain capped at the equity close.
 
 Review expiry or stopping new entries leaves position management active. The Bot page shows the saved close time for each open position. Daily limits, protection checks and close verification remain in force. Polling, disconnects, reconciliation and slippage can delay exits or increase losses.
 

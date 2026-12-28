@@ -95,9 +95,10 @@ def _protected_wall_cutoff(plan, snapshot, prepared):
     from . import topbot_reclaim as reclaim
     rules = snapshot.get("rules") or {}
     runner = plan["runner"]
+    policy = runner.get("cutoff_policy")
     if (plan.get("hold_seconds") or runner.get("exit_mode") != "fixed"
-            or runner.get("cutoff_policy") != "equity_close"
-            or (rules.get("exit") or {}).get("cutoff_policy") != "equity_close"
+            or policy not in ("equity_close", reclaim.POSITION_POLICY)
+            or (rules.get("exit") or {}).get("cutoff_policy") != policy
             or not reclaim.selected(rules.get("entry"))):
         return None
     try:
@@ -106,7 +107,7 @@ def _protected_wall_cutoff(plan, snapshot, prepared):
         # Validate the recorded entry using its own window, including positions
         # from older releases. Today's entry policy never rewrites a saved exit.
         hours = reclaim.equity_window(prepared)
-        safety_close = min(saved, reclaim.position_cutoff(prepared))
+        safety_close = min(saved, reclaim.position_cutoff(prepared, policy=policy))
         if (saved.tzinfo is None or reviewed.tzinfo is None or reviewed > saved
                 or plan["session_cutoff"] != snapshot.get("session_cutoff")
                 or plan["reviewed_entry_cutoff"] != snapshot.get("reviewed_entry_cutoff")

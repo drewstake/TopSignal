@@ -29,7 +29,7 @@ export function PracticeReview({ accountId, configId, review, busy, blocked, onC
       <h2 id="practice-heading">Review practice account</h2>
       <p>Check account {accountId} in TopstepX. Approval ends today at {end} or when the service restarts.</p>
       <p><strong>Last entry {lastWallEntry(expires_at)}.</strong> TopBot reserves the final 126 seconds.</p>
-      <p>A trade with a verified stop and target stays open when entry approval ends. TopBot manages it until a stop, target, risk limit or the safety close, normally 4 PM ET.</p>
+      <p>A trade with a verified stop and target stays open when entry approval ends. TopBot manages it until a stop, target, risk limit or the safety close at 4:07 PM ET on regular days. Short sessions close earlier.</p>
       <label><input type="checkbox" checked={owner} onChange={e => setOwner(e.target.checked)} />
         <span>I own {review.provider_name} and verified it is a Practice account.</span></label>
       <label><input type="checkbox" checked={noCopy} onChange={e => setNoCopy(e.target.checked)} />

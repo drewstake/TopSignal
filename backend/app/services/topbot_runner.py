@@ -34,7 +34,7 @@ def runner_plan(now=None, *, exit_mode="trailing", params=None, config=None):
             # Freeze both boundaries. Losing the review must stop entries without
             # rewriting the obligations of an order already at the broker.
             plan["deadline"] = plan["reviewed_entry_cutoff"] = reclaim.session_cutoff(now, reviewed_until=end).isoformat()
-            plan["runner"]["cutoff_policy"] = "equity_close"
+            plan["runner"]["cutoff_policy"] = reclaim.POSITION_POLICY
             plan["session_cutoff"] = reclaim.position_cutoff(now).isoformat()
     return plan
 

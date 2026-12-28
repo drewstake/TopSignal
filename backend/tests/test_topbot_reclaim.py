@@ -431,7 +431,7 @@ def test_broker_dispatch_brackets_and_session_close(db_session, monkeypatch, ope
             expiry = now + timedelta(minutes=90)
             monkeypatch.setattr(wall, "equity_window", lambda dt: (now.timestamp()-3600, expiry.timestamp()))
         monkeypatch.setattr(practice_session, "reviewed_until", lambda config: expiry)
-        monkeypatch.setattr(wall, "position_cutoff", lambda dt: now + timedelta(minutes=90))
+        monkeypatch.setattr(wall, "position_cutoff", lambda dt, **kw: now + timedelta(minutes=90))
     book, detector, _ = approach(monkeypatch, armed.run, now-timedelta(seconds=1),
                                  weight=0 if scenario == "weaken" else 1, reviewed_until=expiry)
     ticket = wall.checkpoint(armed.run, config, lambda: None, now, wall.filled_levels(db_session, armed.run, now),
@@ -504,7 +504,7 @@ def test_broker_dispatch_brackets_and_session_close(db_session, monkeypatch, ope
     assert plan["runner"]["confirmed_target"] == 20038.25
     if reviewed:
         assert call["submit_before"] == cutoff - timedelta(seconds=126) + timedelta(microseconds=1)
-        assert entry.raw_request["strategySnapshot"]["rules"]["exit"]["cutoff_policy"] == "equity_close"
+        assert entry.raw_request["strategySnapshot"]["rules"]["exit"]["cutoff_policy"] == "protected_1607_et"
         assert datetime.fromisoformat(plan["deadline"]) == now + timedelta(minutes=90)
         monkeypatch.setattr(practice_session, "reviewed_until", lambda config: None)
         assert cutoff <= now + timedelta(hours=1)

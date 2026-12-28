@@ -39,8 +39,9 @@ def test_runner_saves_session_flatten_cutoff(value, deadline, mode):
 
 
 @pytest.mark.parametrize("day,entry_end,position_end", [
-    ("2026-07-07", "14:30", "16:00"),
-    ("2026-12-28", "14:30", "16:00"),
+    ("2026-07-07", "14:30", "16:07"),
+    ("2026-12-28", "14:30", "16:07"),
+    ("2026-11-27", "13:00", "13:00"),
     ("2026-12-24", "13:00", "13:00"),
     ("2026-12-25", "10:00", "10:00"),
 ])
@@ -52,8 +53,18 @@ def test_wall_position_window_does_not_extend_entries_or_short_sessions(day, ent
 
     assert session_cutoff(local("10:00")) == local(entry_end)
     assert position_cutoff(local("10:00")) == local(position_end)
+    assert position_cutoff(local("10:00"), policy="equity_close") == min(local("16:00"), local(position_end))
     assert not entry_open(local(entry_end))
     assert not entry_open(local("15:00"))
+    assert not entry_open(local("16:06"))
+
+
+def test_wall_position_close_is_clamped_by_an_earlier_buffered_futures_limit(monkeypatch):
+    from app.services.topbot_reclaim import position_cutoff
+    prepared = datetime(2026, 12, 29, 11, tzinfo=ET)
+    limit = prepared.replace(hour=16, minute=5)
+    monkeypatch.setattr("app.services.topbot_session.flat_deadline", lambda now: limit)
+    assert position_cutoff(prepared) == limit - timedelta(minutes=2)
 
 
 @pytest.mark.parametrize("day,end", [("2026-12-28", "14:30"), ("2026-07-07", "14:30"), ("2026-12-24", "13:00")])
