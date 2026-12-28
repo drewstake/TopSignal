@@ -745,9 +745,14 @@ def test_flat_obligation_never_manages_a_later_position(db_session, dom_entry, m
         def unavailable(*args):
             raise TimeoutError("History offline")
         monkeypatch.setattr(topbot_runner, "finalize", unavailable)
-    assert not process_time_exit(db_session, entry_id=entry_id, client=client, worker_lease_token=token, now=at)
+    # The later trade is two simulated seconds after flat verification. Keep
+    # the observation on that clock even if journal I/O takes longer on CI.
+    assert not process_time_exit(db_session, entry_id=entry_id, client=client, worker_lease_token=token, clock=lambda: at)
     if restart == "rollback":
         db_session.rollback()
+        operation = f"exit:{entry_id}:{bot_service._as_utc(entry.created_at).isoformat()}"
+        evidence, verified_at, _ = topbot_audit.exit_evidence(entry, operation)
+        assert evidence == "flat_verified" and datetime.fromisoformat(verified_at) == at
     else:
         assert entry.raw_request["timeExit"]["status"] == ("review" if restart == "ambiguous" else "accounting")
         db_session.commit()
