@@ -90,6 +90,29 @@ def exit_plan(now=None, *, decision_at=None):
             "horizon_minutes": 15, "attempts": 0, "reconciliation_cycles": 0}
 
 
+def _protected_wall_cutoff(plan, snapshot, prepared):
+    """Only a new, explicitly saved fixed-wall policy can outlive the entry window."""
+    from . import topbot_reclaim as reclaim
+    rules = snapshot.get("rules") or {}
+    runner = plan["runner"]
+    if (plan.get("hold_seconds") or runner.get("exit_mode") != "fixed"
+            or runner.get("cutoff_policy") != "equity_close"
+            or (rules.get("exit") or {}).get("cutoff_policy") != "equity_close"
+            or not reclaim.selected(rules.get("entry")) or not reclaim.entry_open(prepared)):
+        return None
+    try:
+        saved = datetime.fromisoformat(plan["session_cutoff"])
+        if saved.tzinfo is None or plan["session_cutoff"] != snapshot.get("session_cutoff"):
+            return None
+    except (KeyError, ValueError, TypeError):
+        return None
+    return min(saved, reclaim.position_cutoff(prepared))
+
+
+def _verified_bracket(runner):
+    return all(runner.get(k) for k in ("entry_at", "confirmed_stop", "confirmed_target"))
+
+
 def _read_entry_order(service, client, entry, now):
     orders = client.search_orders(
         account_id=entry.account_id,
@@ -169,14 +192,24 @@ def process_time_exit(db, *, entry_id, client, worker_lease_token, now=None, clo
                 bot_run_id=entry.bot_run_id, account_id=entry.account_id, severity="critical",
                 code="exit_review_required", message=plan["last_error"],
                 raw_payload={"entry_order_attempt_id": entry.id}))
+    extend_to = None
     if is_runner and plan["status"] == "pending":
         from .topbot_session import runner_window
         # Manage this entry using its saved hours, even after an account settings change.
-        limits = (request.get("strategySnapshot") or {}).get("risk_limits") or {}
+        snapshot = request.get("strategySnapshot") or {}
+        limits = snapshot.get("risk_limits") or {}
         trading_hours = (limits.get("trading_start_time"), limits.get("trading_end_time"))
         prepared = service._as_utc(datetime.fromisoformat(plan["prepared_at"]))
         opens, closes = runner_window(prepared, symbol=entry.contract_id, trading_hours=trading_hours)
         cutoff = prepared if prepared < opens else closes
+        protected_cutoff = _protected_wall_cutoff(plan, snapshot, prepared)
+        if protected_cutoff is not None:
+            # A restart must honor the saved position window only after a
+            # verified fill and both owned children. Never defer reconciliation.
+            if _verified_bracket(plan["runner"]):
+                cutoff = protected_cutoff
+            elif service._as_utc(datetime.fromisoformat(plan["deadline"])) == cutoff < protected_cutoff:
+                extend_to = protected_cutoff
         if plan.get("hold_seconds") and cutoff < service._as_utc(datetime.fromisoformat(plan["session_cutoff"])):
             plan["session_cutoff"] = cutoff.isoformat()
         if cutoff < service._as_utc(datetime.fromisoformat(plan["deadline"])):
@@ -420,6 +453,10 @@ def process_time_exit(db, *, entry_id, client, worker_lease_token, now=None, clo
                         deadline = service._as_utc(datetime.fromisoformat(plan["deadline"]))
                 now = utc()
                 if not flatten_runner and now < deadline:
+                    # A successful fixed-bracket check verified both broker
+                    # children before the entry deadline. Save this transition once.
+                    if extend_to is not None and _verified_bracket(plan["runner"]):
+                        plan["deadline"] = extend_to.isoformat()
                     save()
                     return False
             if is_runner and now >= deadline:

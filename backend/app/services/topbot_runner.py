@@ -12,7 +12,7 @@ from .topbot_depth import feed, utc
 from .topbot_audit import record, scope, client_for
 
 
-def runner_plan(now=None, *, exit_mode="trailing", params=None):
+def runner_plan(now=None, *, exit_mode="trailing", params=None, config=None):
     from .topbot_session import runner_window
     from . import topbot_reclaim as reclaim
     now = now or datetime.now(timezone.utc)
@@ -22,11 +22,20 @@ def runner_plan(now=None, *, exit_mode="trailing", params=None):
         cutoff = reclaim.session_cutoff(now)
     else:
         _, cutoff = runner_window(now)
-    return {"status": "pending", "deadline": cutoff.isoformat(),
+    plan = {"status": "pending", "deadline": cutoff.isoformat(),
             "prepared_at": now.isoformat(), "attempts": 0, "reconciliation_cycles": 0,
             "runner": {"version": 1, "exit_mode": exit_mode, "take_profit_points": (params or {}).get("take_profit_points", 25) if exit_mode == "fixed" else None,
                        "initial_stop_points": (params or {}).get("initial_stop_points", 25), "activation_points": 25,
                        "trail_points": 25, "stats_status": "awaiting_fill"}}
+    if config is not None and exit_mode == "fixed" and reclaim.selected(params) and reclaim.entry_open(now):
+        from .practice_accounts import review_config
+        from .practice_session import active_name
+        # Only the host-pinned Practice runner with a current interactive review.
+        # The original deadline still governs an unfilled or unprotected order.
+        if review_config(config) and active_name(str(config.user_id), config.account_id, config.id):
+            plan["runner"]["cutoff_policy"] = "equity_close"
+            plan["session_cutoff"] = reclaim.position_cutoff(now).isoformat()
+    return plan
 
 
 def desired_stop(side, entry_price, mfe_points, current_stop):
@@ -432,7 +441,8 @@ def cost_summary(broker_fees, gross_points, exit_at, contract_id, commissions=No
 def statistics_item(row):
     plan = row.raw_request["timeExit"]
     item = {"entry_id": row.id, "side": row.side, "attempt_status": getattr(row, "status", None),
-            **plan["runner"], "exit_status": plan.get("status"), "exit_error": plan.get("last_error")}
+            **plan["runner"], "exit_status": plan.get("status"), "exit_error": plan.get("last_error"),
+            "exit_deadline": plan.get("deadline")}
     from .topbot_study import classify
     item.update(classify(row.raw_request))
     from .trading_day import trading_day_key

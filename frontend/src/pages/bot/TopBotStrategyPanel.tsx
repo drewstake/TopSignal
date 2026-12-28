@@ -18,11 +18,11 @@ type RunnerTrade = {
   attempt_status?: string; display_status?: { kind: string; label: string; reason: string | null };
 };
 export type FutureExitSettings = { exit_mode: "fixed" | "trailing"; take_profit_points: number | null; initial_stop_points: number;
-  trading_start_time?: string; trading_end_time?: string;
+  trading_start_time?: string; trading_end_time?: string; protected_position_cutoff?: string | null;
   trail_activation_points: number | null; trail_points: number | null; persistent: boolean; fixed_bracket_session: string | null;
   bot_enabled: boolean; source: string };
 export type OpenTradeProtection = { entry_id: number; side?: string; exit_mode?: string; take_profit_points?: number | null;
-  initial_stop_points?: number; confirmed_stop?: number | null; confirmed_target?: number | null };
+  initial_stop_points?: number; confirmed_stop?: number | null; confirmed_target?: number | null; exit_deadline?: string | null };
 export type TopBotStatistics = {
   depth?: { ready: boolean; reason: string; bid_total?: number; ask_total?: number; imbalance?: number; persistence_seconds?: number; evidence?: RecordingEvidence } | null;
   scope: string; items: RunnerTrade[]; closed_trades: number; wins: number; losses: number; net_pnl_usd: number;
@@ -36,11 +36,19 @@ function futureLabel(future: FutureExitSettings) {
     ? `Fixed stop ${future.initial_stop_points} pts · Take-profit ${future.take_profit_points} pts · No trailing${future.persistent || !future.fixed_bracket_session ? "" : ` · Session ${future.fixed_bracket_session} only`}`
     : `Initial stop ${future.initial_stop_points} pts · Trail ${future.trail_points} pts after +${future.trail_activation_points} · No fixed trade target`;
 }
+function cutoffTime(value?: string | null) {
+  if (!value || !Number.isFinite(Date.parse(value))) return null;
+  return new Date(value).toLocaleTimeString("en-US", {
+    timeZone: "America/New_York", hour: "numeric", minute: "2-digit",
+  }) + " ET";
+}
 function protectionLabel(trade: OpenTradeProtection) {
   const saved = trade.exit_mode === "fixed" ? `fixed take-profit ${trade.take_profit_points ?? "—"} / stop ${trade.initial_stop_points ?? "—"} pts`
     : `trailing, initial stop ${trade.initial_stop_points ?? "—"} pts`;
   const broker = [trade.confirmed_stop != null ? `stop ${trade.confirmed_stop}` : null, trade.confirmed_target != null ? `target ${trade.confirmed_target}` : null].filter(Boolean).join(", ");
-  return `Open entry ${trade.entry_id}: saved ${saved}${broker ? ` · broker-confirmed ${broker}` : " · broker prices not yet confirmed"}`;
+  const deadline = cutoffTime(trade.exit_deadline);
+  return `Open entry ${trade.entry_id}: saved ${saved}${broker ? ` · broker-confirmed ${broker}` : " · broker prices not yet confirmed"}` +
+    (deadline ? ` · Scheduled close ${deadline}` : "");
 }
 const duration = (value: number | null | undefined) => value == null ? "—" : `${(value / 60).toFixed(1)}m`;
 const number = (value: number | undefined) => value == null ? "—" : value.toFixed(2);
@@ -127,6 +135,7 @@ export function TopBotStrategyPanel({ accountId, bot, demoMode, versionLabels }:
   const [error, setError] = useState<string | null>(null);
   const visible = usePageVisibility();
   const future = stats?.exit_settings?.future_entries ?? null;
+  const positionCutoff = cutoffTime(future?.protected_position_cutoff);
   const fixed = future?.exit_mode === "fixed";
   const persistentFixed = Boolean(future?.persistent);
   const following = bot?.strategy_params?.imbalance_direction === "following";
@@ -169,8 +178,11 @@ export function TopBotStrategyPanel({ accountId, bot, demoMode, versionLabels }:
     {fixed && <p className="topbot-muted">{persistentFixed ? "Fixed exits stay selected across sessions and restarts. Open trades keep their saved exit settings." : "Applies to new entries. Trailing exits resume for new entries next session; open trades keep their saved exit settings."}</p>}
     <p className="topbot-muted">{future?.trading_start_time && future.trading_end_time &&
       `TopBot trades from ${future.trading_start_time} to ${future.trading_end_time} New York time. `}
-      {reclaim ? "New entries stop 126 seconds before the cutoff. " : "At the cutoff it stops entering. "}
-      TopBot closes any open position it manages at the cutoff. Exchange early closes can shorten the window.</p>
+      {reclaim ? <>New entries stop 126 seconds before the cutoff. {positionCutoff
+        ? `For new trades with a verified stop and target, TopBot schedules a close at ${positionCutoff}.`
+        : "Open trades keep their saved close times."}</>
+        : "At the cutoff TopBot stops entering and closes any open position it manages."}
+      {" "}Exchange early closes can shorten the window.</p>
     {stats?.depth && <p className="topbot-muted">Entry check: {stats.depth.ready
       ? `${stats.depth.bid_total} bid / ${stats.depth.ask_total} ask · ${((stats.depth.imbalance ?? 0) * 100).toFixed(1)}% imbalance` +
         (reclaim ? " · Confirmed reclaim" : ` · ${(stats.depth.persistence_seconds ?? 0).toFixed(0)}s sustained`)

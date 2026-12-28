@@ -82,9 +82,11 @@ def exit_settings(db, owner, account, items, now=None):
     if config is not None and selected(config.strategy_params):
         params = config.strategy_params or {}
         mode = exit_mode(params, now)
-        plan = runner_plan(now, exit_mode=mode, params=params)["runner"]
+        order = runner_plan(now, exit_mode=mode, params=params, config=config)
+        plan = order["runner"]
         opens = runner_open_time((config.trading_start_time, config.trading_end_time))
         future = {"exit_mode": mode, "take_profit_points": plan["take_profit_points"],
+                  "protected_position_cutoff": order.get("session_cutoff"),
                   "trading_start_time": opens.isoformat(timespec="minutes"), "trading_end_time": RUNNER_CLOSE.isoformat(timespec="minutes"),
                   "initial_stop_points": plan["initial_stop_points"],
                   "trail_activation_points": plan["activation_points"] if mode == "trailing" else None,
@@ -100,7 +102,7 @@ def exit_settings(db, owner, account, items, now=None):
         if item.get("entry_at") and item.get("stats_status") in {"open", "awaiting_exit_fill"}:
             open_trades.append({k: item.get(k) for k in ("entry_id", "side", "entry_price", "exit_mode", "take_profit_points",
                                 "initial_stop_points", "activation_points", "trail_points", "confirmed_stop",
-                                "confirmed_target", "stop_verified_at")} |
+                                "confirmed_target", "stop_verified_at", "exit_deadline")} |
                                {"source": "Saved with this order at entry; confirmed prices are broker read-backs"})
     return {"future_entries": future, "open_trades": open_trades, "as_of": now.isoformat()}
 

@@ -13223,7 +13223,7 @@ def _create_order_attempt(
     if execution_mode == "live" and str(config.strategy_type) == "topbot_adaptive" and dom_selected(config.strategy_params):
         from .topbot_runner import runner_plan
         request_payload["timeExit"] = runner_plan(exit_mode=(decision.raw_payload or {}).get("exit_mode", "trailing"),
-                                                  params=config.strategy_params)
+                                                  params=config.strategy_params, config=config)
         from .topbot_evidence import binding
         payload = decision.raw_payload or {}
         request_payload["entryEvidence"] = {"implementation": binding(),

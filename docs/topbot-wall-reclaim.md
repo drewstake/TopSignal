@@ -45,9 +45,13 @@ try {
 
 ## Exits and review
 
-Start with one MNQ and a fixed broker bracket of 24 points of risk and 36 points to target (96 and 144 ticks). No trailing or break-even adjustment. New trades have no holding timer. They stay open until the stop or target fills, subject to daily limits, protection checks and the session cutoff. The worker requests a close at the earlier of the TopBot cutoff (normally 14:30 New York) and the equity session cutoff, including early closes. The 126-second wait only affects entry eligibility. Polling, disconnects, reconciliation and slippage can delay exits or increase losses.
+The default is one MNQ and a fixed broker bracket of 24 points of risk and 36 points to target (96 and 144 ticks). Each order saves its configured stop and target. There is no trailing or break-even adjustment.
 
-Older orders retain their own exit plans. Historical time exits and the original development replay used a two-minute timer. Keep these separate when comparing exit policies.
+Entry approval ends by 14:30 New York. The final 126 seconds remain reserved. Only new fixed wall orders under an interactive review for the host-pinned Practice account save a separate position deadline. The worker keeps the original entry deadline until it verifies the fill, stop and target before that deadline. It then manages the position until a bracket fill, a risk exit or the earlier of the equity close (normally 16:00 New York) and the buffered futures flat deadline. Early closes still apply.
+
+Review expiry or stopping new entries leaves position management active. The Bot page shows the saved close time for each open position. Daily limits, protection checks and close verification remain in force. Polling, disconnects, reconciliation and slippage can delay exits or increase losses.
+
+Older orders retain their own exit plans. Orders outside the interactive review and the separate sampled wall simulations still use the earlier entry cutoff. Historical time exits and the original development replay used a two-minute timer. Keep these separate when comparing exit policies.
 
 The entry audit records the frozen strike, side, mapped price, publication time, approach, touch, confirmation, depth evidence, rechecks and versioned settings. The runner saves verified fills and exit reasons. Filter by strategy version when reviewing results. Account totals include older strategies. The separate 25-point comparison study excludes trades with different initial risk.
 

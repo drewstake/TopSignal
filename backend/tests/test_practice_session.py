@@ -73,6 +73,30 @@ def request(**changes):
     return PracticeReviewIn(**{**fields, **changes})
 
 
+def test_only_the_current_pinned_wall_review_can_save_a_later_position_cutoff(fixture, monkeypatch):
+    from app.services.topbot_runner import runner_plan
+    db, _, _, _ = fixture
+    config = db.get(BotConfig, 11)
+
+    def plan(at=NOW):
+        return runner_plan(at, exit_mode="fixed", params=config.strategy_params, config=config)
+
+    assert "session_cutoff" not in plan()
+    main.review_account_topbot(101, request(), db)
+    approved = plan()
+    assert approved["runner"]["cutoff_policy"] == "equity_close"
+    assert datetime.fromisoformat(approved["deadline"]) == END
+    assert datetime.fromisoformat(approved["session_cutoff"]) == NOW.replace(hour=21)
+    assert "session_cutoff" not in plan(END - timedelta(seconds=125))
+    assert "session_cutoff" not in runner_plan(NOW, exit_mode="fixed", params=config.strategy_params)
+    config.account_id = 102
+    assert "session_cutoff" not in plan()
+    config.account_id = 101
+    monkeypatch.setattr(session, "_now", lambda: END)
+    assert "session_cutoff" not in plan()
+    assert not session.active_name(OWNER, 101, 11)
+
+
 def test_approval_requires_separate_start_and_never_grants_manual_or_restart_access(fixture):
     db, client, pin, audit = fixture
     config = db.get(BotConfig, 11)

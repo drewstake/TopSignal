@@ -36,3 +36,21 @@ def test_runner_saves_session_flatten_cutoff(value, deadline, mode):
     now = datetime.fromisoformat(value).replace(tzinfo=ET)
     cutoff = datetime.fromisoformat(deadline).replace(tzinfo=ET)
     assert datetime.fromisoformat(runner_plan(now, exit_mode=mode)["deadline"]) == cutoff
+
+
+@pytest.mark.parametrize("day,entry_end,position_end", [
+    ("2026-07-07", "14:30", "16:00"),
+    ("2026-12-28", "14:30", "16:00"),
+    ("2026-12-24", "13:00", "13:00"),
+    ("2026-12-25", "10:00", "10:00"),
+])
+def test_wall_position_window_does_not_extend_entries_or_short_sessions(day, entry_end, position_end):
+    from app.services.topbot_reclaim import entry_open, position_cutoff, session_cutoff
+
+    def local(clock):
+        return datetime.fromisoformat(f"{day}T{clock}").replace(tzinfo=ET)
+
+    assert session_cutoff(local("10:00")) == local(entry_end)
+    assert position_cutoff(local("10:00")) == local(position_end)
+    assert not entry_open(local(entry_end))
+    assert not entry_open(local("15:00"))

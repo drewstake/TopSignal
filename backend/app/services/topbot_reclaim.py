@@ -74,6 +74,7 @@ def equity_window(now):
 
 
 def session_cutoff(now, hours=None):
+    """Entry and practice approval boundary, also the legacy position deadline."""
     from .topbot_session import runner_window
     if hours is None:
         hours = equity_window(now)
@@ -81,6 +82,15 @@ def session_cutoff(now, hours=None):
         return now
     _, cutoff = runner_window(now)
     return min(cutoff, datetime.fromtimestamp(hours[1], timezone.utc))
+
+
+def position_cutoff(prepared):
+    """Safety close for a protected wall position, anchored to the entry date."""
+    from .topbot_session import CLOSE_BUFFER, flat_deadline
+    hours = equity_window(prepared)
+    if not hours or prepared.timestamp() < hours[0]:
+        return prepared
+    return min(datetime.fromtimestamp(hours[1], timezone.utc), flat_deadline(prepared) - CLOSE_BUFFER)
 
 
 def entry_open(now):

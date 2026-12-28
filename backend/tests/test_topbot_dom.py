@@ -370,6 +370,73 @@ def test_runner_closes_owned_position_at_saved_session_cutoff(db_session, dom_en
     assert not client.positions and not client.open_orders
 
 
+@pytest.mark.parametrize("case", ["protected", "missing_target", "missing_stop", "late", "legacy", "risk"])
+def test_reviewed_wall_position_deadline_requires_verified_protection(db_session, dom_entry, monkeypatch, case):
+    from app.services import practice_session, topbot_profit_guard, topbot_reclaim, topbot_study
+    result, client, token = dom_entry
+    config, entry = result.config, result.order_attempt
+    prepared = datetime(2026, 12, 28, 18, tzinfo=timezone.utc)
+    end = prepared.replace(hour=19, minute=30)
+    close = prepared.replace(hour=21)
+    monkeypatch.setattr("app.services.topbot_session.runner_window", runner_window)
+    monkeypatch.setattr(practice_session, "active_name", lambda *a: "reviewed" if case != "legacy" else None)
+    monkeypatch.setattr(topbot_profit_guard, "poll", lambda *a, **kw: {"trigger": None})
+    config.strategy_params = strategy.normalize_params({"revision": topbot_reclaim.REVISION,
+                                                        "initial_stop_points": 50, "take_profit_points": 70})
+    config.trading_end_time = "14:30"
+    plan = runner_plan(prepared, exit_mode="fixed", params=config.strategy_params, config=config)
+    snapshot = topbot_study.entry_snapshot(config, account=entry.account_id, contract=entry.contract_id,
+                                           side=entry.side, quantity=1, plan=plan, now=prepared)
+    assert datetime.fromisoformat(plan["deadline"]) == end
+    assert datetime.fromisoformat(snapshot["session_cutoff"]) == (end if case == "legacy" else close)
+    entry.raw_request = {**entry.raw_request, "timeExit": plan, "strategySnapshot": snapshot}
+    entry.created_at = prepared
+    client.trades[0]["timestamp"] = prepared
+    client.positions = [dict(account_id=9001, contract_id=CONTRACT_ID, signed_size=1)]
+    child = dict(account_id=9001, contract_id=CONTRACT_ID, parent_order_id=entry.provider_order_id,
+                 side=1, size=1, status=1)
+    client.open_orders = [
+        dict(child, order_id="stop", order_type=4, raw_payload={"stopPrice": 19950}),
+        dict(child, order_id="target", order_type=1, raw_payload={"limitPrice": 20070}),
+    ]
+    if case in ("missing_stop", "missing_target"):
+        client.open_orders.pop(0 if case == "missing_stop" else 1)
+    db_session.commit()
+
+    def check(at):
+        process_time_exit(db_session, entry_id=entry.id, client=client, worker_lease_token=token, now=at)
+        db_session.commit()
+        return entry.raw_request["timeExit"]
+
+    if case != "late":
+        saved = check(prepared + timedelta(seconds=2))
+        if case in ("missing_stop", "missing_target"):
+            assert client.close_position_calls and not client.positions
+            assert datetime.fromisoformat(saved["deadline"]) == end
+            return
+        assert not client.close_position_calls
+        assert datetime.fromisoformat(saved["deadline"]) == (end if case == "legacy" else close)
+    # Simulate an expired review, disarm and a fresh ORM read. Entry settings
+    # must never be re-applied to an existing protected trade.
+    monkeypatch.setattr(practice_session, "active_name", lambda *a: None)
+    config.enabled = False
+    db_session.commit()
+    saved = check(end)
+    if case in ("protected", "risk"):
+        assert not client.close_position_calls and len(client.open_orders) == 2
+        assert saved["runner"]["confirmed_stop"] == 19950
+        assert saved["runner"]["confirmed_target"] == 20070
+        if case == "risk":
+            monkeypatch.setattr(topbot_profit_guard, "poll", lambda *a, **kw: {"trigger": "daily_loss_limit"})
+            saved = check(end + timedelta(minutes=1))
+        else:
+            assert check(close - timedelta(seconds=1))["status"] == "pending"
+            saved = check(close)
+    assert saved["runner_exit_reason"] == ("daily_loss_limit" if case == "risk" else "session_cutoff")
+    assert client.close_position_calls == [dict(account_id=9001, contract_id=CONTRACT_ID)]
+    assert not client.positions and not client.open_orders
+
+
 @pytest.mark.parametrize("end_time", ["23:59", "14:30"])
 @pytest.mark.parametrize("value,daytime,midnight", [
     ("2026-11-01T18:00", "outside_session", "outside_session"),

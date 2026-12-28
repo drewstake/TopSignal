@@ -43,6 +43,8 @@ def entry_snapshot(config, *, account, contract, side, quantity, plan, now=None)
     now = now or datetime.now(timezone.utc)
     rules = {"entry": deepcopy(config.strategy_params), "exit": {k: plan["runner"].get(k) for k in
              ("exit_mode", "initial_stop_points", "take_profit_points", "activation_points", "trail_points")}}
+    if "cutoff_policy" in plan["runner"]:
+        rules["exit"]["cutoff_policy"] = plan["runner"]["cutoff_policy"]
     implementation = binding()
     limits = {k: str(getattr(config, k)) if getattr(config, k, None) is not None else None for k in
               ("max_daily_loss", "max_contracts", "max_trades_per_day", "max_open_position", "cooldown_seconds",

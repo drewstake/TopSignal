@@ -28,7 +28,8 @@ export function PracticeReview({ accountId, configId, review, busy, blocked, onC
     </button>
     <dialog className="practice-review" ref={dialog} aria-labelledby="practice-heading">
       <h2 id="practice-heading">Review practice account</h2>
-      <p>Check account {accountId} in TopstepX. Approval ends today at {end} or when the service restarts.</p>
+      <p>Check account {accountId} in TopstepX. Entry approval ends today at {end} or when the service restarts.</p>
+      <p>A protected trade can stay open after approval ends. TopBot manages it until the stop, target, a risk limit or the equity close, normally 4 PM ET.</p>
       <label><input type="checkbox" checked={owner} onChange={e => setOwner(e.target.checked)} />
         <span>I own {review.provider_name} and verified it is a Practice account.</span></label>
       <label><input type="checkbox" checked={noCopy} onChange={e => setNoCopy(e.target.checked)} />

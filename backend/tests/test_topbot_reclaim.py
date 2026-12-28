@@ -379,7 +379,8 @@ def test_wall_settings_survive_start_on_another_delivery(db_session, monkeypatch
     assert restarted.max_daily_loss == 500 and restarted.order_size == restarted.max_contracts == 1
 
 
-@pytest.mark.parametrize("scenario", ["weaken", "incomplete", "session", "legacy", "take_profit", "initial_stop"])
+@pytest.mark.parametrize("scenario", ["weaken", "incomplete", "session", "legacy", "take_profit", "initial_stop",
+                                      "reviewed_take_profit", "reviewed_initial_stop"])
 def test_broker_dispatch_brackets_and_session_close(db_session, monkeypatch, open_exchange_session, scenario):
     armed, client, token, _ = _arm_dom(db_session, monkeypatch)
     config = armed.config
@@ -388,6 +389,11 @@ def test_broker_dispatch_brackets_and_session_close(db_session, monkeypatch, ope
     db_session.commit()
     now = datetime.now(timezone.utc)
     monkeypatch.setattr(wall, "equity_window", lambda dt: (now.timestamp()-3600, now.timestamp()+3600))
+    reviewed = scenario.startswith("reviewed_")
+    if reviewed:
+        from app.services import practice_session
+        monkeypatch.setattr(practice_session, "active_name", lambda *args: "reviewed")
+        monkeypatch.setattr(wall, "position_cutoff", lambda dt: now + timedelta(minutes=90))
     book, detector, _ = approach(monkeypatch, armed.run, now-timedelta(seconds=1),
                                  weight=0 if scenario == "weaken" else 1)
     ticket = wall.checkpoint(armed.run, config, lambda: None, now, wall.filled_levels(db_session, armed.run, now))
@@ -453,24 +459,34 @@ def test_broker_dispatch_brackets_and_session_close(db_session, monkeypatch, ope
     plan = check(3)
     assert wall.filled_levels(db_session, armed.run, now) == {"C:500": fill.timestamp()}
     assert plan["runner"]["confirmed_target"] == 20038.25
+    if reviewed:
+        assert entry.raw_request["strategySnapshot"]["rules"]["exit"]["cutoff_policy"] == "equity_close"
+        assert datetime.fromisoformat(plan["deadline"]) == now + timedelta(minutes=90)
+        monkeypatch.setattr(practice_session, "active_name", lambda *args: None)
+        assert check((cutoff-fill).total_seconds())["status"] == "pending"
+        assert not client.close_position_calls
+        assert len(client.open_orders) == 2
+        scenario = scenario.removeprefix("reviewed_")
     if scenario == "legacy":
         assert datetime.fromisoformat(plan["deadline"]) == fill+timedelta(seconds=120)
         check(119)
         assert not client.close_position_calls
         assert check(120)["runner_exit_reason"] == "time_limit"
     else:
-        for elapsed in (119, 120, 126, 600):
-            assert datetime.fromisoformat(check(elapsed)["deadline"]) == cutoff
-            assert not client.close_position_calls
+        if not reviewed:
+            for elapsed in (119, 120, 126, 600):
+                assert datetime.fromisoformat(check(elapsed)["deadline"]) == cutoff
+                assert not client.close_position_calls
         if scenario in {"take_profit", "initial_stop"}:
+            held = 4200 if reviewed else 900
             order_id, price = ("1", 20038.25) if scenario == "take_profit" else ("4", 19978.25)
             client.positions, client.open_orders = [], []
             client.trades.append(dict(account_id=9001, contract_id=CONTRACT_ID, order_id=order_id,
-                side="SELL", size=1, price=price, timestamp=fill+timedelta(seconds=900), fees=.61, voided=False))
-            closed = check(901)["runner"]
+                side="SELL", size=1, price=price, timestamp=fill+timedelta(seconds=held), fees=.61, voided=False))
+            closed = check(held+1)["runner"]
             assert wall.filled_levels(db_session, armed.run, now) == {"C:500": fill.timestamp()}
             assert closed["stats_status"] == "complete" and closed["exit_reason"] == scenario
-            assert closed["hold_seconds"] == 900 and closed["exit_price"] == price
+            assert closed["hold_seconds"] == held and closed["exit_price"] == price
             assert not client.close_position_calls
             return
         assert check((cutoff-fill).total_seconds())["runner_exit_reason"] == "session_cutoff"
