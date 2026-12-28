@@ -496,12 +496,14 @@ class ReleaseTests(unittest.TestCase):
             host.monitor_recording(self.bundle)
             self.assertEqual(independent.call_count, 3)
             application.assert_not_called()
-            study.assert_called_once()
+            self.assertEqual(study.call_count, 2)
+            self.assertIsNotNone(study.call_args_list[0].kwargs["processed_after"])
+            self.assertEqual(study.call_args_list[1].kwargs, {})
         self.assertTrue(json.loads((self.bundle / "recording-verification.json").read_text())["verified"])
         receipt = self.bundle / "recording-verification.json"
         receipt.unlink()
         with patch.object(host, "independent_recording", return_value=sample), patch.object(host, "study_freshness", return_value=[]), \
-                patch.object(host.time, "sleep") as sleep, patch.object(host.time, "monotonic", side_effect=[0, 6, 8]):
+                patch.object(host.time, "sleep") as sleep, patch.object(host.time, "monotonic", side_effect=[0, 1, 2, 3, 4, 6, 8]):
             with self.assertRaisesRegex(ValueError, "drift"):
                 host.monitor_recording(self.bundle, Mock(side_effect=ValueError("drift")))
             self.assertFalse(receipt.exists())
@@ -510,6 +512,38 @@ class ReleaseTests(unittest.TestCase):
             verified.assert_called_once()
             self.assertEqual([c.args[0] for c in sleep.call_args_list], [8, 10])
         self.assertEqual(json.loads(receipt.read_text())["integrity_seconds"], 2)
+
+    def test_disarmed_study_must_commit_before_both_intervals_and_remain_fresh(self):
+        baseline = dict(pid=123, capture_id="independent", rejected_events=0, errors=0, durable_events=10)
+        (self.bundle / "host.json").write_text("{}")
+        (self.bundle / "broker-latest.json").write_text(json.dumps({"configs": {"1": {
+            "account_id": "100", "enabled": "False"}}, "runs": {}}))
+        (self.bundle / "recorder-before.json").write_text(json.dumps(baseline))
+        receipt = self.bundle / "recording-verification.json"
+        with patch.object(host, "independent_recording", return_value=baseline) as raw, \
+                patch.object(host, "recording") as app, patch.object(host.time, "sleep") as sleep, \
+                patch.object(host, "study_freshness", side_effect=[host.StudyStarting] * 6 + [["ready"], ["fresh"]]) as study:
+            host.monitor_recording(self.bundle)
+            self.assertEqual(raw.call_count, 9)
+            app.assert_not_called()
+            self.assertEqual([c.args[0] for c in sleep.call_args_list], [5] * 6 + [10, 10])
+            self.assertEqual(len({c.kwargs["processed_after"] for c in study.call_args_list[:-1]}), 1)
+            result = json.loads(receipt.read_text())
+            self.assertEqual(result["samples"], [])
+            self.assertEqual(len(result["independent_samples"]), 3)
+            self.assertEqual(len(result["startup_samples"]), 6)
+            self.assertEqual(result["study_freshness"], ["fresh"])
+        receipt.unlink()
+        with patch.object(host, "independent_recording", return_value=baseline), \
+                patch.object(host.time, "sleep"), patch.object(host, "study_freshness", side_effect=[["ready"], host.StudyStarting]):
+            with self.assertRaises(host.StudyStarting):
+                host.monitor_recording(self.bundle)
+        self.assertFalse(receipt.exists())
+        with patch.object(host, "independent_recording", side_effect=[baseline, dict(baseline, errors=1)]), \
+                patch.object(host.time, "sleep"), patch.object(host, "study_freshness", side_effect=host.StudyStarting):
+            with self.assertRaisesRegex(ValueError, "errors/loss"):
+                host.monitor_recording(self.bundle)
+        self.assertFalse(receipt.exists())
 
     def test_ci_requires_all_jobs_and_exact_commit_and_latest_success(self):
         jobs = [{"name": name, "conclusion": "success"} for name in

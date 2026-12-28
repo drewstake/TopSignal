@@ -664,7 +664,9 @@ def recording_startup(config, configs, accounts, baseline):
         check_independent_recording(baseline, independent)
         check_independent_recording(prior, independent)
         prior = independent
-        application = recording(accounts)
+        # A stopped bot has no application capture. Its study still reconnects
+        # to the new API and publishes committed progress every 30 seconds.
+        application = recording(accounts) if accounts else {}
         if set(application) != set(map(str, accounts)):
             raise ValueError("Recording coverage changed during startup")
         for key, row in application.items():
@@ -697,14 +699,8 @@ def monitor_recording(stage: Path, integrity_check=None) -> None:
     accounts = sorted({int(row["account_id"]) for key, row in latest["configs"].items()
                        if row["enabled"] == "True" and (latest["runs"].get(key) or {}).get("status") == "running"})
     baseline = json.loads((stage / "recorder-before.json").read_text(encoding="utf-8"))
-    startup, startup_seconds = [], 0
-    if accounts:
-        initial, first, startup, startup_seconds = recording_startup(config, latest["configs"], accounts, baseline)
-        independent, samples = [initial], [first]
-    else:
-        independent = [independent_recording(config)]
-        check_independent_recording(baseline, independent[0])
-        samples = []
+    initial, first, startup, startup_seconds = recording_startup(config, latest["configs"], accounts, baseline)
+    independent, samples = [initial], [first] if accounts else []
     integrity_seconds = None
     for index in range(2):
         if index == 0 and integrity_check is not None:
