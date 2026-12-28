@@ -193,6 +193,24 @@
 .bot-live-workspace .topbot-event-list { max-height: 24rem; overflow-y: auto; }
 .bot-run-control { display: grid; flex: 0 1 auto; justify-items: start; max-width: 19rem; gap: 4px; }
 .bot-run-control small { color: var(--text-secondary); font-size: var(--type-detail); }
+.practice-review {
+  margin: auto;
+  width: min(28rem, calc(100vw - 2rem));
+  padding: 22px;
+  border: 1px solid var(--sd-hairline);
+  border-radius: 10px;
+  color: inherit;
+  background: rgb(var(--theme-surface));
+  font-size: var(--type-body);
+  line-height: 1.5;
+  text-align: left;
+}
+.practice-review::backdrop { background: rgb(0 0 0 / .6); }
+.practice-review h2 { font-size: 1.1rem; font-weight: 600; }
+.practice-review p { margin: 12px 0; color: var(--text-secondary); }
+.practice-review label { display: flex; gap: 10px; align-items: baseline; padding: 7px 0; overflow-wrap: anywhere; }
+.practice-review input { accent-color: rgb(var(--theme-accent)); }
+.practice-review footer { display: flex; justify-content: flex-end; gap: 18px; margin-top: 18px; }
 .bot-inspection, .recordings-workspace {
   min-width: 0;
   border: 1px solid var(--sd-hairline);

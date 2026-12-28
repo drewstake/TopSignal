@@ -1064,7 +1064,8 @@ def start_bot_run(
             raise ValueError(shared_account_block.code)
         if account.archived_at is not None or _looks_like_live_funded_account(account):
             raise ValueError(practice_accounts.DENIED)
-        approval = practice_accounts.probe(client, user_id, int(config.account_id))
+        approval = practice_accounts.probe(client, user_id, int(config.account_id),
+                                           config_id=practice_accounts.review_config(config))
         if account.name != approval.provider_name:
             raise ValueError(practice_accounts.DENIED)
     now = datetime.now(timezone.utc)
@@ -11681,7 +11682,8 @@ def evaluate_risk_gates(
     if authoritative_entry_risk_required and not position_reducing and account_automation_eligible is True:
         try:
             approval = practice_accounts.verify(user_id, int(config.account_id), preflight.provider_accounts,
-                                                preflight.provider_probe_started)
+                                                preflight.provider_probe_started,
+                                                config_id=practice_accounts.review_config(config))
             if account.name != approval.provider_name or account.archived_at is not None:
                 raise ValueError(practice_accounts.DENIED)
             if dispatch is not None:
@@ -13259,6 +13261,7 @@ def _submit_order_attempt(*, client: ProjectXClient, order_attempt: BotOrderAtte
     request_payload = order_attempt.raw_request or {}
     def permitted():
         return (approval is not None and order_attempt.account_id == request_payload.get("accountId")
+                and (approval.config_id is None or approval.config_id == order_attempt.bot_config_id)
                 and approval.current(order_attempt.user_id, order_attempt.account_id))
 
     if not permitted():

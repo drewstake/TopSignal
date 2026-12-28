@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { botsApi } from "../../lib/api";
-import type { BotConfig } from "../../lib/types";
+import type { BotActivity, BotConfig } from "../../lib/types";
+import { PracticeReview } from "./PracticeReview";
 import { boundedBotRequest } from "./botPageRequests";
 import { usePageVisibility } from "./usePageVisibility";
 import { TopBotAuditTrail } from "./TopBotAuditTrail";
@@ -45,18 +46,35 @@ const duration = (value: number | null | undefined) => value == null ? "—" : `
 const number = (value: number | undefined) => value == null ? "—" : value.toFixed(2);
 
 type RunProps = {
+  configId?: number; review?: BotActivity["practice_review"];
   accountId: number | null; stopId: number | null; startBlock: string | null;
   demoMode: boolean; onChanged: (confirmedStopId?: number | null) => void;
 };
 
-export function BotRunControl({ accountId, stopId, startBlock, demoMode, onChanged }: RunProps) {
+export function BotRunControl({ accountId, configId, review, stopId, startBlock, demoMode, onChanged }: RunProps) {
   const [actionError, setActionError] = useState<string | null>(null);
-  const [pending, setPending] = useState<"start" | "stop" | null>(null);
+  const [pending, setPending] = useState<"start" | "stop" | "review" | null>(null);
   const action = useRef(0);
   // The worker can commit a run before its initial evaluation returns. Once
   // polling sees it, Stop must remain usable even if Start is still pending.
-  const busy = pending === "stop" || (pending === "start" && stopId == null);
-  const disabled = busy || accountId == null || demoMode || (stopId == null && startBlock !== null);
+  const busy = pending === "stop" || (pending !== null && stopId == null);
+  const reviewing = stopId == null && !demoMode && accountId != null && configId != null && review;
+  const disabled = busy || accountId == null || demoMode || (stopId == null && (startBlock !== null || review?.approved === false));
+  async function changeReview(body: Parameters<typeof botsApi.reviewTopBot>[1]) {
+    if (!reviewing || accountId == null || busy || (body.action === "approve" && startBlock)) return;
+    const current = ++action.current;
+    setPending("review"); setActionError(null);
+    try {
+      const result = await botsApi.reviewTopBot(accountId, body);
+      if (result.account_id !== accountId || result.config_id !== configId || result.approved !== (body.action === "approve")) {
+        throw new Error("Practice review could not be confirmed.");
+      }
+    } catch (error) {
+      if (current === action.current) setActionError(error instanceof Error ? error.message : "Practice review failed.");
+    } finally {
+      if (current === action.current) { setPending(null); onChanged(); }
+    }
+  }
   async function act() {
     if (accountId == null || disabled) return;
     const current = ++action.current;
@@ -88,10 +106,13 @@ export function BotRunControl({ accountId, stopId, startBlock, demoMode, onChang
   const controlNote = demoMode ? "Demo mode is read only." : accountId == null ? "A connected ProjectX account is required."
     : stopId != null ? "Stopping entries keeps protection and position management active." : startBlock;
   return <div className="bot-run-control">
-    <button className="topbot-run-button" disabled={disabled}
+    {(!reviewing || review.approved) && <button className="topbot-run-button" disabled={disabled}
       title={controlNote ?? undefined}
       aria-description={controlNote ?? undefined}
-      onClick={() => void act()}>{busy ? "Updating…" : stopId != null ? "Stop new entries" : "Start practice bot"}</button>
+      onClick={() => void act()}>{busy ? "Updating…" : stopId != null ? "Stop new entries" : "Start practice bot"}</button>}
+    {reviewing && <PracticeReview key={`${accountId}:${configId}:${review.version}:${review.expires_at}`}
+      accountId={accountId} configId={configId} review={review} busy={busy} blocked={startBlock !== null}
+      onChange={changeReview} />}
     {controlNote && disabled && !busy && <small>{controlNote}</small>}
     {actionError && <p role="alert" className="text-sm text-app-negative">{actionError}</p>}
   </div>;

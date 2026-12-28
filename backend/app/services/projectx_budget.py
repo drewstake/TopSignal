@@ -7,6 +7,23 @@ from time import monotonic
 
 _consumer = ContextVar("projectx_consumer", default="required")
 _retry = ContextVar("projectx_retry", default=None)
+_snapshot_start = ContextVar("projectx_progress_snapshot", default=None)
+
+
+@contextmanager
+def progress_snapshot(wait_for_start):
+    """Opt in only the independent account recorder's position read."""
+    token = _snapshot_start.set(wait_for_start)
+    try:
+        yield
+    finally:
+        _snapshot_start.reset(token)
+
+
+def wait_for_snapshot(deadline):
+    wait = _snapshot_start.get()
+    if wait is not None:
+        wait(deadline)
 
 
 @contextmanager

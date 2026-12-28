@@ -168,3 +168,57 @@ it("never routes orders or fetches practice stats in demo mode", () => {
   expect(start).not.toHaveBeenCalled();
   expect(botsApi.getTopBotStatistics).not.toHaveBeenCalled();
 });
+
+const review = { version: "a".repeat(32), provider_name: "PRAC-V2-123-456",
+  approved: false, expires_at: "2026-12-28T19:30:00Z" };
+
+it("requires all three confirmations and a separate Start after a new account poll", async () => {
+  const start = vi.spyOn(botsApi, "startTopBot");
+  const change = vi.spyOn(botsApi, "reviewTopBot").mockResolvedValue({
+    account_id: 123, config_id: 44, approved: true, expires_at: review.expires_at,
+  });
+  const props = { accountId: 123, configId: 44, stopId: null, startBlock: null, demoMode: false, onChanged: vi.fn() };
+  const view = render(<BotRunControl {...props} review={review} />);
+  const dialog = view.container.querySelector("dialog")!;
+  dialog.showModal = () => { dialog.open = true; };
+  dialog.close = () => { dialog.open = false; };
+  fireEvent.click(screen.getByRole("button", { name: "Review practice account" }));
+  const approve = screen.getByRole("button", { name: "Approve until 2:30 PM ET" }) as HTMLButtonElement;
+  expect(screen.queryByRole("button", { name: "Start practice bot" })).toBeNull();
+  const boxes = screen.getAllByRole("checkbox");
+  expect(boxes).toHaveLength(3);
+  for (const box of boxes) {
+    expect(approve.disabled).toBe(true);
+    fireEvent.click(box);
+  }
+  expect(change).not.toHaveBeenCalled();
+  fireEvent.click(approve);
+  await waitFor(() => expect(props.onChanged).toHaveBeenCalledWith());
+  expect(change).toHaveBeenCalledWith(123, { action: "approve", config_id: 44, version: review.version,
+    confirmed_practice_owner: true, confirmed_no_copier: true, confirmed_direct_device: true, expires_at: review.expires_at });
+  expect(start).not.toHaveBeenCalled();
+  expect(screen.queryByRole("button", { name: "Start practice bot" })).toBeNull();
+  view.rerender(<BotRunControl {...props} review={{ ...review, approved: true, version: "b".repeat(32) }} />);
+  expect(screen.getByRole("button", { name: "Start practice bot" })).toBeTruthy();
+  change.mockResolvedValue({ account_id: 123, config_id: 44, approved: false, expires_at: null });
+  fireEvent.click(screen.getByRole("button", { name: "Revoke approval" }));
+  await waitFor(() => expect(props.onChanged).toHaveBeenCalledTimes(2));
+  expect(change).toHaveBeenLastCalledWith(123, { action: "revoke", config_id: 44, version: "b".repeat(32) });
+  expect(start).not.toHaveBeenCalled();
+});
+
+it("keeps Stop available during a review and blocks stale or unavailable approvals", async () => {
+  const change = vi.spyOn(botsApi, "reviewTopBot").mockReturnValue(new Promise(() => {}));
+  const props = { accountId: 123, configId: 44, stopId: null, startBlock: null, demoMode: false, onChanged: vi.fn() };
+  const view = render(<BotRunControl {...props} review={{ ...review, expires_at: null }} />);
+  expect(screen.queryByRole("button")).toBeNull();
+  view.rerender(<BotRunControl {...props} review={review} startBlock="Worker unavailable" />);
+  fireEvent.click(screen.getByRole("button", { name: "Review practice account" }));
+  expect(change).not.toHaveBeenCalled();
+  view.rerender(<BotRunControl {...props} review={{ ...review, approved: true }} />);
+  fireEvent.click(screen.getByRole("button", { name: "Revoke approval" }));
+  expect(change).toHaveBeenCalledTimes(1);
+  view.rerender(<BotRunControl {...props} stopId={44} review={review} />);
+  expect((screen.getByRole("button", { name: "Stop new entries" }) as HTMLButtonElement).disabled).toBe(false);
+  expect(screen.queryByRole("button", { name: "Review practice account" })).toBeNull();
+});

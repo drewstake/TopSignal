@@ -40,9 +40,9 @@ def active_delivery(client) -> str | None:
     return row["id"]
 
 
-def _flat_practice(client, owner, account_id):
+def _flat_practice(client, owner, account_id, config_id):
     try:
-        approval = practice_accounts.probe(client, owner, account_id)
+        approval = practice_accounts.probe(client, owner, account_id, config_id=config_id)
     except ValueError:
         return None
     # Read working orders before positions so a fill between reads blocks the roll.
@@ -70,6 +70,7 @@ def _commit_roll(db, target, delivery, token, deadline, authorized, approval):
             or str(config.user_id) != target.owner or run.account_id != target.account_id
             or config.account_id != target.account_id or config.provider != "projectx"
             or config.strategy_type != "topbot_adaptive" or not selected(config.strategy_params)
+            or (approval.config_id is not None and approval.config_id != practice_accounts.review_config(config))
             or config.strategy_params.get("auto_roll_mnq") is not True
             or config.contract_id != target.contract or config.symbol != "MNQ"
             or service._bot_config_evaluation_snapshot(config) != target.version
@@ -127,7 +128,7 @@ class DeliveryMonitor:
                 result = "current"
             elif delivery != next_delivery(target.contract):
                 result = "unexpected_delivery"
-            elif (approval := _flat_practice(client, target.owner, target.account_id)) is None:
+            elif (approval := _flat_practice(client, target.owner, target.account_id, target.config_id)) is None:
                 result = "awaiting_flat_practice_account"
             elif active_delivery(client) != delivery:
                 result = "delivery_changed"

@@ -273,6 +273,34 @@ class BotTradeLevelsOut(BaseModel):
     target: float | None = None
 
 
+class PracticeReviewIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    config_id: int = Field(gt=0, strict=True)
+    version: str = Field(pattern=r"^[a-f0-9]{32}$")
+    action: Literal["approve", "revoke"]
+    expires_at: datetime | None = None
+    confirmed_practice_owner: StrictBool = False
+    confirmed_direct_device: StrictBool = False
+    confirmed_no_copier: StrictBool = False
+
+    @model_validator(mode="after")
+    def require_review(self):
+        if self.action == "approve" and not (
+            self.confirmed_practice_owner and self.confirmed_direct_device and self.confirmed_no_copier
+            and self.expires_at and self.expires_at.tzinfo
+        ):
+            raise ValueError("Confirm the Practice account, personal device, copier and session cutoff.")
+        return self
+
+
+class PracticeReviewOut(BaseModel):
+    version: str
+    provider_name: str
+    approved: bool
+    expires_at: datetime | None
+
+
 class TopBotStartIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -750,6 +778,7 @@ class BotEvaluationOut(BaseModel):
 
 
 class BotActivityOut(BaseModel):
+    practice_review: PracticeReviewOut | None = None
     submission_warning: str | None = None
     config: BotConfigOut
     runs: list[BotRunOut]

@@ -20,6 +20,7 @@ from email.utils import parsedate_to_datetime
 from threading import Lock
 from typing import Any, Iterator
 from urllib import error, parse, request
+from weakref import WeakValueDictionary
 
 
 @dataclass
@@ -30,6 +31,9 @@ class _TokenCache:
 
 _TOKEN_LOCK = Lock()
 _TOKEN_CACHE_BY_KEY: dict[str, _TokenCache] = {}
+# Created under _TOKEN_LOCK. Only callers logging in or waiting for the same
+# credential retain its lock. No process-wide lock spans a network operation.
+_LOGIN_LOCKS = WeakValueDictionary()
 _TOKEN_SAFETY_WINDOW = timedelta(seconds=60)
 _PROJECTX_ORDER_TYPES = {1, 2, 4, 5, 6, 7}
 _PROJECTX_ORDER_SIDES = {0, 1}
@@ -106,9 +110,9 @@ def _request_timeout(*, outcome_unknown: bool = False) -> ProjectXClientError:
 
 
 @contextmanager
-def _token_cache_guard(deadline: RequestDeadline | None = None):
+def _bounded_lock(lock, deadline: RequestDeadline | None):
     try:
-        acquired = _TOKEN_LOCK.acquire(timeout=deadline.remaining()) if deadline else _TOKEN_LOCK.acquire()
+        acquired = lock.acquire(timeout=deadline.remaining()) if deadline else lock.acquire()
     except TimeoutError as exc:
         raise _request_timeout() from exc
     if not acquired:
@@ -118,7 +122,11 @@ def _token_cache_guard(deadline: RequestDeadline | None = None):
             raise _request_timeout()
         yield
     finally:
-        _TOKEN_LOCK.release()
+        lock.release()
+
+
+def _token_cache_guard(deadline: RequestDeadline | None = None):
+    return _bounded_lock(_TOKEN_LOCK, deadline)
 
 
 def validate_projectx_url(value: str, *, websocket: bool = False) -> str:
@@ -820,7 +828,6 @@ class ProjectXClient:
                 return self._request_once(method, path, **options)
             except ProjectXClientError as exc:
                 if with_auth and exc.status_code == 401 and not exc.submission_outcome_unknown:
-                    _clear_token_cache(self._token_cache_key(), deadline=deadline)
                     with projectx_budget.retry(path):
                         return self._request_once(method, path, **options)
                 raise
@@ -851,12 +858,16 @@ class ProjectXClient:
         }
 
         if with_auth:
-            headers["Authorization"] = f"Bearer {self._get_access_token(deadline=deadline)}"
+            token = self._get_access_token(deadline=deadline)
+            headers["Authorization"] = f"Bearer {token}"
 
         body = json.dumps(payload).encode("utf-8") if payload is not None else None
         req = request.Request(url=url, data=body, headers=headers, method=method.upper())
 
         try:
+            if with_auth and path == "/api/Position/searchOpen" and not self._worker_reads:
+                # Pace after any shared login, before counting a request start.
+                projectx_budget.wait_for_snapshot(deadline)
             remaining = deadline.remaining()
         except TimeoutError as exc:
             # In particular, an authentication timeout must not dispatch an order.
@@ -906,6 +917,9 @@ class ProjectXClient:
                 # Keep definitive rejection semantics, but do not authenticate
                 # again or retry a 401 after spending the request's budget.
                 raise _request_timeout(outcome_unknown=outcome_unknown) from exc
+            if with_auth and exc.code == 401:
+                # Another request may already have replaced this bearer.
+                self.invalidate_access_token(token, deadline=deadline)
             detail = _extract_error_message(raw_error) or str(exc.reason)
             raise ProjectXClientError(
                 f"ProjectX request failed ({exc.code}): {detail}",
@@ -980,10 +994,10 @@ class ProjectXClient:
     def get_access_token(self) -> str:
         return self._get_access_token()
 
-    def invalidate_access_token(self, rejected_token: str) -> None:
-        """Discard a failed stream's token without evicting a newer login."""
+    def invalidate_access_token(self, rejected_token: str, *, deadline: RequestDeadline | None = None) -> None:
+        """Discard a rejected token without evicting a newer login."""
         cache_key = self._token_cache_key()
-        with _token_cache_guard():
+        with _token_cache_guard(deadline):
             cached = _TOKEN_CACHE_BY_KEY.get(cache_key)
             if cached is not None and cached.token == rejected_token:
                 _TOKEN_CACHE_BY_KEY.pop(cache_key, None)
@@ -993,8 +1007,8 @@ class ProjectXClient:
             with RequestDeadline(self.timeout_seconds) as owned_deadline:
                 return self._get_access_token(deadline=owned_deadline)
         cache_key = self._token_cache_key()
-        now = datetime.now(timezone.utc)
         with _token_cache_guard(deadline):
+            now = datetime.now(timezone.utc)
             # Credential rotations must not retain expired bearer tokens for
             # the entire lifetime of an unattended process.
             for expired_key in tuple(_TOKEN_CACHE_BY_KEY):
@@ -1003,7 +1017,18 @@ class ProjectXClient:
             cache_entry = _TOKEN_CACHE_BY_KEY.get(cache_key)
             if cache_entry and (cache_entry.expires_at - _TOKEN_SAFETY_WINDOW) > now:
                 return cache_entry.token
+            login_lock = _LOGIN_LOCKS.setdefault(cache_key, Lock())
 
+        # Concurrent REST reads and User Hub starts share one successful login.
+        # Each caller retains its original deadline and request budget.
+        with _bounded_lock(login_lock, deadline):
+            with _token_cache_guard(deadline):
+                cached = _TOKEN_CACHE_BY_KEY.get(cache_key)
+                if cached and cached.expires_at - _TOKEN_SAFETY_WINDOW > datetime.now(timezone.utc):
+                    return cached.token
+            return self._login(cache_key, deadline)
+
+    def _login(self, cache_key: str, deadline: RequestDeadline) -> str:
         payload = {
             "userName": self.username,
             "apiKey": self.api_key,

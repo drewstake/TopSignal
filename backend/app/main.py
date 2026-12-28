@@ -100,6 +100,7 @@ from .bot_schemas import (
     BotRunOut,
     BotStartIn,
     TopBotStartIn,
+    PracticeReviewIn,
     ProjectXContractOut,
     ProjectXMarketCandleOut,
 )
@@ -3175,6 +3176,24 @@ def get_topbot_audit(account_id: int, before: int | None = Query(default=None, g
         raise HTTPException(status_code=503, detail="audit_storage_unavailable") from exc
 
 
+@app.post("/api/accounts/{account_id}/topbot/practice-review")
+def review_account_topbot(account_id: int, payload: PracticeReviewIn, db: Session = Depends(get_db)):
+    from .services import practice_accounts, practice_session
+    user = get_authenticated_user_or_default()
+    if user.claims.get("amr") != ["trusted_device"]:
+        raise HTTPException(status_code=403, detail=practice_accounts.DENIED)
+    _validate_account_id(account_id)
+    try:
+        return practice_session.change(db, user.user_id, account_id, payload,
+                                       _projectx_client_for_user_without_open_transaction)
+    except ProjectXClientError as exc:
+        raise _to_http_exception(exc) from exc
+    except (ValueError, AccountEmergencyLatchActiveError) as exc:
+        raise HTTPException(status_code=409, detail=practice_accounts.DENIED) from exc
+    finally:
+        db.rollback()
+
+
 @app.post("/api/accounts/{account_id}/topbot/start", response_model=BotEvaluationOut)
 def start_account_topbot(
     account_id: int,
@@ -3592,10 +3611,12 @@ def get_trading_bot_activity(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     from .services.topbot_strategy import selected as dom_selected
     from .services.topbot_profit_guard import configured_limits, public_status
+    from .services import practice_session
     profit_guard = (public_status(user_id, int(payload["config"].account_id), limit=configured_limits(payload["config"].strategy_params))
                     if payload["config"].strategy_type == "topbot_adaptive" and dom_selected(payload["config"].strategy_params) else None)
     return {
         "config": serialize_bot_config(payload["config"]),
+        "practice_review": practice_session.status(db, payload["config"]),
         "profit_guard": profit_guard,
         "submission_warning": payload.get("submission_warning"),
         "runs": [serialize_bot_run(row) for row in payload["runs"]],

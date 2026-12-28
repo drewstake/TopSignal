@@ -1567,6 +1567,9 @@ export interface DailyStopAccount {
 }
 
 export interface BotActivity {
+  practice_review?: {
+    version: string; provider_name: string; approved: boolean; expires_at: string | null;
+  } | null;
   submission_warning?: string | null;
   profit_guard?: {
     has_open_position?: boolean | null;

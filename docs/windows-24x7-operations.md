@@ -65,6 +65,28 @@ before changing the account, host or copier. Apply protected environment
 changes to both the API and worker through the normal controlled restart.
 Approval alone never starts a bot.
 
+For a pre-enrolled MNQ wall bot with the environment list empty, the trusted
+owner can use **Bot → Review practice account** while stopped. Check the
+original provider name, account ID, class, both copier roles and direct
+personal device in TopstepX before confirming. The API makes one fresh
+account search and journals the review. Check exposure and select **Start
+practice bot** separately. **Stop new entries** keeps position management
+available. Use **Revoke approval** while stopped before any scope change.
+
+The review lives only in the single API and worker process. It expires on
+restart or at today's earliest configured, equity or runner cutoff (normally
+2:30 PM New York). Manual order tests and automatic restart recovery cannot
+use it. Reviewing or revoking requires no service or recorder restart.
+
+Host enrollment is a separate administrative operation. The protected
+TopSignal installation root above `runtime` holds `practice-scope.sha256`.
+Only Administrators and SYSTEM may write it. The service has read access.
+The file holds exactly the lowercase SHA-256 hex digest of the UTF-8 JSON
+array of owner string, integer account ID, original provider name, case-folded
+hostname and integer configuration ID, with compact separators and no newline.
+Keep it outside Git. It identifies one candidate and grants no permission.
+An absent or mismatched file disables interactive approval.
+
 Start, recovery, rollover, manual test orders and final entry dispatch require
 fresh provider checks. Expired approvals, contradictory provider data and
 ambiguous identities block new entries. Existing authorized protection and

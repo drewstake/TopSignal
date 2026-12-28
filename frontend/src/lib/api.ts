@@ -2505,6 +2505,11 @@ export const botsApi = {
     requestJson<ManualOrderState>(`/api/accounts/${accountId}/manual-order-tests`, { signal: options.signal }),
   submitManualOrder: (accountId: number, payload: ManualOrderInput) =>
     requestJson<ManualOrderResult>(`/api/accounts/${accountId}/manual-order-tests`, { method: "POST", body: payload }),
+  reviewTopBot: (accountId: number, body: { config_id: number; version: string } & (
+    { action: "revoke" } | { action: "approve"; expires_at: string; confirmed_practice_owner: true;
+      confirmed_direct_device: true; confirmed_no_copier: true }
+  )) => requestJson<{ account_id: number; config_id: number; approved: boolean; expires_at: string | null }>(
+    `/api/accounts/${accountId}/topbot/practice-review`, { method: "POST", body }),
   startTopBot: (accountId: number, dryRun: boolean) =>
     requestJson<BotEvaluation>(`/api/accounts/${accountId}/topbot/start`, {
       method: "POST",

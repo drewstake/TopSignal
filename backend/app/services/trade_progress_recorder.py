@@ -3,6 +3,7 @@
 Socket callbacks only enqueue. HTTP reconciliation and SQLite work have their
 own threads and bounded queues; no recording work runs on an execution path.
 """
+import asyncio
 import logging
 from collections import deque
 from queue import Empty, Full, Queue
@@ -10,8 +11,9 @@ import threading
 from time import monotonic, sleep
 
 from ..shutdown import start_stop, timing
-from . import trade_progress_store as store
+from . import projectx_budget, trade_progress_store as store
 from .trade_progress import ProgressEngine
+from .projectx_client import ProjectXClientError, projectx_error_reason_code
 from .projectx_hubs import ProjectXHubRunner
 
 logger = logging.getLogger(__name__)
@@ -126,8 +128,44 @@ class RecordingTracker:
         self.worker.submit("position", dict(payload))
 
 
+class _RecorderStopping(Exception):
+    pass
+
+
+class _RecorderStarts:
+    """One owner's passive recorder threads. No lock spans a wait or network call."""
+
+    def __init__(self, interval):
+        self.interval = interval
+        self.lock = threading.Lock()
+        self.next_start = 0.
+
+    def wait(self, stopping, deadline=None):
+        while not stopping.is_set():
+            with self.lock:
+                now = monotonic()
+                delay = self.next_start - now
+                if delay <= 0:
+                    self.next_start = now + self.interval
+                    return True
+            stopping.wait(min(delay, deadline.remaining()) if deadline else delay)
+        return False
+
+
 class AccountRecordingHub(ProjectXHubRunner):
     """Some user events supply the account as a separate SignalR argument."""
+
+    def _user_session(self):
+        # Called in the hub's executor on both startup and reconnect. Pace
+        # after authentication so a shared login cannot release a burst.
+        worker = self._tracker.worker
+        if worker.quiescing.is_set():
+            raise asyncio.CancelledError
+        session = super()._user_session()
+        if worker.market is not None and not worker.market.user_starts.wait(worker.quiescing):
+            raise asyncio.CancelledError
+        return session
+
     def _dispatch_signalr_invocation(self,stream_kind,frame):
         args=frame.get("arguments")
         target=str(frame.get("target","")).casefold()
@@ -270,6 +308,10 @@ class AccountRecorder:
         timing("progress_writer", began, complete=not self.thread.is_alive(), worker_id=self.shutdown_slot)
         return stopped and not self.thread.is_alive() and not self.snapshot_thread.is_alive()
 
+    def _wait_for_snapshot(self, deadline):
+        if self.market is not None and not self.market.snapshot_starts.wait(self.quiescing, deadline):
+            raise _RecorderStopping
+
     def reconcile(self):
         while not self.stop_event.is_set() and not self.quiescing.is_set():
             self.refresh.clear()
@@ -278,16 +320,28 @@ class AccountRecorder:
             started = store.now()
             began = monotonic()
             try:
-                rows = self.client_factory().search_open_positions(account_id=self.account)
+                client = self.client_factory()
+                with projectx_budget.progress_snapshot(self._wait_for_snapshot):
+                    rows = client.search_open_positions(account_id=self.account)
                 with self.metrics_lock:
                     self.metrics['snapshot_successes'] += 1
                     self.metrics['last_snapshot_success'] = store.now()
                 self.submit("snapshot", ([row["raw_payload"] for row in rows], started))
+            except _RecorderStopping:
+                return
             except Exception as exc:
                 with self.metrics_lock:
                     self.metrics['snapshot_failures'] += 1
                 self.submit("gap", "position_snapshot_failed")
-                logger.warning("trade_progress_snapshot_failed error_type=%s", type(exc).__name__)
+                # Never include the exception text, request URL or account.
+                cause = exc.__cause__
+                reset = isinstance(getattr(cause, "reason", cause), ConnectionResetError)
+                provider = isinstance(exc, ProjectXClientError)
+                status = exc.status_code if provider and type(exc.status_code) is int else None
+                logger.warning("trade_progress_snapshot_failed error_type=%s status_code=%s "
+                               "reason=%s reset=%s elapsed_ms=%d",
+                               type(exc).__name__, status, projectx_error_reason_code(exc) if provider else "local",
+                               reset, round((monotonic()-began)*1000))
                 if self.quiescing.is_set():
                     timing("progress_snapshot_read", began, error=exc, worker_id=self.shutdown_slot)
             else:
@@ -457,6 +511,9 @@ class SharedRecorderMarket:
         self.owner = owner
         self.books = {}
         self.book_lock = threading.Lock()
+        # Separate from the worker, Market Hub and the provider request budget.
+        self.user_starts = _RecorderStarts(1.)
+        self.snapshot_starts = _RecorderStarts(.15)
         self.workers = ()  # Copy-on-write tuple: callbacks never hold manager locks.
         self.runtime = StreamingRuntime(tracker=self, runner=ProjectXHubRunner(
             tracker=self,client_factory=client_factory,user_id=owner,user_hub_url="",
