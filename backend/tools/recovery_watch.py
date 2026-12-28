@@ -40,6 +40,8 @@ def recent(value, now, seconds):
 def recorder(status, now, session):
     storage = status.get("storage") or {}
     raw = status.get("recording") or {}
+    totals = raw.get("contract_totals") or {}
+    latest = totals.get("latest") or {}
     free = storage.get("free_bytes", 0) - storage.get("reserve_bytes", 0)
     left = storage.get("budget_bytes", 0) - storage.get("bytes", 0)
     return {
@@ -47,6 +49,11 @@ def recorder(status, now, session):
         "transport": recent(status.get("last_frame_at"), now, 45),
         "depth_data": not session or recent(raw.get("last_depth_at"), now, 120),
         "durable_write": not session or recent(raw.get("last_durable_at"), now, 180),
+        "book_totals": not totals.get("error") and (not session or (
+            totals.get("enabled") is True and not totals.get("recovering")
+            and bool(raw.get("run_id")) and latest.get("source_capture_id") == raw["run_id"]
+            and recent(latest.get("received_at"), now, 30)
+            and recent(totals.get("last_durable_at"), now, 30))),
         "capacity": min(free, left) > GIB and not storage.get("blocked_reason")
                     and storage.get("scan_stalled") is False and not storage.get("scan_error"),
     }
@@ -99,7 +106,7 @@ def execution(env):
         """).fetchone()
 
 
-CHECKS = {"recorder", "transport", "depth_data", "durable_write", "capacity",
+CHECKS = {"recorder", "transport", "depth_data", "durable_write", "book_totals", "capacity",
           "trade_progress", "worker", "exposure_resolved", "execution_backup", "off_device_backup"}
 
 

@@ -209,7 +209,10 @@ def load_context(config):
 
 class OrderedCapture:
     """One bounded FIFO per writer. Only the raw writer assigns receipt indexes."""
-    def __init__(self, raw, totals=None, *, limit=8192, byte_limit=16*1024**2):
+    def __init__(self, raw, totals=None, *, limit=8192, byte_limit=16*1024**2,
+                 totals_limit=8192, totals_byte_limit=16*1024**2):
+        if totals_limit <= 0 or totals_byte_limit <= 0:
+            raise ValueError("Invalid totals queue bounds")
         self.raw, self.pair = raw, totals
         self.events = Queue(limit)
         self.byte_limit = byte_limit
@@ -217,7 +220,11 @@ class OrderedCapture:
         self.lock = Lock()
         self.failure = self.loss = self.totals_failure = None
         self.dropped = self.skipped = 0
-        self.derived = Queue(512)
+        self.derived = Queue(totals_limit)
+        self.totals_byte_limit = totals_byte_limit
+        self.totals_bytes = self.totals_gaps = self.last_skipped_index = 0
+        self.pending_gap = None
+        self.totals_lock = Lock()
         self.derive_thread = None
         if totals:
             self.derive_thread = Thread(target=self._derive, daemon=True)
@@ -225,20 +232,51 @@ class OrderedCapture:
         self.writer = Thread(target=self._write, daemon=True)
         self.writer.start()
 
+    def _queue_totals(self, event, size):
+        # Only the raw writer produces here. Never wait for optional disk I/O.
+        with self.totals_lock:
+            if self.totals_failure:
+                self.skipped += 1
+                return
+            try:
+                if self.totals_bytes + size > self.totals_byte_limit:
+                    raise Full
+                self.derived.put_nowait((self.pending_gap, event, size))
+            except Full:
+                self.skipped += 1
+                self.last_skipped_index = event["index"]
+                if self.pending_gap is None:
+                    self.totals_gaps += 1
+                    # This boundary belongs only to the derived stream. Keep
+                    # the first missed receipt's clocks and no market payload.
+                    self.pending_gap = dict(event, kind="gap", provider_at=None,
+                                            payload=dict(reason="totals_backlog", first_index=event["index"]))
+                self.pending_gap["payload"].update(last_index=event["index"], through=event["received_at"])
+            else:
+                self.totals_bytes += size
+                self.pending_gap = None
+
     def _derive(self):
         try:
             while True:
                 try:
-                    event = self.derived.get(timeout=0.5)
+                    gap, event, size = self.derived.get(timeout=0.5)
                 except Empty:
                     self.pair.totals.tick()
                     continue
+                with self.totals_lock:
+                    self.totals_bytes -= size
+                if gap is not None:
+                    # Reset the book, trades, path extrema and rolling features
+                    # before accepting any input from the other side of a loss.
+                    self.pair.derive(gap)
                 if event is None:
                     break
                 self.pair.derive(event)
         except Exception as exc:
-            self.totals_failure = type(exc).__name__
-            self.skipped += 1
+            with self.totals_lock:
+                self.totals_failure = type(exc).__name__
+                self.skipped += 1
         finally:
             try:
                 self.pair.totals.close()
@@ -269,14 +307,7 @@ class OrderedCapture:
                         raise
                     event = self.raw.append(args[0], "gap", {"reason": "invalid_or_oversized_payload"}, **stamps)
                 if self.pair:
-                    if not self.totals_failure:
-                        try:
-                            self.derived.put_nowait(event)
-                        except Full:
-                            # Do not join observations across a missing input.
-                            self.totals_failure = "totals_backlog"
-                    if self.totals_failure:
-                        self.skipped += 1
+                    self._queue_totals(event, size)
             self.raw.close()
         except Exception as exc:
             self.failure = exc
@@ -341,7 +372,7 @@ class OrderedCapture:
             if self.derive_thread:
                 if self.derive_thread.is_alive():
                     try:
-                        self.derived.put(None, timeout=1)
+                        self.derived.put((self.pending_gap, None, 0), timeout=1)
                     except Full:
                         self.totals_failure = "totals_shutdown_backlog"
                 self.derive_thread.join(timeout=2)
@@ -351,8 +382,16 @@ class OrderedCapture:
     def status(self):
         status = (self.pair or self.raw).status()
         loss = self.loss
-        if self.pair and self.totals_failure:
-            status["contract_totals"].update(enabled=False, error=self.totals_failure, latest=None)
+        if self.pair:
+            totals = status["contract_totals"]
+            with self.totals_lock:
+                totals.update(backlog_gaps=self.totals_gaps, last_skipped_index=self.last_skipped_index,
+                              backlog_bytes=self.totals_bytes, recovering=False)
+                if self.totals_failure:
+                    totals.update(enabled=False, error=self.totals_failure, latest=None)
+                elif self.last_skipped_index and (totals["latest"] or {}).get("source_index", 0) <= self.last_skipped_index:
+                    # Even a still-fresh sample in the old queue is invalid now.
+                    totals.update(recovering=True, latest=None)
         return dict(status, raw_backlog=self.events.qsize(), dropped_events=self.dropped,
                     unresolved_loss=loss[2].copy() if loss else None,
                     totals_backlog=self.derived.qsize(), skipped_derivations=self.skipped,
@@ -432,17 +471,21 @@ async def record(config,client,owner,root,*,seconds=0):
         now=time.monotonic()
         with capacity_lock:
             storage=capacity.check(written_bytes())
+        recording = recorder.status() if recorder else {}
+        summary = recording.get('contract_totals', {})
         publisher.write(status_path,dict(schema='mnq-depth-recorder-status-v1',at=utc(),pid=os.getpid(),state=state,reason=reason,
             started_at=begin,contract_id=contract,data_live=False,paper_only=True,broker_mutation_calls=0,
             connections=connections,reconnects=max(0,connections-1),errors=errors,last_error=last_error,
             subscription_acknowledgements=acks,connection_started_at=connection_at,last_frame_at=last_frame_at,storage=storage,
             roll_uncertain_since=roll.uncertain_since if roll else None,
-            recording=recorder.status() if recorder else None))
-        recording = recorder.status() if recorder else {}
+            recording=recording or None))
         totals = pair.totals.status() if pair else {}
         publisher.write(root/'recording-health.json',dict(owner_hash=owner,at=utc(),state=state,reason=reason,
             last_write_at=recording.get('last_durable_at'),last_event_at=recording.get('last_event_at'),
             last_totals_write_at=totals.get('last_durable_at'),
+            totals_requested=config.get('record_contract_totals', False),
+            totals_recovering=summary.get('recovering', False),totals_backlog_gaps=summary.get('backlog_gaps', 0),
+            last_totals_sample_at=(summary.get('latest') or {}).get('received_at'),
             recorded_measurements=totals.get('received_events'),durable_measurement_index=totals.get('durable_event_index'),
             pending_measurements=totals.get('received_events',0)-totals.get('durable_event_index',0),
             pending_events=recording.get('received_events',0)-recording.get('durable_event_index',0)+recording.get('raw_backlog',0),

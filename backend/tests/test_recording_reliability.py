@@ -791,6 +791,22 @@ def test_trading_can_be_healthy_while_recording_is_reported_unhealthy(tmp_path, 
     assert report("someone-else", now=now)["depth_recorder"] == {"state": "not_reported"}
 
 
+def test_totals_health_detects_stale_samples_and_writes_separately_from_raw(tmp_path):
+    from app.services.recording_health import _depth_recorder
+    now = datetime(2026, 12, 28, 3, 30, tzinfo=UTC)
+    publish_recorder_health(tmp_path, now)
+    path = tmp_path / "depth-recordings-v1" / "recording-health.json"
+    healthy = dict(json.loads(path.read_text()), totals_requested=True, last_write_at=now.isoformat(),
+                   last_totals_write_at=now.isoformat(), last_totals_sample_at=now.isoformat())
+    old = (now-timedelta(minutes=1)).isoformat()
+    for change in [{}, dict(last_totals_sample_at=old), dict(last_totals_write_at=old),
+                   dict(totals_recovering=True), dict(totals_error="totals_backlog")]:
+        path.write_text(json.dumps(dict(healthy, **change)))
+        problems = []
+        _depth_recorder("owner", tmp_path, now, problems)
+        assert [p["code"] for p in problems] == (["depth_totals_unavailable"] if change else [])
+
+
 def test_recording_health_is_clean_when_every_recorder_is_current(tmp_path, monkeypatch):
     from app.services.recording_health import report
     feed, state = health_environment(tmp_path, monkeypatch)

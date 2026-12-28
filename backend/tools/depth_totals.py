@@ -90,7 +90,11 @@ class BookTotals:
                 levels = None
             if levels is not None:
                 before = levels[price].size if price in levels else Decimal(0)
-            changed = self.book.apply(payload)
+            # Best-quote updates normally build a sorted snapshot for display.
+            # Only serialize the book at sampling time, still applying every tick.
+            sequence = self.book.sequence
+            self.book.apply(payload, emit_event=False)
+            changed = self.book.sequence != sequence
             if levels is not None:
                 after = levels[price].size if price in levels else Decimal(0)
             typ = payload.get('type')
@@ -196,6 +200,8 @@ class TotalsRecorder:
         """Consume a raw receipt without taking ownership of its writer."""
         row = self.book.apply(event)
         if row is not None:
+            if event['kind'] == 'gap' and event['payload'].get('reason') == 'totals_backlog':
+                row['derivation_gap'] = event['payload']
             self.totals.append(event['contract_id'], 'book_totals', row,
                                received_at=event['received_at'], monotonic_ns=event['monotonic_ns'])
             self.latest = dict(row, received_at=event['received_at'])
@@ -217,4 +223,5 @@ class TotalsRecorder:
     def status(self):
         return dict(self.raw.status(), contract_totals=dict(
             enabled=True, interval_ms=250, samples=self.totals.index,
+            last_durable_at=self.totals.last_durable_at,
             sealed_bytes=self.totals.sealed_bytes, run_id=self.totals.run_id, latest=self.latest))

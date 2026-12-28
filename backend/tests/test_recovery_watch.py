@@ -170,7 +170,7 @@ def test_weekend_alerts_become_one_monday_email_at_five_eastern(tmp_path, receiv
 
 
 @pytest.mark.parametrize("key", ["trade_progress", "recorder", "transport", "depth_data",
-                                 "durable_write", "capacity"])
+                                 "durable_write", "book_totals", "capacity"])
 def test_only_individual_recording_faults_lasting_two_minutes_count(receiver, daily, key):
     local, mail = receiver
     daily("2026-12-28T14:00:00-05:00", key)
@@ -397,7 +397,7 @@ def test_switch_keeps_prior_incidents_retries_and_unrelated_alerts(tmp_path, rec
     host.cycle(tmp_path, dict(at=170, checks=healthy), 170)
     assert mail[0] == dict(incident="worker", state="alert", at=80)
     assert {e["incident"] for e in mail} == {
-        "worker", "recorder", "transport", "depth_data", "durable_write",
+        "worker", "recorder", "transport", "depth_data", "durable_write", "book_totals",
         "capacity", "exposure_resolved", "host_heartbeat",
     }
     for key in {e["incident"] for e in mail}:
@@ -455,11 +455,27 @@ def test_only_real_depth_and_successful_writes_count_during_session():
                                free_bytes=30*watch.GIB, reserve_bytes=10*watch.GIB, scan_stalled=False),
                   recording=dict(last_depth_at=0, last_durable_at=0))
     assert watch.recorder(status, 200, True) == dict(recorder=True, transport=True, depth_data=False,
-                                                      durable_write=False, capacity=False)
+                                                      durable_write=False, book_totals=False, capacity=False)
     status["storage"]["bytes"] = 100
     assert all(watch.recorder(status, 200, False).values())
-    status["recording"] = dict(last_depth_at=199, last_durable_at=198)
+    status["recording"] = dict(last_depth_at=199, last_durable_at=198, run_id="raw",
+                               contract_totals=dict(enabled=True, last_durable_at=198,
+                                                    latest=dict(received_at=199, source_capture_id="raw")))
     assert all(watch.recorder(status, 200, True).values())
+
+
+@pytest.mark.parametrize("override", [
+    dict(enabled=False), dict(error="totals_backlog"), dict(recovering=True), dict(latest=None),
+    dict(last_durable_at=165), dict(latest=dict(received_at=165, source_capture_id="raw")),
+    dict(latest=dict(received_at=199, source_capture_id="old")),
+])
+def test_totals_failure_is_visible_even_when_raw_writes_are_current(override):
+    totals = dict(enabled=True, last_durable_at=198, latest=dict(received_at=199, source_capture_id="raw"))
+    totals.update(override)
+    status = dict(recording=dict(last_depth_at=199, last_durable_at=198, run_id="raw", contract_totals=totals))
+    checks = watch.recorder(status, 200, True)
+    assert checks["depth_data"] and checks["durable_write"] and not checks["book_totals"]
+    assert watch.recorder(status, 200, False)["book_totals"] == ("error" not in override)
 
 
 def test_receipt_never_promotes_one_scope_to_full_recovery(tmp_path):

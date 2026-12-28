@@ -63,6 +63,31 @@ def test_nearest_levels_are_sorted_and_best_quote_is_not_double_counted():
     assert row['nearest']['100']['ask_contracts'] == 200
 
 
+def test_state_only_depth_preserves_book_without_intermediate_snapshots(monkeypatch):
+    from tools.depth_book import MarketByPriceBook
+    display = MarketByPriceBook(CONTRACT)
+    book = BookTotals()
+    book.apply(event(0, 'connect'))
+    snapshots = []
+    snapshot = book.book.snapshot
+
+    def observe(**kwargs):
+        snapshots.append(True)
+        return snapshot(**kwargs)
+
+    monkeypatch.setattr(book.book, 'snapshot', observe)
+    for ms, (typ, price, size) in enumerate([(2, 100, 2), (1, 101, 3), (9, 100, 5),
+                                             (10, 101, 6), (9, 99, 8), (2, 99, 0)], 1):
+        tick = event(ms, typ=typ, price=price, size=size)
+        display.apply(tick['payload'])
+        assert book.apply(tick) is None
+        assert snapshot()['bids'] == display.snapshot()['bids']
+        assert snapshot()['asks'] == display.snapshot()['asks']
+    assert not snapshots
+    book.apply(event(250, 'quote'))
+    assert len(snapshots) == 1
+
+
 def test_reset_epoch_staleness_and_crossed_book_are_explicit():
     book = BookTotals()
     book.apply(event(0, epoch=1))

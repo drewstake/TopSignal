@@ -55,8 +55,8 @@ class MarketByPriceBook:
     def sequence(self) -> int:
         return self._sequence
 
-    def apply(self, payload: Mapping[str, Any]) -> dict[str, Any] | None:
-        """Apply one GatewayDepth entry and return a UI event when state changed."""
+    def apply(self, payload: Mapping[str, Any], *, emit_event: bool = True) -> dict[str, Any] | None:
+        """Apply one entry. State-only consumers can observe changes via sequence."""
 
         depth_type = _parse_dom_type(payload.get("type"))
         timestamp = _parse_timestamp(payload.get("timestamp"))
@@ -83,7 +83,7 @@ class MarketByPriceBook:
             self._last_reset_timestamp = timestamp
             self._last_timestamp = timestamp
             self._sequence += 1
-            return self.snapshot(reset=True)
+            return self.snapshot(reset=True) if emit_event else None
 
         side = _side_for_dom_type(depth_type)
         if side is None:
@@ -179,6 +179,8 @@ class MarketByPriceBook:
         if repeated or tied_removal or previous_timestamp == timestamp or (is_best_quote and best_timestamp == timestamp):
             self.ordering_ambiguous = True
         self._sequence += 1
+        if not emit_event:
+            return None
         if is_best_quote:
             # A full snapshot removes obsolete best prices in every client.
             return self.snapshot()

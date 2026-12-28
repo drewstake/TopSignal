@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[2]
 BACKUP_INCIDENTS = frozenset({"execution_backup", "off_device_backup"})
 RESTART_INCIDENTS = frozenset({"worker", "trade_progress"})
 RECORDING_INCIDENTS = frozenset({"trade_progress", "recorder", "transport", "depth_data",
-                                 "durable_write", "capacity"})
+                                 "durable_write", "book_totals", "capacity"})
 RECORDING_MIN_SECONDS = 120
 MAX_SWITCH_SECONDS = 300
 TITLES = {
@@ -31,6 +31,7 @@ TITLES = {
     "transport": "Market connection activity",
     "depth_data": "Usable depth updates",
     "durable_write": "Durable recorder writes",
+    "book_totals": "Order-book totals recording",
     "capacity": "Recording storage reserve",
     "trade_progress": "Trade progress recording",
     "worker": "Worker lease and heartbeat",

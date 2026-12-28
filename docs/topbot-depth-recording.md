@@ -172,7 +172,24 @@ Backups snapshot committed files independently, so a referenced raw segment may
 be sealed and backed up later. Summary measurements are self-contained.
 
 `status.json` exposes `recording.contract_totals` with sample count, sealed byte
-count, run ID, and the latest measurement. To verify only this compact history:
+count, run ID, last durable write and the latest measurement. The independent
+totals queue holds at most 8,192 events and 16 MiB of serialized payloads.
+The book applies every accepted change but only sorts a full snapshot when
+sampling. Raw writes never wait for the totals disk writer.
+
+If either queue bound is reached, `skipped_derivations` counts missed raw
+inputs and `contract_totals.backlog_gaps` counts contiguous runs of them.
+The recorder hides the old `latest` during recovery, drains accepted inputs,
+then writes a flagged totals boundary with the first and last missed source
+indexes in `derivation_gap`. This clears the book, trade, rolling features and
+execution interval. Sampling resumes automatically on subsequent receipts.
+The gap stays in history. No synthetic event is inserted in raw capture.
+Check `recovering`, `last_skipped_index`, fresh side timestamps and quality
+flags before using new observations. A writer exception still disables totals
+and reports its error separately. [Recovery Watch](recovery-watch.md) checks
+both samples and writes independently of raw progress.
+
+To verify only this compact history:
 
 ```powershell
 & 'C:/ProgramData/TopSignal/releases/20261030-dashboard-18/backend/.venv/Scripts/python.exe' -B 'C:/ProgramData/TopSignal/tools/depth-recorder-v1/record_market_depth.py' --verify 'D:/TopSignal/data/databento/depth-recordings-v1/totals'

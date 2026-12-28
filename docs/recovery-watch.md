@@ -133,7 +133,11 @@ The existing backup mute applies to the whole report.
 
 Recording issues must last **at least two minutes** to appear in the
 summary. This covers trade progress, the depth recorder heartbeat, market
-connection, depth updates, durable writes and recording storage reserve.
+connection, depth updates, durable writes, order-book totals and recording
+storage reserve. During MNQ hours the totals check requires a sample from
+the current raw capture and a durable totals write within 30 seconds. An
+active recovery or disabled totals stream fails the check. A reported
+totals error remains visible during a scheduled closure.
 Each check has its own timer from the first failed observation. A recovery
 before 120 seconds excludes both changes, even if several short incidents
 occur. A recovery at exactly 120 seconds qualifies. A newer incident still

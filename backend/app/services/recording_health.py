@@ -94,6 +94,13 @@ def _depth_recorder(owner, root, now, problems):
         problems.append(dict(code='depth_recorder_capacity_scan_slow', failures=value.get('capacity_scan_failures'),
                              age_seconds=value.get('capacity_scan_age_seconds'),
                              action='The storage walk is slow or failing; capture continues on conservative accounting until the stale limit.'))
+    checked = now or datetime.now(timezone.utc)
+    expected = value.get('totals_requested') and futures_session_is_open(checked, symbol='MNQ')
+    ages = [_age(value.get(field), checked) for field in ('last_totals_sample_at', 'last_totals_write_at')]
+    fresh = all(seconds is not None and 0 <= seconds <= DURABLE_AGE_SECONDS for seconds in ages)
+    if value.get('totals_error') or (expected and (value.get('totals_recovering') or not fresh)):
+        problems.append(dict(code='depth_totals_unavailable',
+                             action='Check the independent order-book totals queue and writes. MNQ pricing for options may be stale.'))
     return value
 
 
