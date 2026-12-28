@@ -1,22 +1,13 @@
 import { useRef, useState } from "react";
 import type { botsApi } from "../../lib/api";
 import type { BotActivity } from "../../lib/types";
+import { easternTime, lastWallEntry } from "./topBotPresentation";
 
 type Props = {
   accountId: number; configId: number; review: NonNullable<BotActivity["practice_review"]>;
   busy: boolean; blocked: boolean;
   onChange: (body: Parameters<typeof botsApi.reviewTopBot>[1]) => Promise<void>;
 };
-
-function eastern(timestamp: number, seconds = false) {
-  return new Date(timestamp).toLocaleTimeString("en-US", {
-    timeZone: "America/New_York", hour: "numeric", minute: "2-digit", second: seconds ? "2-digit" : undefined,
-  }) + " ET";
-}
-
-export function lastWallEntry(expiresAt: string) {
-  return eastern(Date.parse(expiresAt) - 126_000, true);
-}
 
 export function PracticeReview({ accountId, configId, review, busy, blocked, onChange }: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
@@ -27,7 +18,7 @@ export function PracticeReview({ accountId, configId, review, busy, blocked, onC
   const { version, extended_expires_at } = review;
   const expires_at = extended && extended_expires_at ? extended_expires_at : review.expires_at;
   if (!expires_at) return <small>Practice review is closed for this session.</small>;
-  const end = eastern(Date.parse(expires_at));
+  const end = easternTime(Date.parse(expires_at));
   if (review.approved) return <small>Last entry {lastWallEntry(expires_at)} · Approved until {end} · <button className="underline" disabled={busy}
     onClick={() => void onChange({ config_id: configId, version, action: "revoke" })}>Revoke approval</button></small>;
 

@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { botsApi } from "../../lib/api";
 import type { BotActivity, BotConfig } from "../../lib/types";
-import { lastWallEntry, PracticeReview } from "./PracticeReview";
+import { PracticeReview } from "./PracticeReview";
+import { easternTime, lastWallEntry } from "./topBotPresentation";
 import { boundedBotRequest } from "./botPageRequests";
 import { usePageVisibility } from "./usePageVisibility";
 import { TopBotAuditTrail } from "./TopBotAuditTrail";
@@ -39,9 +40,7 @@ function futureLabel(future: FutureExitSettings) {
 }
 function cutoffTime(value?: string | null) {
   if (!value || !Number.isFinite(Date.parse(value))) return null;
-  return new Date(value).toLocaleTimeString("en-US", {
-    timeZone: "America/New_York", hour: "numeric", minute: "2-digit",
-  }) + " ET";
+  return easternTime(Date.parse(value));
 }
 function protectionLabel(trade: OpenTradeProtection) {
   const saved = trade.exit_mode === "fixed" ? `fixed take-profit ${trade.take_profit_points ?? "—"} / stop ${trade.initial_stop_points ?? "—"} pts`

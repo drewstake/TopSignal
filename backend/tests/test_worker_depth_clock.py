@@ -81,11 +81,16 @@ def test_worker_checks_depth_after_io_and_preserves_entry_gates(
         assert evaluations == [side]
 
 
-def test_neutral_wall_reclaim_wakes_worker_once_between_candles(session_factory, monkeypatch):
-    from app.services import topbot_reclaim as reclaim
+@pytest.mark.parametrize("afternoon,reviewed", [(False, False), (True, False), (True, True)])
+def test_neutral_wall_reclaim_wakes_worker_once_between_candles(session_factory, monkeypatch, afternoon, reviewed):
+    from app.services import practice_session, topbot_profit_guard, topbot_reclaim as reclaim
 
-    now = datetime(2026, 12, 17, 15, 12, 35, tzinfo=timezone.utc)
-    _seed_run(session_factory, started_at=now - timedelta(minutes=30))
+    now = datetime(2026, 12, 17, 20 if afternoon else 15, 12, 35, tzinfo=timezone.utc)
+    end = now.replace(hour=21, minute=0, second=0) if reviewed else None
+    _seed_run(session_factory, started_at=now - timedelta(minutes=30), dry_run=not afternoon)
+    monkeypatch.setattr(practice_session, "reviewed_until", lambda config: end)
+    monkeypatch.setattr(worker, "_background_live_execution_enabled", lambda: True)
+    monkeypatch.setattr(topbot_profit_guard, "poll", lambda *args, **kw: {"trigger": None})
     params = topbot_strategy.normalize_params(dict(revision=reclaim.REVISION,
         initial_stop_points=50, take_profit_points=70))
     with session_factory() as db:
@@ -97,7 +102,11 @@ def test_neutral_wall_reclaim_wakes_worker_once_between_candles(session_factory,
     depth = dict(ready=True, episode_at=now.isoformat(), persistence_seconds=0, imbalance=0,
                  bid_levels=10, ask_levels=10, bid=27390, ask=27390.75,
                  reclaim=dict(direction=-1, price=27392.75, strike=660, side="C"))
-    monkeypatch.setattr(reclaim, 'checkpoint', lambda *args: None)
+    windows = []
+    def checkpoint(*args, reviewed_until):
+        windows.append(reviewed_until)
+
+    monkeypatch.setattr(reclaim, 'checkpoint', checkpoint)
     monkeypatch.setattr(reclaim, 'snapshot', lambda *args: depth)
     monkeypatch.setattr(topbot_depth.feed, 'ensure', lambda *args, **kw: None)
     monkeypatch.setattr(worker, '_evaluation_is_due', lambda *args, **kw: False)
@@ -110,7 +119,7 @@ def test_neutral_wall_reclaim_wakes_worker_once_between_candles(session_factory,
 
     def evaluate(db, **kwargs):
         signal = topbot_strategy.evaluate([], strategy_params=kwargs['config'].strategy_params,
-                                          observation=depth, now=now)
+                                          observation=depth, now=now, reviewed_until=windows[-1])
         actions.append(signal.action)
         assert signal.raw_payload["protective_stop_ticks"] == 200
         assert signal.raw_payload["take_profit_ticks"] == 280
@@ -119,6 +128,8 @@ def test_neutral_wall_reclaim_wakes_worker_once_between_candles(session_factory,
     monkeypatch.setattr(worker, 'evaluate_bot_config', evaluate)
     arguments = dict(run_id=1, now=now, startup_recovery=False,
                      blocked_accounts=set(), probe_provider=False, probed_users=set())
-    assert runtime._process_run(**arguments)['evaluated']
+    expected = not afternoon or reviewed
+    assert runtime._process_run(**arguments)['evaluated'] is expected
+    assert windows == [end]
     assert not runtime._process_run(**arguments)['evaluated']
-    assert actions == ['SELL']
+    assert actions == (['SELL'] if expected else [])

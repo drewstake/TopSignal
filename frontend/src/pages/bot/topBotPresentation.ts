@@ -3,6 +3,16 @@ import { latestBotRun } from "./botRunPresentation";
 import { candleEndMs, openSessionElapsedSeconds } from "./botMarketContext";
 import { intervalSecondsFor } from "./botCandleGaps";
 
+export function easternTime(timestamp: number, seconds = false) {
+  return new Date(timestamp).toLocaleTimeString("en-US", {
+    timeZone: "America/New_York", hour: "numeric", minute: "2-digit", second: seconds ? "2-digit" : undefined,
+  }) + " ET";
+}
+
+export function lastWallEntry(expiresAt: string) {
+  return easternTime(Date.parse(expiresAt) - 126_000, true);
+}
+
 export const timeLabel = (value: string | null | undefined) => value && Number.isFinite(Date.parse(value))
   ? new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit", timeZone: "America/New_York", timeZoneName: "short" }).format(new Date(value)) : "Not available";
 export const priceLabel = (value: unknown) => typeof value === "number" && Number.isFinite(value)
