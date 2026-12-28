@@ -399,7 +399,7 @@ def test_wall_settings_survive_start_on_another_delivery(db_session, monkeypatch
     assert restarted.max_daily_loss == 500 and restarted.order_size == restarted.max_contracts == 1
 
 
-@pytest.mark.parametrize("scenario", ["weaken", "incomplete", "session", "legacy", "take_profit", "initial_stop",
+@pytest.mark.parametrize("scenario", ["weaken", "incomplete", "expired", "session", "legacy", "take_profit", "initial_stop",
                                       "reviewed_take_profit", "reviewed_initial_stop", "reviewed_afternoon"])
 def test_broker_dispatch_brackets_and_session_close(db_session, monkeypatch, open_exchange_session, scenario):
     armed, client, token, _ = _arm_dom(db_session, monkeypatch)
@@ -408,6 +408,15 @@ def test_broker_dispatch_brackets_and_session_close(db_session, monkeypatch, ope
     config.order_size = config.max_contracts = config.max_open_position = 1
     db_session.commit()
     now = datetime.now(timezone.utc)
+    # The synthetic book stops ticking during database and audit work. Give
+    # its observations a market clock independent of the test host's speed.
+    class BookClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.at.astimezone(tz) if tz else cls.at.replace(tzinfo=None)
+
+    BookClock.at = now
+    monkeypatch.setattr(wall, "datetime", BookClock)
     monkeypatch.setattr(wall, "equity_window", lambda dt: (now.timestamp()-3600, now.timestamp()+3600))
     reviewed = scenario.startswith("reviewed_")
     expiry = None
@@ -429,13 +438,17 @@ def test_broker_dispatch_brackets_and_session_close(db_session, monkeypatch, ope
     db_session.commit()
     wall.release(ticket)
     assert detector.released
-    if scenario in ("weaken", "incomplete"):
+    if scenario in ("weaken", "incomplete", "expired"):
         from app.services import topbot_audit
         original = topbot_audit.client_for
         def weaken_before_dispatch(*args, **kwargs):
             if kwargs.get("entry_check"):
                 if scenario == "incomplete":
                     book.bids.pop(min(book.bids))
+                elif scenario == "expired":
+                    # Fresh quotes cannot revive a signal more than two seconds old.
+                    BookClock.at = datetime.fromtimestamp(detector.confirmed_at, timezone.utc) + timedelta(seconds=2.001)
+                    book.last_at = book.oldest_bbo_at = BookClock.at
                 else:
                     book.bids = {price: 1 for price in book.bids}
             return original(*args, **kwargs)
@@ -445,7 +458,7 @@ def test_broker_dispatch_brackets_and_session_close(db_session, monkeypatch, ope
     entry = result.order_attempt
     assert entry, [(e.code, e.message) for e in result.risk_events]
     assert not wall.filled_levels(db_session, armed.run, now)
-    if scenario == "incomplete":
+    if scenario in ("incomplete", "expired"):
         assert entry.status == "blocked" and not client.place_order_calls
         assert "depth_unavailable" in entry.raw_request["entryEvidence"]["dispatch"]["failed_checks"]
         return
