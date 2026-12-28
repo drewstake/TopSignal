@@ -370,13 +370,13 @@ def test_sqlite_contention_retries_identical_record(tmp_path):
         assert db.execute("SELECT * FROM batches").fetchall() == [batch]
 
 
-def sweep(monkeypatch, *, fail_front=False, fail_wide=False):
+def sweep(monkeypatch, *, fail_front=False, fail_wide=False, at=AT):
     collector = feed.Collector()
     collector.owner = OWNER
     collector.delivery = CONTRACT
-    monkeypatch.setattr(reclaim, "time", lambda: AT)
+    monkeypatch.setattr(reclaim, "time", lambda: at)
     monkeypatch.setattr(feed, "collector", collector)
-    monkeypatch.setattr(feed, "time", SimpleNamespace(time=lambda: AT, time_ns=lambda: int(AT*1e9),
+    monkeypatch.setattr(feed, "time", SimpleNamespace(time=lambda: at, time_ns=lambda: int(at*1e9),
                                                        monotonic=time.monotonic, sleep=time.sleep))
     release = asyncio.Event()
     async def active():
@@ -385,21 +385,88 @@ def sweep(monkeypatch, *, fail_front=False, fail_wide=False):
         assert front and day == DAY
         if fail_front:
             raise public.FeedError("Public connection interrupted")
-        batch[DAY] = ([ROW, replace(ROW, side="P")], Counter(C=1, P=1))
-        batch.receipts[DAY] = int((AT-.5)*1e9)
+        batch[DAY] = ([replace(ROW, side=side, quoted=at-1) for side in "CP"], Counter(C=1, P=1))
+        batch.receipts[DAY] = int((at-.5)*1e9)
     async def tail(days, *, separate_front):
         assert separate_front and days == [NEXT]
         await release.wait()
         if fail_wide:
             raise public.FeedError("Public rate limit", 60)
         result = public.ChainBatch()
-        result[NEXT] = ([replace(ROW, day=NEXT, side=side) for side in "CP"], Counter(C=1, P=1))
-        result.receipts[NEXT] = int((AT-.1)*1e9)
+        result[NEXT] = ([replace(ROW, day=NEXT, side=side, quoted=at-1) for side in "CP"], Counter(C=1, P=1))
+        result.receipts[NEXT] = int((at-.1)*1e9)
         return result
     async def paired(*args):
-        return Quote(641, AT-1, AT-.5), CONTRACT, Quote(26145, AT-1.1, AT-.8, AT-.3)
+        return Quote(641, at-1, at-.5), CONTRACT, Quote(26145, at-1.1, at-.8, at-.3)
     monkeypatch.setattr(collector, "paired", paired)
     return collector, SimpleNamespace(active=active, chain=front, chains=tail, front_ms=123, paused=None), release
+
+
+def test_snapshot_scan_reuses_book_and_drains_at_each_boundary(tmp_path, monkeypatch):
+    bell, close = session(DAY)
+    clock = SimulatedClock()
+    clock.now = bell-7201
+    clock.time = lambda: clock.now
+    clock.is_set = lambda: clock.now >= close+90
+    monkeypatch.setattr(webull, "time", clock)
+    monkeypatch.setattr(webull, "owner_hash", lambda root: OWNER)
+    monkeypatch.setattr(webull, "load_config", lambda *args: None)
+    state = chain.book(OWNER, DAY)
+    state.install({CODE: DAY})
+    rotations = []
+
+    def rotate(stop, root, owner, book, cfg, folder, receipts, *, until):
+        rotations.append((clock.time(), until, book))
+        clock.now = until
+
+    monkeypatch.setattr(webull, "pipeline", rotate)
+    webull.scan(clock, None, tmp_path)
+    assert rotations == [(bell-7200, bell-300, state), (bell, close+90, state)]
+
+
+def test_early_and_regular_publication_gaps_are_measured_separately():
+    from app.services.collection_diagnostics import Diagnostics
+    bell = session(DAY)[0]
+    events = Diagnostics()
+    for at in (bell-314, bell-302, bell+3, bell+13):
+        events.publication("qqq_today", at)
+    assert [e["gap_ms"] for e in events.read()[0]] == [0, 12000, 0, 10000]
+
+
+def test_premarket_front_and_wide_commit_for_display_only(tmp_path, monkeypatch):
+    bell = session(DAY)[0]
+    pause = bell-300
+    at = pause-2
+    c, client, release = sweep(monkeypatch, at=at)
+    state = chain.book(OWNER, DAY)
+    state.observe("webull", {CODE: replace(OPRA, quoted=at-1, traded=at-1)}, at-.5)
+    path = history.location(tmp_path, OWNER)
+
+    async def exercise():
+        await c.cycle(client, None, tmp_path, path)
+        release.set()
+        await c.wide_task
+        await asyncio.gather(*c.public_writes)
+
+    asyncio.run(exercise())
+    assert c.committed["premarket"] and c.latest["all"]["premarket"]
+    assert c.committed["scopes"]["today"]["coverage"]["webull"] == 1
+    assert not state.pending and not state.targets and state.start == bell
+    for scope in ("auto", "all"):
+        early = c.view(OWNER, CONTRACT, scope, at+.5)
+        assert early["status"] == "live" and early["expires"] == pause
+        assert c.view(OWNER, CONTRACT, scope, pause)["status"] == "closed"
+        assert c.view(OWNER, CONTRACT, scope, bell)["status"] == "stale"
+    with closing(history.readonly(path)) as db:
+        assert history.context(db, CONTRACT, at+.5, consumer="display")
+        assert not history.context(db, CONTRACT, at+.5, consumer="committed")
+    assert not reclaim.primary_walls(OWNER, CONTRACT, datetime.fromtimestamp(at+.5, timezone.utc))
+    monkeypatch.setattr(feed.time, "time", lambda: pause)
+    with pytest.raises(feed.PairUnavailable) as fault:
+        feed.publication_time(state, at)
+    assert fault.value.phase == "session_boundary"
+    state.observe("webull", {CODE: replace(OPRA, quoted=bell)}, bell)
+    assert CODE in state.pending and state.pending[CODE] == (bell, 1)
 
 
 @pytest.mark.parametrize("tail_down", [False, True])

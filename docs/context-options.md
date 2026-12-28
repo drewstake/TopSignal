@@ -46,7 +46,10 @@ delay, belong to the session and be less than 30 seconds old. Future timestamps
 and expired series are excluded.
 
 Use New York time and the existing TopSignal holiday calendar. The observer
-samples regular hours only for QQQ, SPY and [Nasdaq index options](https://www.nasdaq.com/NDX_NDXP_Factsheet).
+samples QQQ and SPY from 07:30 to 09:25 ET and during regular hours.
+The SPY wall study uses the same early window and ends at the equity close.
+Both ETFs require fresh data after the five-minute break. The observer samples
+[Nasdaq index options](https://www.nasdaq.com/NDX_NDXP_Factsheet) during regular hours only.
 Standard NDX and SPX series settle in the morning. Their last trading session
 precedes expiration. NDXP and SPXW are PM series. The observer removes expiring
 PM series at 16:00 ET, or 13:00 ET on short days. It ends regular sampling for

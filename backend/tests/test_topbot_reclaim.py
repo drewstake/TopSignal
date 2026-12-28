@@ -40,6 +40,28 @@ def tick(detector, book, now, offset, weight=1, *, spread=.5, gap=False):
     detector.observe(book, now, discontinuity=gap)
 
 
+def test_premarket_observations_cannot_start_setups_or_cross_the_bell(monkeypatch):
+    bell = NOW.replace(hour=14, minute=30)
+    approval = bell+timedelta(hours=5)
+    for before in (7200, 301, 1):
+        when = bell-timedelta(seconds=before)
+        publish(monkeypatch, when)
+        assert not wall.entry_open(when, reviewed_until=approval)
+        assert not wall.primary_walls(collector.owner, CONTRACT_ID, when)
+    assert wall.entry_open(bell, reviewed_until=approval)
+    when = bell+timedelta(seconds=5)
+    data = publish(monkeypatch, when)
+    assert wall.primary_walls(collector.owner, CONTRACT_ID, when)
+    data["premarket"] = True
+    assert not wall.primary_walls(collector.owner, CONTRACT_ID, when)
+    del data["premarket"]
+    for inputs, field in ((data, "qqq_at"), (data, "future_at"), (data["scopes"]["today"], "oldest")):
+        original = inputs[field]
+        inputs[field] = bell.timestamp()-.01
+        assert not wall.primary_walls(collector.owner, CONTRACT_ID, when)
+        inputs[field] = original
+
+
 def test_pending_archive_preserves_touch_and_original_clock(monkeypatch):
     old = publish(monkeypatch)
     c = qqq_collector.Collector()

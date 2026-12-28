@@ -6,7 +6,7 @@ from datetime import datetime
 import numpy as np
 from scipy.special import ndtr
 
-from .qqq_levels import EQUITY_CLOSE_LEAD, MULTIPLIER, SQRT_2PI, TRADING_TZ, YEAR, mapped, session
+from .qqq_levels import EQUITY_CLOSE_LEAD, MULTIPLIER, SQRT_2PI, TRADING_TZ, YEAR, mapped, session, wall_window
 
 
 def series(row):
@@ -213,7 +213,8 @@ class Intelligence:
         self.leaders = {}
 
     def begin(self, contract, at, scopes):
-        key = (contract, datetime.fromtimestamp(at, TRADING_TZ).date())
+        # Never compute regular-session flow or wall changes against premarket.
+        key = (contract, wall_window(at))
         if key != self.session:
             self.prior.clear()
             self.history.clear()

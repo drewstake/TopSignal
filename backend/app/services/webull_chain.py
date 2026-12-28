@@ -17,7 +17,9 @@ from .qqq_chain import STORE, book, closing_progress, save
 from .qqq_health import directory as listing, health, snapshots
 from .qqq_writer import SnapshotWriter
 from .webull_rotation import PriorityRotation
-from .qqq_levels import OSI, TRADING_TZ, Option, greek, optional, session, signed_delta, size
+from .qqq_levels import (
+    OPENING_BREAK, OSI, TRADING_TZ, Option, greek, opening_delay, optional, session, signed_delta, size,
+)
 from .webull_http import get, market_config as load_config
 from .webull_qqq import HOST, PATH
 from .webull_tape import FeedFailure, owner_hash, report
@@ -162,9 +164,15 @@ class ReceiptClock:
             raise FeedFailure("local_clock")
 
 
-def pipeline(stop, root, owner, state, cfg, folder, receipts):
+def pipeline(stop, root, owner, state, cfg, folder, receipts, *, until=None):
     """The dispatcher never waits on a different batch's HTTP response or SQLite commit."""
     scheduler = PriorityRotation()
+    # Drain at the morning break. Keep the same book, endpoint and daily
+    # benchmarks for the regular rotation and the existing closing backfill.
+    if until is None:
+        until = state.end+90
+    recorded = receipts.get("recorded", 0)
+    lost = receipts.get("archive_lost", 0)
     clock = ReceiptClock()
     local = threading.local()
     pending = {}
@@ -181,7 +189,7 @@ def pipeline(stop, root, owner, state, cfg, folder, receipts):
             return parse(raw, codes, received/1e9), received, started
 
         while True:
-            running = not stop.is_set() and time.time() < state.end+90
+            running = not stop.is_set() and time.time() < until
             now = snapshots.clock()
             if running and now >= verify_at:
                 if owner_hash(root) != owner:
@@ -237,16 +245,16 @@ def pipeline(stop, root, owner, state, cfg, folder, receipts):
                 receipts["returned"] += len(rows)
                 receipts["missing"] += len(codes)-len(rows)
                 stats = scheduler.stats()
-                stats.update(pending=writer.queue.qsize(), recorded=writer.saved, archive_lost=writer.failed,
+                stats.update(pending=writer.queue.qsize(), recorded=recorded+writer.saved, archive_lost=lost+writer.failed,
                              failures=receipts["failures"], missing=receipts["missing"], at=received/1e9)
                 health.scanner = stats
                 if receipts["batches"] % 40 == 1:
                     receipts.update(contracts=len(state.webull), **stats)
                     report(folder, dict(receipts, health=health.view(), commits=list(health.commits)),
-                           "storage_error" if writer.failed else "collecting")
-    receipts.update(recorded=writer.saved, archive_lost=writer.failed, pending=0)
+                           "storage_error" if stats["archive_lost"] else "collecting")
+    receipts.update(recorded=recorded+writer.saved, archive_lost=lost+writer.failed, pending=0)
     report(folder, dict(receipts, health=health.view(), commits=list(health.commits)),
-           "storage_error" if writer.failed else "drained")
+           "storage_error" if receipts["archive_lost"] else "drained")
 
 
 def scan(stop, path, root, *, directory=False):
@@ -260,8 +268,9 @@ def scan(stop, path, root, *, directory=False):
             now = time.time()
             today = datetime.fromtimestamp(now, TRADING_TZ).date()
             hours = session(today)
-            if not hours or now < hours[0]-(120 if directory else 0) or done == today:
-                stop.wait(5 if hours and 0 < hours[0]-now < 180 else 30)
+            delay = opening_delay(now, 30, directory=directory)
+            if not hours or delay or done == today:
+                stop.wait(delay or 30)
                 continue
             backfill = now >= hours[1]+90
             folder = None
@@ -287,7 +296,8 @@ def scan(stop, path, root, *, directory=False):
                 else:
                     if not backfill and state.front:
                         receipts["mode"] = "session"
-                        pipeline(stop, root, owner, state, cfg, folder, receipts)
+                        until = hours[0]-OPENING_BREAK if now < hours[0] else hours[1]+90
+                        pipeline(stop, root, owner, state, cfg, folder, receipts, until=until)
                         continue
                     if backfill and not state.directory:
                         stop.wait(1)
@@ -355,7 +365,10 @@ def scan(stop, path, root, *, directory=False):
                         if backfill:
                             done = day
                         else:
-                            stop.wait(600)
+                            # Recheck listings on the regular warm-up even if
+                            # the last early refresh completed just before 09:25.
+                            until_regular = hours[0]-120-time.time()
+                            stop.wait(min(600, until_regular) if until_regular > 0 else 600)
                         break
                     if not isinstance(key, str) or not key or len(key) > 2048 or key == query.get("pagination_key"):
                         raise FeedFailure("incomplete_chain")

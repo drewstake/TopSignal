@@ -11,7 +11,7 @@ import zlib
 import pytest
 
 from app.services import public_qqq, spy_study as study
-from app.services.qqq_levels import parse_chain
+from app.services.qqq_levels import parse_chain, session
 from tools import spy_wall_report as analysis
 
 NOW = datetime(2026, 12, 21, 16, 0, tzinfo=timezone.utc).timestamp()
@@ -41,6 +41,36 @@ def test_rank_and_qqq_isolation():
     raw['calls'][0]['instrument']['symbol'] = 'QQQ261221C00725000'
     with pytest.raises(ValueError):
         study.rank(raw, NOW, 731)
+
+
+def test_premarket_walls_expire_at_pause_and_repairs_stay_within_session():
+    bell = session(DAY)[0]
+    pause = bell-300
+    assert study.active_day(bell-7200) == DAY
+    assert study.active_day(bell-7201) is None
+    assert study.active_day(pause) is None and study.active_day(bell) == DAY
+    at = pause-1
+    rows = [replace(r, quoted=at) for r in study.parse_rows(chain(), at)]
+    ranked = study.rank_rows(rows, at, 731)
+    assert ranked == (733, 729, pause, 26, 26)
+    s = study.Study(OWNER)
+    s.spot = (at, 731)
+    s.wall = (at, at, 731, *ranked)
+    s.samples = ((at, at, 731, s.wall),)
+    contract = "CON.F.US.MES.H27"
+    assert s.chart(contract, at)["expires"] == pause
+    assert s.chart(contract, pause)["status"] == "closed"
+    assert s.chart(contract, bell)["status"] == "unavailable"
+    with pytest.raises(study.Rejection, match="stale_chain"):
+        study.replace_rows(rows, {}, {}, at, pause)
+    with pytest.raises(study.Rejection, match="outside_session"):
+        study.midpoint(dict(quote(), quote_time=(bell-1)*1000), bell)
+    # Within the age tolerance but before the regular provider window.
+    rows = [replace(r, quoted=bell-1 if r.side == "P" else bell) for r in rows]
+    with pytest.raises(study.Rejection, match="coverage_P"):
+        study.rank_rows(rows, bell, 731)
+    assert len(study.targets(rows, bell, 731)) == 13
+    assert study.rank_rows([replace(r, quoted=bell) for r in rows], bell, 731)[:2] == (733, 729)
 
 
 def test_expiration_and_stale_inputs():

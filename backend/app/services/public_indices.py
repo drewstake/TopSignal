@@ -7,7 +7,7 @@ import time
 from . import public_index_data as data, qqq_health
 from .collection_diagnostics import diagnostics
 from .context_options import INDEXES
-from .qqq_levels import EQUITY_CLOSE_LEAD, TRADING_TZ, session, trading
+from .qqq_levels import EQUITY_CLOSE_LEAD, TRADING_TZ, session
 
 FRONT = {"NDX": 7., "SPX": 9., "VIX": 12.}
 RESERVE = .30  # Leave two Public start intervals clear before either ETF is due.
@@ -152,10 +152,11 @@ class IndexFeed:
 
     async def poll(self, collector, pool):
         now, clock = time.time(), time.monotonic()
-        if not trading(now):
+        today = datetime.fromtimestamp(now, TRADING_TZ).date()
+        hours = session(today)
+        if not hours or not hours[0] <= now < hours[1]:
             self.publish("closed")
             return 2.
-        today = datetime.fromtimestamp(now, TRADING_TZ).date()
         if not self.rotation or self.rotation.day != today:
             self.rotation = Rotation(today)
             self.cash, self.latest = {}, {}

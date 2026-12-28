@@ -6,6 +6,8 @@ import re
 import threading
 import time
 
+from .qqq_levels import wall_window
+
 
 class Diagnostics:
     def __init__(self):
@@ -42,7 +44,9 @@ class Diagnostics:
         with self.lock:
             prior = self.published.get(route)
             self.published[route] = at
-        gap = at-prior if prior and at >= prior and at//86400 == prior//86400 else 0
+        # A scheduled pause between ETF sessions is not a provider outage.
+        window = wall_window(at)
+        gap = at-prior if window and prior and window[0] <= prior <= at else 0
         self.event(route, "published", gap_ms=round(gap*1000))
 
     def read(self):

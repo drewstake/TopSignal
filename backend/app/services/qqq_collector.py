@@ -28,7 +28,7 @@ from . import qqq_chain
 from .webull_tape import owner_hash
 from .qqq_levels import (
     Basis, CONTRACT, READABLE_MODELS, MODEL, Quote, TRADING_TZ, calculate, expirations,
-    number, session, trading,
+    number, opening_delay, session, trading, wall_window,
 )
 
 INTERVAL = 10
@@ -59,7 +59,9 @@ class CoverageUnavailable(FeedError):
 def publication_time(state, valued):
     """Check the exact timestamp going into the archive, including single-date sweeps."""
     available = time.time()
-    if not state.start <= available < state.end:
+    window = wall_window(valued)
+    if (not window or not window[0] <= available < window[1]
+            or datetime.fromtimestamp(valued, TRADING_TZ).date() != state.day):
         raise PairUnavailable("session_boundary")
     if available < valued:
         raise PairUnavailable("clock")
@@ -163,7 +165,8 @@ def build(days, chains, spot, contract, future, ratio, at, intelligence=None, *,
         results[scope] = by_dates[key]
     if not results:
         raise CoverageUnavailable("No fresh two-sided QQQ coverage")
-    return dict(model=MODEL, contract=contract, qqq=spot.price, qqq_at=spot.at,
+    premarket = at < session(datetime.fromtimestamp(at, TRADING_TZ).date())[0]
+    return dict(model=MODEL, premarket=premarket, contract=contract, qqq=spot.price, qqq_at=spot.at,
                 future=future.price, future_at=future.at, ratio=ratio, valued=at,
                 qqq_received=spot.received, future_received=future.received, recorder_at=future.published,
                 available_expirations=len(scopes["all"]), received_expirations=len(chains),
@@ -333,7 +336,10 @@ class Collector:
         if data is None:
             return dict(empty, reason=reason or "No coverage for this expiration filter")
         result = data["scopes"][scope]
-        close = session(datetime.fromtimestamp(data["valued"], TRADING_TZ).date())[1]
+        window = wall_window(data["valued"])
+        if not window:
+            return dict(empty, reason="Observation outside the QQQ collection window")
+        close = window[1]
         expires = min(data["qqq_at"]+20, data["future_at"]+20, result["oldest"]+30, close)
         if not reason and scope not in self.fresh_scopes:
             reason = "Incomplete refresh for this expiration filter"
@@ -550,9 +556,9 @@ class Collector:
             await self.record_batch(root, batch)
             if not valuation:
                 raise FeedError("Waiting for synchronized QQQ and MNQ quotes")
-            spot, contract, future, ratio, _ = valuation
+            spot, contract, future, ratio, valued = valuation
             at = time.time()
-            if self.delivery != contract or not state.start <= at < state.end:
+            if self.delivery != contract or not trading(at) or wall_window(at) != wall_window(valued):
                 raise FeedError("Full chain arrived outside the synchronized window")
             if at-min(spot.at, future.at) > 7:
                 # One fresh local pair for research only. Never vote twice
@@ -601,7 +607,7 @@ class Collector:
         # overtake one already in flight. Start close to the five-second sample.
         busy = self.wide_task is not None and not self.wide_task.done()
         job = None if busy else asyncio.create_task(client.chains(days[1:], separate_front=True))
-        count = len(days) if self.committed and self.committed["valued"] >= state.start else 0
+        count = len(days) if self.committed and wall_window(self.committed["valued"]) == wall_window(time.time()) else 0
         delay = min(4., max(0., (count-4)*SPACING))
         front = ChainBatch()
         valuation = None
@@ -737,7 +743,9 @@ class Collector:
             await asyncio.to_thread(archive, path, data)
             committed = time.time()
             self.committed = data
-            eligible = time.time()
+            # Retain real display and commit times for research. A morning
+            # observation never gets a TopBot eligibility timestamp.
+            eligible = None if data.get("premarket") else time.time()
             self.storage_warning = False
             if "today" in data["scopes"]:
                 health.last_commit = committed
@@ -812,8 +820,9 @@ class Collector:
     async def collect(self, client, status, root, path):
         failures = 0
         while True:
-            if not trading(time.time()):
-                await asyncio.sleep(5)
+            now = time.time()
+            if not trading(now):
+                await asyncio.sleep(opening_delay(now, 5) or 5)
                 continue
             start, retry = time.monotonic(), 0
             self.next_public_cycle = 0.  # Optional index polling yields for the entire sweep.

@@ -11,7 +11,7 @@ import threading
 import time
 import zlib
 
-from .qqq_levels import Option, Quote, TRADING_TZ, session
+from .qqq_levels import Option, Quote, TRADING_TZ, session, wall_window
 from .qqq_reconciliation import benchmark
 from .webull_tape import PURPOSE, capacity, quotes
 
@@ -146,11 +146,16 @@ class Book:
                     if started < self.versions.get(code, 0):
                         continue
                     self.versions[code] = started
+                prior_receipt = clocks.get(code, 0)
                 clocks[code] = at
                 if row.day == self.day:
                     self.front.add(code)
-                old = cache.get(code)
+                old = cache.get(code) if prior_receipt >= self.start else None
                 cache[code] = row
+                # Warm the directory and quote rotation without creating a
+                # regular print backlog or using an early volume baseline.
+                if at < self.start:
+                    continue
                 if source == "webull":
                     target = benchmark(row.volume, row.traded, at, self.start, self.end)
                     if target:
@@ -226,11 +231,15 @@ class Book:
 
     def merge(self, days, fallback, now, *, same_day=False, inputs=None):
         """Select whole rows. Never present a partial Webull rotation as a complete expiration."""
+        window = wall_window(now)
+        if not window:
+            return [], {}
+        start = window[0]
         with self.lock:
             directory = self.directory
             clocks = self.receipts["webull"]
             keys = self.front if same_day else self.webull
-            primary = {c: self.webull[c] for c in keys if c in self.webull and clocks.get(c, 0) <= now}
+            primary = {c: self.webull[c] for c in keys if c in self.webull and start <= clocks.get(c, 0) <= now}
         if same_day:
             directory = {code: d for code, d in directory.items() if d == self.day}
             days = [d for d in days if d == self.day]
@@ -240,7 +249,7 @@ class Book:
         result = {}
         by_day = {}
         for code, row in primary.items():
-            if (row.quoted and self.start <= row.quoted <= now and now-row.quoted <= 15
+            if (row.quoted and start <= row.quoted <= now and now-row.quoted <= 15
                     and row.oi is not None and row.gamma is not None and (row.bid or row.ask)
                     and not (row.bid and row.ask and row.bid > row.ask)):
                 by_day.setdefault(row.day, {})[code] = row

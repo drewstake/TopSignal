@@ -72,6 +72,21 @@ def test_symbol_and_exchange_boundaries_for_index_options_and_holidays():
         assert not option_window(symbol, clock("16:15"))
 
 
+@pytest.mark.parametrize("symbol", ["QQQ", "SPY"])
+def test_etf_context_opens_early_and_resets_at_the_regular_open(symbol):
+    assert not option_window("NDX", clock("07:30"))
+    assert not option_window(symbol, clock("07:29:59"))
+    assert option_window(symbol, clock("07:30")) == (DAY, clock("07:30"), clock("09:25"))
+    model = ContextOptions()
+    at = clock("09:24:59")
+    model.snapshots(symbol, chain(symbol, at, 600, 1), at)
+    early = view(model, at, spots={symbol: Quote(600, at)})[symbol]
+    assert early["status"] == "live" and early["spot"] == 600 and early["walls"]
+    assert early["expires"] == clock("09:25")
+    assert view(model, clock("09:25"))[symbol]["status"] == "closed"
+    assert view(model, clock("09:30"))[symbol]["status"] != "live"
+
+
 def test_index_parity_distinct_synchronized_pairs_required_before_mapping():
     model = ContextOptions()
     for i in (0, 1, 2):

@@ -17,7 +17,7 @@ from . import context_feed
 from .collection_diagnostics import diagnostics
 from .public_qqq import AccessError, FeedError, TransportError
 from .qqq_health import Endpoint, stock_depth
-from .qqq_levels import EQUITY_CLOSE_LEAD, SPY_OSI, TRADING_TZ, number, parse_chain, parse_option, session
+from .qqq_levels import SPY_OSI, TRADING_TZ, number, opening_delay, parse_chain, parse_option, wall_window
 from .wall_reaction import MAX_GAP, WINDOW, reaction
 from .webull_chain import get
 from .webull_http import market_config as load_config
@@ -32,10 +32,8 @@ FLOOR = 10 * 1024**3
 
 
 def active_day(now):
-    day = datetime.fromtimestamp(now, TRADING_TZ).date()
-    hours = session(day)
-    if hours and hours[0] <= now < hours[1]-EQUITY_CLOSE_LEAD:
-        return day
+    if wall_window(now, equity_close=True):
+        return datetime.fromtimestamp(now, TRADING_TZ).date()
 
 
 class Rejection(ValueError):
@@ -60,7 +58,8 @@ def midpoint(raw, received):
         raise Rejection("future_quote" if at > received else "stale_quote", age_ms=round(1000*(received-at)))
     if not 0 <= ask-bid <= .05:
         raise Rejection("crossed_book" if ask < bid else "wide_book", spread=round(ask-bid, 5))
-    if not active_day(at) or active_day(received) != active_day(at):
+    window = wall_window(received, equity_close=True)
+    if not window or at < window[0]:
         raise Rejection("outside_session")
     return at, bid, ask
 
@@ -92,10 +91,10 @@ def eligible(row, start, at):
 
 def rank_rows(rows, received, spot):
     """At one spot and expiry all series share the same positive dollar conversion."""
-    day = active_day(received)
-    if not day:
+    window = wall_window(received, equity_close=True)
+    if not window:
         raise Rejection("outside_session")
-    start = session(day)[0]
+    start, close = window
     valid = [r for r in rows if eligible(r, start, received)]
     # Public can omit Greeks on distant series. Require fresh coverage on both
     # sides near spot and never infer a zero from an absent wall.
@@ -116,12 +115,12 @@ def rank_rows(rows, received, spot):
         if not best:
             raise Rejection("no_positive_wall_"+side)
         walls.append(best.strike)
-    return (*walls, min(r.quoted for r in valid)+30, len(valid), len(rows))
+    return (*walls, min(close, min(r.quoted for r in valid)+30), len(valid), len(rows))
 
 
 def targets(rows, received, spot):
     """Request actual holes first, then nearby quotes likely to age out in flight."""
-    start = session(active_day(received))[0]
+    start = wall_window(received, equity_close=True)[0]
     wanted = [r for r in rows if abs(r.strike-spot) <= spot*.01 and
               (not eligible(r, start, received) or received-r.quoted >= 11)]
     wanted.sort(key=lambda r: (eligible(r, start, received), abs(r.strike-spot)))
@@ -147,10 +146,11 @@ def public_quotes(raw, wanted):
 
 def replace_rows(rows, wanted, updates, received, at):
     """Replace whole series only. Keep the original denominator and provider clocks."""
-    day = active_day(received)
-    if not day or not received <= at <= received+8 or active_day(at) != day:
+    window = wall_window(received, equity_close=True)
+    if not window or not received <= at <= received+8 or at >= window[1]:
         raise Rejection("stale_chain")
-    start = session(day)[0]
+    day = datetime.fromtimestamp(received, TRADING_TZ).date()
+    start = window[0]
     replacements = {}
     for code, row in updates.items():
         old = wanted.get(code)
@@ -211,8 +211,8 @@ class Study:
         self.samples = ()
 
     def chart(self, contract, now):
-        day, samples = active_day(now), self.samples
-        if not day:
+        window, samples = wall_window(now, equity_close=True), self.samples
+        if not window:
             return dict(status="closed", server_time=now)
         unavailable = dict(status="unavailable", server_time=now)
         if not samples or not self.spot:
@@ -220,9 +220,9 @@ class Study:
         received, at, mid, wall = samples[-1]
         if not wall or wall != self.wall or not wall[0] <= received <= now or not 0 <= received-at <= 2:
             return unavailable
-        start, close = session(day)
-        expires = min(wall[5], at+MAX_GAP, close-EQUITY_CLOSE_LEAD)
-        if not start <= at <= now < expires:
+        start, close = window
+        expires = min(wall[5], at+MAX_GAP, close)
+        if not start <= at <= now < expires or not start <= wall[1] <= wall[0]:
             return unavailable
         result = dict(status="live", server_time=now, contract=contract, expires=expires)
         if ".MES." in contract:
@@ -230,7 +230,7 @@ class Study:
 
         # Nasdaq receives the most recent SPY reaction, never a projected price.
         rows = [(t, provider, price, [("C", w[3]), ("P", w[4])] if w else [], "SPY")
-                for t, provider, price, w in samples]
+                for t, provider, price, w in samples if t >= start]
         events = [(reaction(rows, now, sign), sign) for sign in (1, -1)]
         hits = [(hit["seconds_before"], sign, hit) for hit, sign in events if hit]
         if not hits:
@@ -350,9 +350,10 @@ class Study:
                 if (client is not collector.public_client or token != client.token or path != client.path
                         or client.paused):
                     raise Rejection("session_changed")
-                if not ns/1e9 <= now < levels[2] or active_day(now) != day:
+                window = wall_window(now, equity_close=True)
+                if not window or not window[0] <= ns/1e9 <= now < levels[2] or active_day(now) != day:
                     raise Rejection("stale_chain")
-                if not 0 <= now-spot[0] <= 2:
+                if not 0 <= now-spot[0] <= 2 or spot[0] < window[0]:
                     raise Rejection("stale_midpoint")
                 self.wall = (now, ns/1e9, spot[1], *levels)
                 self.chain_streak = 0
@@ -395,7 +396,7 @@ class Study:
                 report(folder, self.stats, ("recording" if recent else "waiting") if today else "closed")
                 checkpoint = now+(5 if today else 60)
             if not today:
-                self.stop.wait(2)
+                self.stop.wait(opening_delay(now, 2) or 2)
                 continue
             try:
                 if day != today:
@@ -423,7 +424,7 @@ class Study:
             if not wall or not wall[0] <= received < wall[5]:
                 wall = None
             prior = self.stats.get("last_quote")
-            if prior and received-prior > 3 and active_day(prior) == today:
+            if prior and received-prior > 3 and prior >= wall_window(received, equity_close=True)[0]:
                 diagnostics.event("spy_quote", "gap_timing", gap_ms=round(1000*(received-prior)),
                                   read_ms=round(1000*elapsed), previous_commit_ms=commit_ms)
             before = time.perf_counter()

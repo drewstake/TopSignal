@@ -319,9 +319,9 @@ class Scanner:
             return False
         answer = None
         try:
-            start, end = session(day)
             now = time.time()
-            if not start <= now < min(deadline, end-EQUITY_CLOSE_LEAD):
+            window = option_window("SPY", now)
+            if not window or window[0] != day or now >= min(deadline, session(day)[1]-EQUITY_CLOSE_LEAD):
                 return False
             listed = {c for _, call, put in self.rotation.inventory.get(("SPY", day, day), ())
                       for c in (call, put)}

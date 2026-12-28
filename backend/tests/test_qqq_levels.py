@@ -12,7 +12,8 @@ from cryptography.fernet import Fernet
 from app.services import public_qqq as api, qqq_collector as feed
 from app.services.nasdaq_gex_import import timestamp
 from app.services.qqq_levels import (
-    Basis, Option, Quote, calculate, expirations, mapped, parse_chain, session, spot_quote, trading,
+    Basis, Option, Quote, calculate, expirations, mapped, opening_delay, parse_chain, session, spot_quote,
+    trading, wall_window,
 )
 
 DAY = date(2026, 12, 16)
@@ -215,6 +216,26 @@ def test_selection_holiday_half_day_and_dst():
         assert not trading(timestamp(clock))
     assert trading(timestamp("2026-12-16T21:14:59Z"))
     assert trading(timestamp("2027-06-08T13:30:00Z"))
+
+
+@pytest.mark.parametrize("early,regular", [
+    ("2026-12-24T12:30:00Z", "2026-12-24T14:30:00Z"),
+    ("2027-06-08T11:30:00Z", "2027-06-08T13:30:00Z"),
+])
+def test_etf_early_quotes_and_idle_poll_boundaries(early, regular):
+    first, bell = timestamp(early), timestamp(regular)
+    pause = bell-300
+    assert not trading(first-.01)
+    assert wall_window(first) == wall_window(pause-.01) == (first, pause)
+    assert not trading(pause) and not trading(bell-.01)
+    assert wall_window(bell)[0] == bell
+    for start in (first, bell):
+        assert opening_delay(start-2.25, 30) == 2.25
+        assert opening_delay(start-120, 30, directory=True) == 0
+        assert opening_delay(start-120, 30) == 30
+        assert opening_delay(start, 30) == 0
+    assert not trading(timestamp("2026-12-25T12:30:00Z"))
+    assert not trading(timestamp("2026-12-26T12:30:00Z"))
 
 
 def test_synchronized_midpoints_smoothing_and_rollover():

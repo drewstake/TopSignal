@@ -9,7 +9,7 @@ import threading
 import time
 
 from .collection_diagnostics import diagnostics, outcome
-from .qqq_levels import trading
+from .qqq_levels import trading, wall_window
 
 _release = re.match(r"ship-([a-f0-9]{12})-", Path(__file__).resolve().parents[3].name)
 RELEASE = _release[1] if _release else None
@@ -50,7 +50,8 @@ def row_health(state, chains, data, primary):
     at = data["valued"]
     rows, counts = chains[state.day]
     coverage = data["scopes"]["today"]["coverage"]
-    ages = [at-r.quoted for r in rows if r.quoted is not None and state.start <= r.quoted <= at
+    start = wall_window(at)[0]
+    ages = [at-r.quoted for r in rows if r.quoted is not None and start <= r.quoted <= at
             and at-r.quoted <= 15 and r.oi is not None and r.gamma is not None]
     median_age, p95_age = distribution(ages)
     used = coverage["used_C"]+coverage["used_P"]

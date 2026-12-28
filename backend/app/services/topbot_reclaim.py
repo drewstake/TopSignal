@@ -136,13 +136,15 @@ def primary_walls(owner_hash, contract, now, setup=None):
 
 def _walls(data, contract, now):
     at = now.timestamp()
-    if not data or data["contract"] != contract or not data["has_today"] or "today" not in data["scopes"]:
+    hours = equity_window(now)
+    if (not hours or not hours[0] <= at < hours[1] or not data or data.get("premarket")
+            or data["contract"] != contract or not data["has_today"] or "today" not in data["scopes"]):
         return None
     scope = data["scopes"]["today"]
     if (scope["expirations"] != [now.astimezone(TRADING_TZ).date().isoformat()]
             or not data["valued"] <= data["available"] <= at
-            or not all(at - 20 < data[k] <= data["valued"] for k in ("qqq_at", "future_at"))
-            or not at - 30 < scope["oldest"] <= data["valued"]):
+            or not all(hours[0] <= data[k] <= data["valued"] and at - 20 < data[k] for k in ("qqq_at", "future_at"))
+            or not hours[0] <= scope["oldest"] <= data["valued"] or not at - 30 < scope["oldest"]):
         return None
     walls = {(w["side"], w["strike"]): w["price"] for w in scope["walls"] if w["rank"] == 1}
     if len(walls) != 2 or {key[0] for key in walls} != {"C", "P"}:

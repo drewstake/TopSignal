@@ -13,7 +13,7 @@ from statistics import median
 
 from .qqq_levels import (
     CONTRACT, EQUITY_CLOSE_LEAD, MULTIPLIER, TRADING_TZ, Option, Quote, flip_level,
-    number, optional, session, size,
+    number, optional, session, size, wall_window,
 )
 from .wall_reaction import reaction
 
@@ -53,6 +53,8 @@ def option_window(symbol, now):
             return day, start, hours[0]-300
         if hours and datetime.fromtimestamp(hours[1], TRADING_TZ).hour == 16:
             hours = hours[0], hours[1]+45*60
+    elif symbol in ("SPY", "QQQ"):
+        hours = wall_window(now)
     else:
         hours = session(day)
     if hours and hours[0] <= now < hours[1]:
@@ -576,7 +578,8 @@ class ContextOptions:
                 continue
             day, opened, closed = window
             spot = newest = source = basis = basis_expires = basis_at = None
-            if symbol != "VIX" and session(day)[0] <= now < session(day)[1]-EQUITY_CLOSE_LEAD:
+            cash_open = opened if symbol in ("SPY", "QQQ") else session(day)[0]
+            if symbol != "VIX" and cash_open <= now < session(day)[1]-EQUITY_CLOSE_LEAD:
                 direct = spots.get(symbol)
                 if _fresh(direct, now) and direct.at >= opened:
                     spot, newest, source = direct, direct.at, "cash"

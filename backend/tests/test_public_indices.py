@@ -154,6 +154,9 @@ def test_index_rechecks_capacity_on_worker_handoff(setup, monkeypatch):
 
 def test_closed_wrong_owner_unavailable_cooldown_and_replaced_session_never_publish(setup, monkeypatch):
     collector, client, feed = setup
+    monkeypatch.setattr(indices.time, "time", lambda: session(DAY)[0]-3600)
+    asyncio.run(feed.poll(collector, None))
+    assert feed.status["state"] == "closed" and feed.meter.total == 0
     monkeypatch.setattr(indices.time, "time", lambda: session(DAY)[1])
     asyncio.run(feed.poll(collector, None))
     assert feed.status["state"] == "closed"

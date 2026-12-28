@@ -20,6 +20,8 @@ YEAR = 365.25 * 86400
 MULTIPLIER = 100
 # QQQ options close 15 minutes after the equity benchmark, including early closes.
 EQUITY_CLOSE_LEAD = 15 * 60
+PREMARKET_LEAD = 2 * 3600
+OPENING_BREAK = 5 * 60
 CONTRACT = re.compile(r"CON\.F\.US\.[EM]?NQ\.([HMUZ]\d{2})")
 OSI = re.compile(r"QQQ(\d{6})([CP])(\d{8})")
 SPY_OSI = re.compile(r"SPY(\d{6})([CP])(\d{8})")
@@ -39,9 +41,34 @@ def session(day: date):
             datetime.combine(day, time(13 if early else 16, 15), TRADING_TZ).timestamp())
 
 
-def trading(at):
+def wall_window(at, *, equity_close=False):
+    """Active ETF data interval. Keep session() anchored to the regular open."""
     hours = session(datetime.fromtimestamp(at, TRADING_TZ).date())
-    return hours is not None and hours[0] <= at < hours[1]
+    if not hours:
+        return None
+    start, end = hours
+    if start-PREMARKET_LEAD <= at < start-OPENING_BREAK:
+        return start-PREMARKET_LEAD, start-OPENING_BREAK
+    if equity_close:
+        end -= EQUITY_CLOSE_LEAD
+    if start <= at < end:
+        return start, end
+
+
+def trading(at):
+    """QQQ options collection, including the separate morning session."""
+    return wall_window(at) is not None
+
+
+def opening_delay(at, maximum, *, directory=False):
+    """Bound an idle poll by the next ETF start. Only listings may run two minutes early."""
+    hours = session(datetime.fromtimestamp(at, TRADING_TZ).date())
+    if not hours:
+        return maximum
+    start = hours[0]
+    if at < start-OPENING_BREAK:
+        start -= PREMARKET_LEAD
+    return min(maximum, max(0., start-(120 if directory else 0)-at))
 
 
 def expirations(dates, at):
@@ -85,11 +112,12 @@ class Basis:
         self.pairs = deque(maxlen=11)
 
     def update(self, contract, spot, future, now):
-        if not CONTRACT.fullmatch(contract) or not all(
-            0 <= now-q.at <= 7 and trading(q.at) for q in (spot, future)
+        window = wall_window(now)
+        if not window or not CONTRACT.fullmatch(contract) or not all(
+            window[0] <= q.at and 0 <= now-q.at <= 7 for q in (spot, future)
         ) or abs(spot.at-future.at) > 1.5:
             raise ValueError("Unsynchronized pair")
-        key = (contract, datetime.fromtimestamp(now, TRADING_TZ).date())
+        key = (contract, window[0])
         raw = number(future.price, 1e7) / number(spot.price, 1e4)
         if not 20 < raw < 80:
             raise ValueError("Implausible scale")
@@ -275,9 +303,9 @@ def calculate(chains, days, spot, ratio, at, intelligence=None):
     groups = defaultdict(lambda: {"exposure": 0., "oi": 0, "all_oi": 0, "days": set(), "quoted": at})
     coverage, valid = Counter(), []
     incomplete_near_spot = False
-    opened = session(datetime.fromtimestamp(at, TRADING_TZ).date())
-    if not opened or not opened[0] <= at < opened[1]:
-        raise ValueError("Outside regular options trading")
+    opened = wall_window(at)
+    if not opened:
+        raise ValueError("Outside options trading")
     for day in days:
         if not session(day) or session(day)[1] <= at:
             raise ValueError("Expired chain")
