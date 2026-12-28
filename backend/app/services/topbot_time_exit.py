@@ -98,15 +98,20 @@ def _protected_wall_cutoff(plan, snapshot, prepared):
     if (plan.get("hold_seconds") or runner.get("exit_mode") != "fixed"
             or runner.get("cutoff_policy") != "equity_close"
             or (rules.get("exit") or {}).get("cutoff_policy") != "equity_close"
-            or not reclaim.selected(rules.get("entry")) or not reclaim.entry_open(prepared)):
+            or not reclaim.selected(rules.get("entry"))):
         return None
     try:
         saved = datetime.fromisoformat(plan["session_cutoff"])
-        if saved.tzinfo is None or plan["session_cutoff"] != snapshot.get("session_cutoff"):
+        reviewed = datetime.fromisoformat(plan["reviewed_entry_cutoff"])
+        if (saved.tzinfo is None or reviewed.tzinfo is None or reviewed > saved
+                or plan["session_cutoff"] != snapshot.get("session_cutoff")
+                or plan["reviewed_entry_cutoff"] != snapshot.get("reviewed_entry_cutoff")
+                or not reclaim.entry_open(prepared, reviewed_until=reviewed)):
             return None
     except (KeyError, ValueError, TypeError):
         return None
-    return min(saved, reclaim.position_cutoff(prepared))
+    safety_close = min(saved, reclaim.position_cutoff(prepared))
+    return min(reviewed, safety_close), safety_close
 
 
 def _verified_bracket(runner):
@@ -202,8 +207,9 @@ def process_time_exit(db, *, entry_id, client, worker_lease_token, now=None, clo
         prepared = service._as_utc(datetime.fromisoformat(plan["prepared_at"]))
         opens, closes = runner_window(prepared, symbol=entry.contract_id, trading_hours=trading_hours)
         cutoff = prepared if prepared < opens else closes
-        protected_cutoff = _protected_wall_cutoff(plan, snapshot, prepared)
-        if protected_cutoff is not None:
+        reviewed_window = _protected_wall_cutoff(plan, snapshot, prepared)
+        if reviewed_window is not None:
+            cutoff, protected_cutoff = reviewed_window
             # A restart must honor the saved position window only after a
             # verified fill and both owned children. Never defer reconciliation.
             if _verified_bracket(plan["runner"]):

@@ -34,19 +34,24 @@ def runner_window(now: datetime, *, symbol: str = "MNQ", trading_hours=None) -> 
     return opens, min(closes, flat_deadline(now, symbol=symbol) - CLOSE_BUFFER)
 
 
-def runner_entry_boundary_reason(now: datetime, *, symbol: str = "MNQ", trading_hours=None) -> str | None:
+def runner_entry_boundary_reason(now: datetime, *, symbol: str = "MNQ", trading_hours=None,
+                                 reviewed_until: datetime | None = None) -> str | None:
     now = as_utc(now)
+    if reviewed_until is not None:
+        from .topbot_reclaim import entry_open
+        return None if entry_open(now, reviewed_until=reviewed_until) else "outside_session"
     opens, closes = runner_window(now, symbol=symbol, trading_hours=trading_hours)
     if not opens <= now < closes:
         return "outside_session"
     return None
 
 
-def runner_entry_pause_reason(now: datetime, *, symbol: str = "MNQ", trading_hours=None) -> str | None:
+def runner_entry_pause_reason(now: datetime, *, symbol: str = "MNQ", trading_hours=None,
+                              reviewed_until: datetime | None = None) -> str | None:
     """Skip signal generation during scheduled downtime, before entry risk checks."""
     if not futures_session_is_open(now, symbol=symbol):
         return "exchange_session_closed"
-    return runner_entry_boundary_reason(now, symbol=symbol, trading_hours=trading_hours)
+    return runner_entry_boundary_reason(now, symbol=symbol, trading_hours=trading_hours, reviewed_until=reviewed_until)
 
 
 def entry_boundary_reason(now: datetime, *, decision_at: datetime | None = None,

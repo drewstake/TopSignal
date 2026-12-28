@@ -76,6 +76,8 @@ def exit_settings(db, owner, account, items, now=None):
     from .topbot_strategy import exit_mode, selected
     from .topbot_runner import runner_plan
     from .topbot_session import RUNNER_CLOSE, runner_open_time
+    from .trading_day import TRADING_TZ
+    from .practice_session import reviewed_until
     now = now or datetime.now(timezone.utc)
     config = monitored_topbot(db, user_id=owner, account_id=account)
     future = None
@@ -85,9 +87,12 @@ def exit_settings(db, owner, account, items, now=None):
         order = runner_plan(now, exit_mode=mode, params=params, config=config)
         plan = order["runner"]
         opens = runner_open_time((config.trading_start_time, config.trading_end_time))
+        end = reviewed_until(config)
+        closes = end.astimezone(TRADING_TZ).time() if end else RUNNER_CLOSE
         future = {"exit_mode": mode, "take_profit_points": plan["take_profit_points"],
+                  "reviewed_entry_cutoff": end.isoformat() if end else None,
                   "protected_position_cutoff": order.get("session_cutoff"),
-                  "trading_start_time": opens.isoformat(timespec="minutes"), "trading_end_time": RUNNER_CLOSE.isoformat(timespec="minutes"),
+                  "trading_start_time": opens.isoformat(timespec="minutes"), "trading_end_time": closes.isoformat(timespec="minutes"),
                   "initial_stop_points": plan["initial_stop_points"],
                   "trail_activation_points": plan["activation_points"] if mode == "trailing" else None,
                   "trail_points": plan["trail_points"] if mode == "trailing" else None,

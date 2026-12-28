@@ -74,9 +74,11 @@ def acquire_and_evaluate_strategy(
             feed.ensure(user_id, config.contract_id, client, strategy_params["imbalance_threshold"])
             from . import topbot_reclaim, topbot_strategy
             if topbot_reclaim.selected(strategy_params):
+                from .practice_session import reviewed_until
                 quote = topbot_reclaim.snapshot(user_id, config.account_id, config.contract_id, original=True)
                 return [], topbot_strategy.evaluate([], strategy_params=strategy_params, owner=user_id,
-                    contract_id=config.contract_id, trading_hours=trading_hours, observation=quote)
+                    contract_id=config.contract_id, trading_hours=trading_hours, observation=quote,
+                    reviewed_until=reviewed_until(config))
         return [], service.evaluate_topbot_adaptive([], strategy_params=strategy_params,
                                                    owner=user_id, contract_id=config.contract_id, trading_hours=trading_hours)
 

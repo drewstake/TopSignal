@@ -175,7 +175,8 @@ def entry_recheck_failures(depth, episode_at, action, params, *, confirm_entry_s
     return failures
 
 
-def evaluate(candles, *, strategy_params=None, owner=None, contract_id=None, observation=None, now=None, trading_hours=None):
+def evaluate(candles, *, strategy_params=None, owner=None, contract_id=None, observation=None, now=None,
+             trading_hours=None, reviewed_until=None):
     from .bot_service import SignalResult
     from .topbot_depth import feed
     now = now or datetime.now(timezone.utc)
@@ -189,7 +190,8 @@ def evaluate(candles, *, strategy_params=None, owner=None, contract_id=None, obs
     if not CONFIGURED or not selected(params):
         return SignalResult("HOLD", MESSAGE, None, None, payload)
     from .topbot_session import runner_entry_pause_reason
-    pause_reason = runner_entry_pause_reason(now, symbol=contract_id or "MNQ", trading_hours=trading_hours)
+    pause_reason = runner_entry_pause_reason(now, symbol=contract_id or "MNQ", trading_hours=trading_hours,
+                                             reviewed_until=reviewed_until if reclaim.selected(params) else None)
     if pause_reason:
         payload["hold_reason"] = pause_reason
         return SignalResult("HOLD", "Trading session paused; waiting for the next session to open.",

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { botsApi } from "../../lib/api";
 import type { BotActivity, BotConfig } from "../../lib/types";
-import { PracticeReview } from "./PracticeReview";
+import { lastWallEntry, PracticeReview } from "./PracticeReview";
 import { boundedBotRequest } from "./botPageRequests";
 import { usePageVisibility } from "./usePageVisibility";
 import { TopBotAuditTrail } from "./TopBotAuditTrail";
@@ -19,6 +19,7 @@ type RunnerTrade = {
 };
 export type FutureExitSettings = { exit_mode: "fixed" | "trailing"; take_profit_points: number | null; initial_stop_points: number;
   trading_start_time?: string; trading_end_time?: string; protected_position_cutoff?: string | null;
+  reviewed_entry_cutoff?: string | null;
   trail_activation_points: number | null; trail_points: number | null; persistent: boolean; fixed_bracket_session: string | null;
   bot_enabled: boolean; source: string };
 export type OpenTradeProtection = { entry_id: number; side?: string; exit_mode?: string; take_profit_points?: number | null;
@@ -118,7 +119,7 @@ export function BotRunControl({ accountId, configId, review, stopId, startBlock,
       title={controlNote ?? undefined}
       aria-description={controlNote ?? undefined}
       onClick={() => void act()}>{busy ? "Updating…" : stopId != null ? "Stop new entries" : "Start practice bot"}</button>}
-    {reviewing && <PracticeReview key={`${accountId}:${configId}:${review.version}:${review.expires_at}`}
+    {reviewing && <PracticeReview key={`${accountId}:${configId}:${review.version}:${review.expires_at}:${review.extended_expires_at}`}
       accountId={accountId} configId={configId} review={review} busy={busy} blocked={startBlock !== null}
       onChange={changeReview} />}
     {controlNote && disabled && !busy && <small>{controlNote}</small>}
@@ -176,7 +177,10 @@ export function TopBotStrategyPanel({ accountId, bot, demoMode, versionLabels }:
       : <>Daily profit target +${dailyLimit} · Daily loss stop −${bot?.max_daily_loss ?? dailyLimit}</>}
       {" "}Either threshold closes the TopBot position and pauses entries until the next trading session. Includes unrealized P&amp;L. Resets at 18:00 New York.</p>
     {fixed && <p className="topbot-muted">{persistentFixed ? "Fixed exits stay selected across sessions and restarts. Open trades keep their saved exit settings." : "Applies to new entries. Trailing exits resume for new entries next session; open trades keep their saved exit settings."}</p>}
-    <p className="topbot-muted">{future?.trading_start_time && future.trading_end_time &&
+    <p className="topbot-muted">{reclaim && future?.reviewed_entry_cutoff
+      ? `Last approved entry today at ${lastWallEntry(future.reviewed_entry_cutoff)}. `
+      : reclaim && future && !future.bot_enabled ? "Check today’s entry window when you review the Practice account. "
+      : future?.trading_start_time && future.trading_end_time &&
       `TopBot trades from ${future.trading_start_time} to ${future.trading_end_time} New York time. `}
       {reclaim ? <>New entries stop 126 seconds before the cutoff. {positionCutoff
         ? `For new trades with a verified stop and target, TopBot schedules a close at ${positionCutoff}.`

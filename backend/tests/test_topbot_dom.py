@@ -370,16 +370,19 @@ def test_runner_closes_owned_position_at_saved_session_cutoff(db_session, dom_en
     assert not client.positions and not client.open_orders
 
 
-@pytest.mark.parametrize("case", ["protected", "missing_target", "missing_stop", "late", "legacy", "risk"])
+@pytest.mark.parametrize("case", ["protected", "missing_target", "missing_stop", "late", "legacy", "risk",
+                                  "afternoon", "afternoon_missing_stop", "mismatch"])
 def test_reviewed_wall_position_deadline_requires_verified_protection(db_session, dom_entry, monkeypatch, case):
     from app.services import practice_session, topbot_profit_guard, topbot_reclaim, topbot_study
     result, client, token = dom_entry
     config, entry = result.config, result.order_attempt
-    prepared = datetime(2026, 12, 28, 18, tzinfo=timezone.utc)
+    afternoon = case.startswith("afternoon") or case == "mismatch"
+    prepared = datetime(2026, 12, 28, 20 if afternoon else 18, tzinfo=timezone.utc)
     end = prepared.replace(hour=19, minute=30)
     close = prepared.replace(hour=21)
     monkeypatch.setattr("app.services.topbot_session.runner_window", runner_window)
-    monkeypatch.setattr(practice_session, "active_name", lambda *a: "reviewed" if case != "legacy" else None)
+    expiry = close if afternoon else end
+    monkeypatch.setattr(practice_session, "reviewed_until", lambda config: expiry if case != "legacy" else None)
     monkeypatch.setattr(topbot_profit_guard, "poll", lambda *a, **kw: {"trigger": None})
     config.strategy_params = strategy.normalize_params({"revision": topbot_reclaim.REVISION,
                                                         "initial_stop_points": 50, "take_profit_points": 70})
@@ -387,7 +390,10 @@ def test_reviewed_wall_position_deadline_requires_verified_protection(db_session
     plan = runner_plan(prepared, exit_mode="fixed", params=config.strategy_params, config=config)
     snapshot = topbot_study.entry_snapshot(config, account=entry.account_id, contract=entry.contract_id,
                                            side=entry.side, quantity=1, plan=plan, now=prepared)
-    assert datetime.fromisoformat(plan["deadline"]) == end
+    assert datetime.fromisoformat(plan["deadline"]) == expiry
+    assert snapshot["risk_limits"]["trading_end_time"] == ("16:00" if afternoon else "14:30")
+    if case == "mismatch":
+        snapshot["reviewed_entry_cutoff"] = end.isoformat()
     assert datetime.fromisoformat(snapshot["session_cutoff"]) == (end if case == "legacy" else close)
     entry.raw_request = {**entry.raw_request, "timeExit": plan, "strategySnapshot": snapshot}
     entry.created_at = prepared
@@ -399,8 +405,8 @@ def test_reviewed_wall_position_deadline_requires_verified_protection(db_session
         dict(child, order_id="stop", order_type=4, raw_payload={"stopPrice": 19950}),
         dict(child, order_id="target", order_type=1, raw_payload={"limitPrice": 20070}),
     ]
-    if case in ("missing_stop", "missing_target"):
-        client.open_orders.pop(0 if case == "missing_stop" else 1)
+    if "missing_" in case:
+        client.open_orders.pop(0 if case.endswith("missing_stop") else 1)
     db_session.commit()
 
     def check(at):
@@ -410,19 +416,19 @@ def test_reviewed_wall_position_deadline_requires_verified_protection(db_session
 
     if case != "late":
         saved = check(prepared + timedelta(seconds=2))
-        if case in ("missing_stop", "missing_target"):
+        if "missing_" in case or case == "mismatch":
             assert client.close_position_calls and not client.positions
-            assert datetime.fromisoformat(saved["deadline"]) == end
+            assert datetime.fromisoformat(saved["deadline"]) == (end if case == "mismatch" else expiry)
             return
         assert not client.close_position_calls
         assert datetime.fromisoformat(saved["deadline"]) == (end if case == "legacy" else close)
     # Simulate an expired review, disarm and a fresh ORM read. Entry settings
     # must never be re-applied to an existing protected trade.
-    monkeypatch.setattr(practice_session, "active_name", lambda *a: None)
+    monkeypatch.setattr(practice_session, "reviewed_until", lambda config: None)
     config.enabled = False
     db_session.commit()
-    saved = check(end)
-    if case in ("protected", "risk"):
+    saved = check(prepared + timedelta(minutes=1) if afternoon else end)
+    if case in ("protected", "risk", "afternoon"):
         assert not client.close_position_calls and len(client.open_orders) == 2
         assert saved["runner"]["confirmed_stop"] == 19950
         assert saved["runner"]["confirmed_target"] == 20070

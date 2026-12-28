@@ -38,7 +38,7 @@ EXPERIMENT_ID = "dom-rr-"+sha256(canonical({"protocol": PROTOCOL, "model_code": 
 
 
 def entry_snapshot(config, *, account, contract, side, quantity, plan, now=None):
-    from .trading_day import trading_day_key
+    from .trading_day import TRADING_TZ, trading_day_key
     from .topbot_profit_guard import TARGET
     now = now or datetime.now(timezone.utc)
     rules = {"entry": deepcopy(config.strategy_params), "exit": {k: plan["runner"].get(k) for k in
@@ -50,6 +50,9 @@ def entry_snapshot(config, *, account, contract, side, quantity, plan, now=None)
               ("max_daily_loss", "max_contracts", "max_trades_per_day", "max_open_position", "cooldown_seconds",
                "trading_start_time", "trading_end_time", "max_data_staleness_seconds")}
     limits["allowed_contracts"] = deepcopy(getattr(config, "allowed_contracts", None))
+    if "reviewed_entry_cutoff" in plan:
+        end = utc(plan["reviewed_entry_cutoff"]).astimezone(TRADING_TZ)
+        limits["trading_end_time"] = end.strftime("%H:%M")
     limits.update(daily_profit_target=config.strategy_params.get("daily_pnl_limit", TARGET),
                   daily_entry_limit_enabled=config.strategy_params.get("daily_entry_limit_enabled", True))
     parameters = {"rules": rules, "limits": limits, "quantity": float(quantity), "contract": contract}
@@ -62,6 +65,7 @@ def entry_snapshot(config, *, account, contract, side, quantity, plan, now=None)
         "execution_mode": config.execution_mode, "contract_id": contract, "side": side, "quantity": float(quantity),
         "initial_risk_points": 25, "initial_risk_usd": 25*2*float(quantity), "risk_limits": limits,
         "session": trading_day_key(now), "session_cutoff": cutoff,
+        "reviewed_entry_cutoff": plan.get("reviewed_entry_cutoff"),
         "research_cutoff": min(utc(cutoff), now+timedelta(minutes=120)).isoformat(),
         "study_protocol": deepcopy(PROTOCOL), "study_model_code": MODEL_CODE}
 

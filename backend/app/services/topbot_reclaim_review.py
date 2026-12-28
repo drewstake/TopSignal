@@ -53,6 +53,7 @@ class Review:
         self.previous = self.setup = None
         self.coverage = None
         self.in_window = False
+        self.reviewed_until = None
         self.last_pulse = 0
         self.event("monitor", now.timestamp(), contract=self.contract, run_id=run.id)
 
@@ -90,7 +91,7 @@ class Review:
         if recovered:
             from .topbot_reclaim import session_cutoff
             now = datetime.fromtimestamp(at, timezone.utc)
-            cutoff = session_cutoff(now).timestamp()
+            cutoff = session_cutoff(now, reviewed_until=self.reviewed_until).timestamp()
             details.update(recovered=True, session_cutoff=cutoff)
             self.paths[identity(self.run_id, setup)] = dict(model="mnq-sampled-v2", start=at, direction=setup["direction"],
                 stop=self.params["initial_stop_points"], target=self.params["take_profit_points"],

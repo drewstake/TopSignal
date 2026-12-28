@@ -1569,6 +1569,7 @@ export interface DailyStopAccount {
 export interface BotActivity {
   practice_review?: {
     version: string; provider_name: string; approved: boolean; expires_at: string | null;
+    extended_expires_at?: string | null;
   } | null;
   submission_warning?: string | null;
   profit_guard?: {

@@ -54,3 +54,16 @@ def test_wall_position_window_does_not_extend_entries_or_short_sessions(day, ent
     assert position_cutoff(local("10:00")) == local(position_end)
     assert not entry_open(local(entry_end))
     assert not entry_open(local("15:00"))
+
+
+@pytest.mark.parametrize("day,end", [("2026-12-28", "16:00"), ("2026-07-07", "16:00"), ("2026-12-24", "13:00")])
+def test_reviewed_deadline_reserves_the_full_entry_buffer(day, end):
+    from app.services.topbot_reclaim import entry_open
+    from app.services.topbot_session import runner_entry_pause_reason
+    close = datetime.fromisoformat(f"{day}T{end}").replace(tzinfo=ET)
+    last = close - timedelta(seconds=126)
+    requested = close.replace(hour=16)
+    for at, allowed in ((last, True), (last + timedelta(microseconds=1), False),
+                        (close.replace(hour=9, minute=29), False), (close, False)):
+        assert entry_open(at, reviewed_until=requested) is allowed
+        assert (runner_entry_pause_reason(at, reviewed_until=requested) is None) is allowed

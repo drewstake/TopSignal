@@ -4,7 +4,7 @@ The protected host pin identifies a candidate, never a grant. No restart recover
 manual tests or other strategies can consume this short-lived review.
 """
 from dataclasses import dataclass
-from datetime import datetime, time, timezone
+from datetime import datetime, time, timedelta, timezone
 from hashlib import sha256
 import json
 import os
@@ -19,6 +19,7 @@ from ..auth import get_authenticated_user
 from ..models import Account, BotConfig, BotOrderAttempt, BotRun
 from . import practice_accounts as practice
 from . import topbot_audit, topbot_reclaim
+from .topbot_session import RUNNER_CLOSE
 from .trading_day import TRADING_TZ
 
 
@@ -75,6 +76,15 @@ def active_name(owner, account_id, config_id):
         return None
 
 
+def reviewed_until(config):
+    """A session-specific limit for the one reviewed runner, never a saved preference."""
+    with _lock:
+        if (_review and practice.review_config(config)
+                and active_name(str(config.user_id), config.account_id, config.id)):
+            return _review.expires_at
+        return None
+
+
 def _candidate(db, config, *, lock=False):
     from .bot_service import _looks_like_live_funded_account
     user = get_authenticated_user()
@@ -92,13 +102,20 @@ def _candidate(db, config, *, lock=False):
     return scope if scope.pinned() else None
 
 
-def _cutoff(config, now):
+def _cutoffs(config, now):
+    """Offer the regular preset first. Only an explicit review can select today's later close."""
     try:
         end = time.fromisoformat(config.trading_end_time)
     except (TypeError, ValueError):
-        return now
+        return ()
     local_end = datetime.combine(now.astimezone(TRADING_TZ).date(), end, TRADING_TZ)
-    return min(topbot_reclaim.session_cutoff(now), local_end.astimezone(timezone.utc))
+    regular = min(topbot_reclaim.session_cutoff(now), local_end.astimezone(timezone.utc))
+    options = [regular]
+    if end == RUNNER_CLOSE:
+        close = topbot_reclaim.position_cutoff(now)
+        if close > regular:
+            options.append(close)
+    return tuple(t for t in options if now + timedelta(seconds=topbot_reclaim.LAST_ENTRY_BUFFER) <= t)
 
 
 def status(db, config):
@@ -108,10 +125,11 @@ def status(db, config):
         return None
     with _lock:
         now = _now()
-        end = _cutoff(config, now)
         active = active_name(scope.owner, scope.account_id, scope.config_id) == scope.name
+        options = (_review.expires_at,) if active else _cutoffs(config, now)
         return dict(version=_version, provider_name=scope.name, approved=active,
-                    expires_at=_review.expires_at if active else end if now < end else None)
+                    expires_at=options[0] if options else None,
+                    extended_expires_at=options[1] if len(options) > 1 else None)
 
 
 def _stopped(db, owner, account_id, config_id, *, lock=False):
@@ -140,8 +158,7 @@ def change(db, owner, account_id, payload, client_factory):
     approve = payload.action == "approve"
     if approve:
         now = _now()
-        if (active_name(owner, account_id, config.id) or _cutoff(config, now) != payload.expires_at
-                or now >= payload.expires_at):
+        if active_name(owner, account_id, config.id) or payload.expires_at not in _cutoffs(config, now):
             raise ValueError(practice.DENIED)
         # Factory releases the DB transaction before the single read-only observation.
         client = client_factory(db, user_id=owner)
@@ -161,9 +178,9 @@ def change(db, owner, account_id, payload, client_factory):
         if payload.version != _version or bool(current) == approve:
             raise ValueError(practice.DENIED)
         if approve:
-            end = _cutoff(config, now)
+            end = payload.expires_at.astimezone(timezone.utc)
             row = practice.check_observation(account_id, scope.name, accounts, started)
-            if row.get("is_visible") is not True or end != payload.expires_at or now >= end:
+            if row.get("is_visible") is not True or end not in _cutoffs(config, now):
                 raise ValueError(practice.DENIED)
             review = Review(scope, now, end, monotonic() + (end - now).total_seconds())
             topbot_audit.record(owner, account_id, "practice_review_confirmed", config_id=config.id,

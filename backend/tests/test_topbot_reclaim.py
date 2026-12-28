@@ -189,14 +189,15 @@ def test_only_active_unchanged_wall_survives_opposite_refresh(monkeypatch, side,
     assert detector.signal is None
 
 
-def approach(monkeypatch, run, now=NOW, direction=1, weight=1, *, filled=()):
+def approach(monkeypatch, run, now=NOW, direction=1, weight=1, *, filled=(), reviewed_until=None):
     publish(monkeypatch, now)
     book = WorkerDepthState(CONTRACT_ID)
     stream = {"state": book}
     monkeypatch.setitem(feed.streams, (str(USER_A), CONTRACT_ID), stream)
     config = SimpleNamespace(contract_id=CONTRACT_ID)
     wakes = []
-    wall.release(wall.checkpoint(run, config, lambda: wakes.append(1), now, dict(filled)))
+    wall.release(wall.checkpoint(run, config, lambda: wakes.append(1), now, dict(filled),
+                                 reviewed_until=reviewed_until))
     detector = stream["reclaims"][9001]
     for i, offset in enumerate([6, 4, 0, 2]):
         at = now + timedelta(seconds=i*.3)
@@ -208,6 +209,25 @@ def approach(monkeypatch, run, now=NOW, direction=1, weight=1, *, filled=()):
 
 def fake_run(**kwargs):
     return SimpleNamespace(user_id=USER_A, account_id=9001, bot_config_id=40, id=1, raw_state=kwargs)
+
+
+def test_afternoon_signal_requires_review_at_detection_evaluation_and_recheck(monkeypatch):
+    close = NOW.replace(hour=21)
+    last = close - timedelta(seconds=126)
+    now = last - timedelta(seconds=1)
+    run = fake_run()
+    config = SimpleNamespace(contract_id=CONTRACT_ID)
+    assert not approach(monkeypatch, run, now)[2]
+    _, detector, wakes = approach(monkeypatch, run, now, reviewed_until=close)
+    assert wakes == [1]
+    wall.release(wall.checkpoint(run, config, lambda: None, last, {}, reviewed_until=close))
+    quote = wall.snapshot(USER_A, 9001, CONTRACT_ID, now=last)
+    assert quote["ready"]
+    assert strategy.evaluate([], strategy_params=PARAMS, observation=quote, now=last).action == "HOLD"
+    assert strategy.evaluate([], strategy_params=PARAMS, observation=quote, now=last, reviewed_until=close).action == "BUY"
+    assert not wall.snapshot(USER_A, 9001, CONTRACT_ID, now=last + timedelta(milliseconds=1))["ready"]
+    wall.checkpoint(run, config, lambda: None, last, {})
+    assert detector.reviewed_until is None and not wall.snapshot(USER_A, 9001, CONTRACT_ID, now=last)["ready"]
 
 
 @pytest.mark.parametrize("direction,side", [(1, "BUY"), (-1, "SELL")])
@@ -380,7 +400,7 @@ def test_wall_settings_survive_start_on_another_delivery(db_session, monkeypatch
 
 
 @pytest.mark.parametrize("scenario", ["weaken", "incomplete", "session", "legacy", "take_profit", "initial_stop",
-                                      "reviewed_take_profit", "reviewed_initial_stop"])
+                                      "reviewed_take_profit", "reviewed_initial_stop", "reviewed_afternoon"])
 def test_broker_dispatch_brackets_and_session_close(db_session, monkeypatch, open_exchange_session, scenario):
     armed, client, token, _ = _arm_dom(db_session, monkeypatch)
     config = armed.config
@@ -390,13 +410,22 @@ def test_broker_dispatch_brackets_and_session_close(db_session, monkeypatch, ope
     now = datetime.now(timezone.utc)
     monkeypatch.setattr(wall, "equity_window", lambda dt: (now.timestamp()-3600, now.timestamp()+3600))
     reviewed = scenario.startswith("reviewed_")
+    expiry = None
     if reviewed:
         from app.services import practice_session
-        monkeypatch.setattr(practice_session, "active_name", lambda *args: "reviewed")
+        expiry = now + timedelta(hours=1)
+        if scenario == "reviewed_afternoon":
+            # Force the legacy window closed through the real adapter, risk gates and fake broker.
+            monkeypatch.setattr("app.services.topbot_session.runner_window",
+                                lambda *a, **kw: (now - timedelta(hours=4), now - timedelta(minutes=10)))
+            expiry = now + timedelta(minutes=90)
+            monkeypatch.setattr(wall, "equity_window", lambda dt: (now.timestamp()-3600, expiry.timestamp()))
+        monkeypatch.setattr(practice_session, "reviewed_until", lambda config: expiry)
         monkeypatch.setattr(wall, "position_cutoff", lambda dt: now + timedelta(minutes=90))
     book, detector, _ = approach(monkeypatch, armed.run, now-timedelta(seconds=1),
-                                 weight=0 if scenario == "weaken" else 1)
-    ticket = wall.checkpoint(armed.run, config, lambda: None, now, wall.filled_levels(db_session, armed.run, now))
+                                 weight=0 if scenario == "weaken" else 1, reviewed_until=expiry)
+    ticket = wall.checkpoint(armed.run, config, lambda: None, now, wall.filled_levels(db_session, armed.run, now),
+                             reviewed_until=expiry)
     db_session.commit()
     wall.release(ticket)
     assert detector.released
@@ -460,10 +489,11 @@ def test_broker_dispatch_brackets_and_session_close(db_session, monkeypatch, ope
     assert wall.filled_levels(db_session, armed.run, now) == {"C:500": fill.timestamp()}
     assert plan["runner"]["confirmed_target"] == 20038.25
     if reviewed:
+        assert call["submit_before"] == cutoff - timedelta(seconds=126) + timedelta(microseconds=1)
         assert entry.raw_request["strategySnapshot"]["rules"]["exit"]["cutoff_policy"] == "equity_close"
         assert datetime.fromisoformat(plan["deadline"]) == now + timedelta(minutes=90)
-        monkeypatch.setattr(practice_session, "active_name", lambda *args: None)
-        assert check((cutoff-fill).total_seconds())["status"] == "pending"
+        monkeypatch.setattr(practice_session, "reviewed_until", lambda config: None)
+        assert check((cutoff-fill).total_seconds() - (1 if scenario == "reviewed_afternoon" else 0))["status"] == "pending"
         assert not client.close_position_calls
         assert len(client.open_orders) == 2
         scenario = scenario.removeprefix("reviewed_")

@@ -11629,17 +11629,20 @@ def evaluate_risk_gates(
     latest_candle_age_seconds = _candle_delivery_delay_seconds(latest_candle, symbol=symbol or contract_id, now=now)
     if dom_strategy and not position_reducing:
         from .topbot_depth import feed, utc
-        from .topbot_session import RUNNER_CLOSE, runner_open_time, runner_entry_boundary_reason
+        from .topbot_session import runner_entry_boundary_reason
+        from .practice_session import reviewed_until
         from . import topbot_reclaim as reclaim
         depth = (reclaim.snapshot(user_id, config.account_id, contract_id, now=depth_check_clock)
                  if reclaim.selected(config.strategy_params) else feed.snapshot(user_id, contract_id, now=depth_check_clock))
         now = utc(depth["checked_at"]) if depth.get("checked_at") else depth_check_clock or datetime.now(timezone.utc)
         trading_hours = (config.trading_start_time, config.trading_end_time)
-        boundary = runner_entry_boundary_reason(now, symbol=symbol or "MNQ", trading_hours=trading_hours)
+        end = reviewed_until(config) if not dry_run and reclaim.selected(config.strategy_params) else None
+        boundary = runner_entry_boundary_reason(now, symbol=symbol or "MNQ", trading_hours=trading_hours,
+                                                reviewed_until=end)
         if boundary:
             additional_blocks.append(RiskBlock(
                 code=boundary,
-                message=f"TopBot trades from {runner_open_time(trading_hours):%H:%M} to {RUNNER_CLOSE:%H:%M} New York time, with an earlier cutoff on exchange early closes.",
+                message="The TopBot entry window is closed. Check the session hours and any early close.",
             ))
         signal_depth = (decision.raw_payload or {}).get("depth_entry", {}) if decision is not None else {}
         latest_candle_age_seconds = (now-utc(depth["observed_at"])).total_seconds() if depth.get("ready") else None
@@ -13288,6 +13291,13 @@ def _submit_order_attempt(*, client: ProjectXClient, order_attempt: BotOrderAtte
         request_payload = {**request_payload, "entryEvidence": evidence}
         order_attempt.raw_request = request_payload
         submission_options["submit_before"] = _as_utc(datetime.fromisoformat(request_payload["timeExit"]["deadline"]))
+        if reclaim.selected(rules) and "reviewed_entry_cutoff" in request_payload["timeExit"]:
+            # ProjectX checks this even after authentication and on a permitted retry.
+            # The detector admits the exact boundary, while submit_before is exclusive.
+            last = _as_utc(datetime.fromisoformat(request_payload["timeExit"]["reviewed_entry_cutoff"]))
+            submission_options["submit_before"] = min(submission_options["submit_before"],
+                last - timedelta(seconds=reclaim.LAST_ENTRY_BUFFER) + timedelta(microseconds=1))
+
         def check_at_dispatch():
             params = normalize_params(rules)
             depth = current_depth()

@@ -27,12 +27,13 @@ def runner_plan(now=None, *, exit_mode="trailing", params=None, config=None):
             "runner": {"version": 1, "exit_mode": exit_mode, "take_profit_points": (params or {}).get("take_profit_points", 25) if exit_mode == "fixed" else None,
                        "initial_stop_points": (params or {}).get("initial_stop_points", 25), "activation_points": 25,
                        "trail_points": 25, "stats_status": "awaiting_fill"}}
-    if config is not None and exit_mode == "fixed" and reclaim.selected(params) and reclaim.entry_open(now):
-        from .practice_accounts import review_config
-        from .practice_session import active_name
-        # Only the host-pinned Practice runner with a current interactive review.
-        # The original deadline still governs an unfilled or unprotected order.
-        if review_config(config) and active_name(str(config.user_id), config.account_id, config.id):
+    if config is not None and exit_mode == "fixed" and reclaim.selected(params):
+        from .practice_session import reviewed_until
+        end = reviewed_until(config)
+        if end is not None and reclaim.entry_open(now, reviewed_until=end):
+            # Freeze both boundaries. Losing the review must stop entries without
+            # rewriting the obligations of an order already at the broker.
+            plan["deadline"] = plan["reviewed_entry_cutoff"] = reclaim.session_cutoff(now, reviewed_until=end).isoformat()
             plan["runner"]["cutoff_policy"] = "equity_close"
             plan["session_cutoff"] = reclaim.position_cutoff(now).isoformat()
     return plan

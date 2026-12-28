@@ -790,11 +790,16 @@ class BotWorkerRuntime:
             from .services import topbot_reclaim as reclaim
             from .services.topbot_reclaim_review import observe, route
             wall = dom_run and reclaim.selected(dom_params)
+            reviewed_until = None
             ticket = None
             marks = None
             if wall:
+                if profit_guard_live:
+                    from .services import practice_session
+                    reviewed_until = practice_session.reviewed_until(config)
                 filled = reclaim.filled_levels(db, run, now)
-                ticket = reclaim.checkpoint(run, config, self._wake_for_entry, now, filled)
+                ticket = reclaim.checkpoint(run, config, self._wake_for_entry, now, filled,
+                                            reviewed_until=reviewed_until)
                 if ticket and ticket[1]:
                     marks = {"checkpoint": perf_counter()}
             db.commit()
@@ -897,7 +902,8 @@ class BotWorkerRuntime:
                     # and the next worker pass reads the broker again.
                     return {"evaluated": False, "provider_ok": True}
             from .services.topbot_session import runner_entry_pause_reason
-            if runner_entry_pause_reason(now, symbol=archive_contract or "MNQ", trading_hours=trading_hours):
+            if runner_entry_pause_reason(now, symbol=archive_contract or "MNQ", trading_hours=trading_hours,
+                                         reviewed_until=reviewed_until):
                 route(ticket, "session_paused")
                 # Scheduled downtime is idle, not a rejected BUY/SELL. Keep the
                 # run armed and leave qualifying episodes unconsumed. Position

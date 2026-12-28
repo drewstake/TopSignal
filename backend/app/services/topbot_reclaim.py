@@ -73,13 +73,15 @@ def equity_window(now):
         return hours[0], hours[1] - EQUITY_CLOSE_LEAD
 
 
-def session_cutoff(now, hours=None):
+def session_cutoff(now, hours=None, *, reviewed_until=None):
     """Entry and practice approval boundary, also the legacy position deadline."""
     from .topbot_session import runner_window
     if hours is None:
         hours = equity_window(now)
     if not hours:
         return now
+    if reviewed_until is not None:
+        return min(reviewed_until, position_cutoff(now))
     _, cutoff = runner_window(now)
     return min(cutoff, datetime.fromtimestamp(hours[1], timezone.utc))
 
@@ -88,16 +90,17 @@ def position_cutoff(prepared):
     """Safety close for a protected wall position, anchored to the entry date."""
     from .topbot_session import CLOSE_BUFFER, flat_deadline
     hours = equity_window(prepared)
-    if not hours or prepared.timestamp() < hours[0]:
+    if not hours:
         return prepared
     return min(datetime.fromtimestamp(hours[1], timezone.utc), flat_deadline(prepared) - CLOSE_BUFFER)
 
 
-def entry_open(now):
+def entry_open(now, *, reviewed_until=None):
     hours = equity_window(now)
     if not hours:
         return False
-    return hours[0] <= now.timestamp() <= session_cutoff(now, hours).timestamp() - LAST_ENTRY_BUFFER
+    cutoff = session_cutoff(now, hours, reviewed_until=reviewed_until)
+    return hours[0] <= now.timestamp() <= cutoff.timestamp() - LAST_ENTRY_BUFFER
 
 
 def primary_walls(owner_hash, contract, now, setup=None):
@@ -197,6 +200,7 @@ class Detector:
         self.last = self.touched = 0
         self.signal = self.released = None
         self.setup = self.review = None
+        self.reviewed_until = None
         self.reset("Waiting for MNQ and same-day QQQ levels")
 
     def reset(self, reason, at=None, *, gap=False):
@@ -230,7 +234,7 @@ class Detector:
         if int(at) > int(self.last) + 1:
             self.reset("Gap in the MNQ book", at, gap=True)
         self.last = at
-        active = at - self.touched <= 30 and entry_open(now)
+        active = at - self.touched <= 30 and entry_open(now, reviewed_until=self.reviewed_until)
         if self.review:
             self.review.in_window = active
         if self.review and (self.review.paths or (active and at < self.until)):
@@ -298,7 +302,8 @@ class Detector:
 
     def valid(self, book, now):
         if (not self.signal or now.timestamp() < self.until
-                or not 0 <= now.timestamp() - self.confirmed_at <= 2 or not entry_open(now)):
+                or not 0 <= now.timestamp() - self.confirmed_at <= 2
+                or not entry_open(now, reviewed_until=self.reviewed_until)):
             return None
         s = self.signal["reclaim"]
         view = primary_walls(self.owner_hash, self.contract, now, s)
@@ -311,7 +316,7 @@ class Detector:
         return q
 
 
-def checkpoint(run, config, wake, now, filled):
+def checkpoint(run, config, wake, now, filled, *, reviewed_until=None):
     """Called with runner and config locked. Return a token for post-commit release."""
     from .topbot_depth import feed
     with feed.lock:
@@ -327,11 +332,13 @@ def checkpoint(run, config, wake, now, filled):
                 detector.reset("Run changed", gap=True)
             detector = Detector(run.user_id, config.contract_id, run.id, saved, wake)
             detectors[run.account_id] = detector
+        detector.reviewed_until = reviewed_until
         if writer.running() and getattr(config, "id", None):
             try:
                 if detector.review is None:
                     detector.review = Review(run, config, now)
                 detector.review.params = dict(config.strategy_params)
+                detector.review.reviewed_until = reviewed_until
             except Exception as exc:
                 writer.loss((str(run.user_id), run.account_id, config.id), type(exc).__name__)
         detector.touched = now.timestamp()
