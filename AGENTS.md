@@ -182,7 +182,8 @@ paths and remove Day 14's file replacement logic from the delivery step.
 
 ## Sound and caption
 
-- Play the Day 10 “Order filled” voice exactly once on the frame where the position closes. Check the source audio first. If the cue is missing, mix in `~/Videos/Trade Editing/Order filled - Day 10.wav`.
+- For every recorded or reconstructed trade, use `~/Videos/Trade Editing/Order filled - Slower and softer.wav`. The file already has 0.9× speed, natural pitch and a 5 dB volume reduction. Use it as-is, including when adapting older editing scripts.
+- Check the source audio first. Replace any other fill announcements and verify that the new “Order filled” cue plays exactly once, starting on the frame where the position closes.
 - Keep the voice in the MP4. Use TikTok Sounds for the standard version of “snowfall” by Øneheart & reidenshi at −13 dB with no fade-in. Start the three-second fade-out on the first calendar frame and reach silence on the final frame. Check that the announcement is clear over the music.
 - Include a copy-ready caption with every trade video. Match `Day 11 | December 21, 2026 | +$1,298 | +108.75 points #daytrading #nq`. Continue from the last posted trading day. Use the calendar trade date, signed net dollars rounded to whole dollars with the sign before the dollar symbol, and signed points with any fractional points retained. Omit account count and size.
 
@@ -201,7 +202,7 @@ draft. Honor any request to keep the edit local.
    hashtags from `Description.txt`.
 3. Add the standard “snowfall” by Øneheart & reidenshi from the user's
    TikTok Sounds library. Apply the volume and fades in **Sound and caption**
-   and keep the original “Order filled” cue audible.
+   and keep the slower, softer “Order filled” cue audible.
 4. Save the edit and choose **Save draft**. Verify the saved clip, caption
    and sound settings before reporting it ready. Share the draft link when
    available and flag any unfinished steps.
