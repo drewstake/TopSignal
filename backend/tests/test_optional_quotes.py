@@ -34,6 +34,7 @@ def isolated(tmp_path, monkeypatch):
     monkeypatch.setattr(events, '_last_sample', {})
     monkeypatch.setattr(events, '_closing', False)
     monkeypatch.setattr(events, '_stop', Event())
+    monkeypatch.setattr(events, '_defer_transfers', Event())
     monkeypatch.setattr(events, '_thread', None)
     monkeypatch.setattr(events, '_quote_thread', None)
     monkeypatch.setattr(events, 'resume', lambda owner: None)
@@ -284,11 +285,93 @@ def test_blocked_quote_consumer_does_not_block_critical_consumer(monkeypatch):
     assert not worker.is_alive()
 
 
-def test_shutdown_preserves_final_critical_attempt_and_bounds_wait(monkeypatch):
-    seen=[]
-    monkeypatch.setattr(events,'_iteration',lambda:seen.append('critical'))
-    events._stop.set();events._run()
-    assert seen==['critical']
+def test_shutdown_saves_broker_events_without_waiting_for_busy_archive(monkeypatch):
+    target = archive.Archive(OWNER)
+    spool = Spool(OWNER)
+    # Keep a real write lock across the entire drain. Another broker callback
+    # can still arrive after STOP while the streaming sockets are closing.
+    with target.transaction():
+        spool.enqueue(critical_event(1))
+        events.defer_transfers()
+        events.capture(OWNER, 1, 'GatewayUserOrder', dict(id=2, accountId=1, contractId=CONTRACT), (CONTRACT,))
+        events.capture(OWNER, 1, 'GatewayQuote', dict(contractId=CONTRACT, bestBid=100, bestAsk=101), (CONTRACT,))
+        events._iteration()
+        events._quote_iteration()
+        assert spool.status()['backlog'] == 2 and spool.status()['retry_records'] == 0
+        assert quotes.QuoteSpool(OWNER).status()['backlog'] == 1
+        events._critical.put_nowait((OWNER, critical_event(3)))
+        events._stop.set()
+        thread = Thread(target=events._run)
+        monkeypatch.setattr(events, '_thread', thread)
+        thread.start()
+        assert events.drain() and not thread.is_alive()
+        assert events._critical.empty() and spool.status()['backlog'] == 3
+        assert spool.status()['retry_records'] == 0
+    # Replay in a fresh interpreter without a bot or another callback.
+    code = '''
+from app.services import market_archive_events as events
+import sys
+events._owners.add(sys.argv[1])
+for _ in range(2):
+    events._iteration()
+    events._quote_iteration()
+'''
+    subprocess.run([sys.executable, '-B', '-c', code, OWNER], timeout=15, check=True)
+    assert spool.status()['backlog'] == quotes.QuoteSpool(OWNER).status()['backlog'] == 0
+    with target.reader() as db:
+        assert dict(db.execute('SELECT kind, count(*) FROM events GROUP BY kind')) == {
+            'GatewayUserOrder': 3, 'bbo_sample': 1}
+
+
+def test_shutdown_preserves_unsaved_events_and_refuses_clean_stop(monkeypatch, caplog):
+    def unavailable(*args):
+        raise OSError('unavailable')
+    monkeypatch.setattr(Spool, 'enqueue', unavailable)
+    events._critical.put_nowait((OWNER, critical_event()))
+    events._stop.set()
+    events._run()
+    assert not events.drain()
+    assert events._critical.qsize() == 1
+    assert 'archive_event_shutdown_unsaved critical_pending=1' in caplog.text
+
+
+def test_final_drain_saves_more_than_one_batch_and_never_starts_a_transfer(monkeypatch):
+    pending = Queue(maxsize=130)
+    saved, transfers = [], []
+    for n in range(130):
+        pending.put_nowait((OWNER, n))
+    monkeypatch.setattr(events, '_critical', pending)
+    monkeypatch.setattr(Spool, 'enqueue', lambda self, event: saved.append(event))
+    monkeypatch.setattr(Spool, 'flush', lambda self: transfers.append(self.owner))
+    events._stop.set()
+    events._run()
+    assert events.drain() and saved == list(range(130)) and not transfers
+
+
+def test_shutdown_waits_for_transfer_in_progress_and_skips_other_owners(monkeypatch, caplog):
+    started, release = Event(), Event()
+    attempts = []
+    def slow(self):
+        attempts.append(self.owner)
+        started.set()
+        release.wait(5)
+    monkeypatch.setattr(Spool, 'flush', slow)
+    monkeypatch.setattr(events, '_owners', {OWNER, 'another'})
+    thread = Thread(target=events._run, name='market-archive-events')
+    monkeypatch.setattr(events, '_thread', thread)
+    thread.start()
+    try:
+        assert started.wait(2)
+        events.defer_transfers()
+        assert not events.drain(timeout=0)
+        assert 'archive_event_shutdown_timeout' in caplog.text and thread.name in caplog.text
+    finally:
+        release.set()
+        thread.join(2)
+    assert not thread.is_alive() and len(attempts) == 1
+
+
+def test_shutdown_still_bounds_quote_worker_wait(monkeypatch):
     started,release=Event(),Event()
     thread=Thread(target=lambda:(started.set(),release.wait(2)))
     thread.start();assert started.wait(1)

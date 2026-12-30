@@ -295,6 +295,16 @@ on shutdown, retaining received bars and its old cursor for an idempotent retry.
 Both archive producers are asked to drain even if either one times out; a failed
 drain still prevents the worker from releasing its lease as a clean shutdown.
 
+On a production stop, the broker event and sampled quote writers pause new
+transfers from their durable queues into the market archive. They keep saving
+incoming events while the streams close. The final broker event pass saves
+any remaining in-memory events to the local FULL-synchronous SQLite queue.
+The next worker resumes transfers by configured scope, even with trading
+stopped. The five-second drain still requires both writers to exit and the
+critical memory queue to be empty. Check `archive_event_shutdown_timeout`
+for the unfinished writer and `archive_event_shutdown_unsaved` for unsaved
+events. Either failure blocks automatic Practice continuation.
+
 The trade progress recorder stops new position checks across all accounts
 before signalling sockets. It reaps shared callbacks, then joins account
 readers and writers concurrently, retaining the recorder lock and group

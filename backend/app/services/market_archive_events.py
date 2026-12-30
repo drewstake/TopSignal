@@ -24,6 +24,7 @@ _closing = False
 _last_sample = {}
 _critical = Queue(maxsize=1024)
 _stop = Event()
+_defer_transfers = Event()
 _owners = set()
 _stats = {}
 _process_id = str(uuid4())
@@ -152,10 +153,30 @@ def capture(owner, account, kind, payload, contracts, *, now=None):
     resume(owner)
 
 
+def defer_transfers():
+    """On process shutdown, keep accepting events but leave committed rows for startup."""
+    _defer_transfers.set()
+
+
+def _transfer_spools(spool, operation):
+    with _lock:
+        owners = tuple(_owners)
+    for owner in owners:
+        if _stop.is_set() or _defer_transfers.is_set():
+            return
+        try:
+            spool(owner).flush()
+        except Exception as exc:
+            failure(owner, operation, exc)
+
+
 def _iteration():
     # Never dequeue fallback evidence until its durable spool commit succeeds.
+    # The final pass can cover the whole bounded queue, even beyond one batch.
     with _critical.mutex:
-        pending = list(_critical.queue)[:128]
+        pending = list(_critical.queue)
+    if not _stop.is_set():
+        pending = pending[:128]
     for owner, event in pending:
         try:
             Spool(owner).enqueue(event)
@@ -166,13 +187,7 @@ def _iteration():
         _critical.get_nowait()
         _critical.task_done()
         _metric(owner, 'critical_memory_recovered')
-    with _lock:
-        owners = tuple(_owners)
-    for owner in owners:
-        try:
-            Spool(owner).flush()
-        except Exception as exc:
-            failure(owner, 'critical_archive_retry', exc)
+    _transfer_spools(Spool, 'critical_archive_retry')
 
 
 def _quote_iteration():
@@ -205,14 +220,7 @@ def _quote_iteration():
             _metric(owner, 'optional_quotes_dropped')
             _metric(owner, 'optional_quotes_spool_unrecoverable')
             _quote_summary(owner)
-    with _lock:
-        owners = tuple(_owners)
-    for owner in owners:
-        if _stop.is_set(): break
-        try:
-            QuoteSpool(owner).flush()
-        except Exception as exc:
-            failure(owner, 'optional_quote_archive_write', exc)
+    _transfer_spools(QuoteSpool, 'optional_quote_archive_write')
 
 
 def _run_quotes():
@@ -227,8 +235,8 @@ def _run():
         # Disk faults in the fallback queue retry at most once per five seconds;
         # persisted archive failures have exponential backoff capped at 5 min.
         _stop.wait(5 if not _critical.empty() else .5)
-    # Preserve a final critical-only attempt, inside the joined worker so the
-    # caller's shutdown deadline remains bounded. Quotes never join this pass.
+    # Save volatile events to the FULL spool inside the joined worker. The next
+    # lease owner resumes archive transfers even without an active trading run.
     _iteration()
 
 
@@ -254,14 +262,18 @@ def health(owner, root=None):
 
 def drain(timeout=5):
     global _closing
-    _closing = True
     deadline = monotonic()+max(0, min(5, timeout))
-    _stop.set()
     with _lock:
+        # Serialize with resume() so a late producer cannot clear the stop flag.
+        _closing = True
+        _stop.set()
         threads = (_thread, _quote_thread)
     for thread in threads:
         if thread: thread.join(max(0, deadline-monotonic()))
-    if any(thread and thread.is_alive() for thread in threads):
+    unfinished = [thread.name for thread in threads if thread and thread.is_alive()]
+    if unfinished:
+        logging.getLogger(__name__).error('archive_event_shutdown_timeout writers=%s critical_pending=%s',
+                                         unfinished, _critical.qsize())
         with _queue.mutex:
             pending = [row[0] for row in _queue.queue]
         for owner in set(pending):
@@ -282,4 +294,7 @@ def drain(timeout=5):
         owners = tuple(_owners)
     for owner in owners:
         _quote_summary(owner, force=True)
-    return _critical.empty()
+    if not _critical.empty():
+        logging.getLogger(__name__).error('archive_event_shutdown_unsaved critical_pending=%s', _critical.qsize())
+        return False
+    return True

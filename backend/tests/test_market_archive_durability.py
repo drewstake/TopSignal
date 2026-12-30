@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 from queue import Queue
+from threading import Event
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -77,6 +78,10 @@ def test_disk_fault_memory_saturation_visible_and_recoverable(tmp_path, monkeypa
     monkeypatch.setenv('TOPSIGNAL_DATABENTO_CACHE_DIR', str(tmp_path))
     monkeypatch.setattr(events, '_critical', Queue(maxsize=2))
     monkeypatch.setattr(events, '_queue', Queue(maxsize=1))
+    # Model a running process even if a worker shutdown test ran first.
+    monkeypatch.setattr(events, '_stop', Event())
+    monkeypatch.setattr(events, '_defer_transfers', Event())
+    monkeypatch.setattr(events, '_closing', False)
     monkeypatch.setattr(events, '_owners', {OWNER})
     monkeypatch.setattr(events, '_stats', {})
     monkeypatch.setattr(events, 'resume', lambda owner: None)

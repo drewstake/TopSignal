@@ -72,6 +72,10 @@ def main() -> int:
     def begin_shutdown():
         from app.main import request_shutdown
         request_shutdown()
+        # Allow any SQLite transfer already in progress to finish while Uvicorn
+        # drains requests. Broker callbacks still commit to their durable spool.
+        from app.services import market_archive_events
+        market_archive_events.defer_transfers()
         display_drain.request()
 
     asyncio.run(serve_until_stopped(server, Path(args.shutdown_file), stop_file=Path(args.stop_file),
