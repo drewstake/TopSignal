@@ -163,6 +163,7 @@ class BotWorkerRuntime:
         self._shutdown_requested = Event()
         self._lease_lost = Event()
         self._runner_task: asyncio.Task[None] | None = None
+        self._shutdown_drain: asyncio.Task[bool] | None = None
         self._lease_task: asyncio.Task[None] | None = None
         self._state_lock = Lock()
         self._diagnostic_last_at = float("-inf")
@@ -203,8 +204,10 @@ class BotWorkerRuntime:
         )
 
     async def start(self) -> None:
-        if not self.settings.enabled or self._runner_task is not None or (
-            self._shutdown_requested.is_set() and self._account_streams
+        if (
+            not self.settings.enabled or self._runner_task is not None
+            or self._shutdown_drain is not None
+            or (self._shutdown_requested.is_set() and self._account_streams)
         ):
             return
         self._stop_event.clear()
@@ -228,11 +231,37 @@ class BotWorkerRuntime:
         self._stop_event.set()
         self._entry_event.set()
 
+    def begin_shutdown(self) -> None:
+        """Use the HTTP grace period for cleanup. Only lifespan stop may release the lease."""
+        self.request_stop()
+        if self.settings.enabled and self._shutdown_drain is None:
+            self._shutdown_drain = asyncio.create_task(
+                self._drain_before_release(), name="topsignal-worker-drain"
+            )
+
     async def stop(self) -> bool:
         if not self.settings.enabled:
             self._replace_snapshot(state="disabled", owns_lease=False)
             return True
         self.request_stop()
+        # A failed early drain is final for this switch. Do not retry it and
+        # accidentally turn an incomplete shutdown into a clean handoff.
+        if self._shutdown_drain is not None:
+            drained = await asyncio.shield(self._shutdown_drain)
+        else:
+            drained = await self._drain_before_release()
+        if not drained:
+            return False
+        await asyncio.to_thread(self._release_lease)
+        if self._execution_pool is not None:
+            self._execution_pool.shutdown(wait=False)
+            self._execution_pool = None
+        self._runner_task = None
+        self._shutdown_drain = None
+        self._replace_snapshot(state="stopped", owns_lease=False)
+        return True
+
+    async def _drain_before_release(self) -> bool:
         self._replace_snapshot(state="stopping")
         task = self._runner_task
         if task is not None:
@@ -275,17 +304,14 @@ class BotWorkerRuntime:
             logger.error("market_archive_shutdown_incomplete")
             return False
         from .services.market_archive import close_writers as close_archive_writers
-        await asyncio.to_thread(close_archive_writers)
+        if not await background_stop("archive_connections", close_archive_writers):
+            self._replace_snapshot(last_error_code="writer_shutdown_incomplete")
+            logger.error("archive_connections_shutdown_incomplete")
+            return False
         if self._account_streams:
             self._replace_snapshot(last_error_code="streaming_shutdown_incomplete")
             logger.critical("bot_worker_streaming_shutdown_incomplete")
             return False
-        await asyncio.to_thread(self._release_lease)
-        if self._execution_pool is not None:
-            self._execution_pool.shutdown(wait=False)
-            self._execution_pool = None
-        self._runner_task = None
-        self._replace_snapshot(state="stopped", owns_lease=False)
         return True
 
     def snapshot(self) -> BotWorkerSnapshot:

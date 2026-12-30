@@ -28,7 +28,7 @@ def test_lifespan_cleans_ancillary_resources_and_preserves_incomplete_worker(mon
         finally:
             calls.append("cleanup_cancelled")
 
-    worker = SimpleNamespace(start=start, stop=stop)
+    worker = SimpleNamespace(start=start, begin_shutdown=lambda: calls.append("fence"), stop=stop)
     monkeypatch.setattr(main, "_bot_worker_runtime", None)
     monkeypatch.setattr(main, "BotWorkerRuntime", lambda **kwargs: worker)
     monkeypatch.setattr(main, "_order_book_registry", SimpleNamespace(close=close_book))
@@ -50,6 +50,7 @@ def test_lifespan_cleans_ancillary_resources_and_preserves_incomplete_worker(mon
     else:
         asyncio.run(exercise())
     assert "cleanup_cancelled" in calls
+    assert calls.index("fence") < calls.index("stop")
     assert "book_closed" in calls
     assert "stream_closed" in calls
     if stop_result is True:

@@ -290,8 +290,8 @@ def request_shutdown():
     global _shutdown_deadline
     if _shutdown_deadline is None:
         _shutdown_deadline = monotonic()+40  # Leave five seconds for process teardown.
-    if _bot_worker_runtime is not None and hasattr(_bot_worker_runtime, "request_stop"):
-        _bot_worker_runtime.request_stop()
+    if _bot_worker_runtime is not None:
+        _bot_worker_runtime.begin_shutdown()
 
 
 # Once viewed, keep depth current on the backend until shutdown, including

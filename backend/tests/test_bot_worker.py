@@ -960,6 +960,92 @@ def test_shutdown_drains_both_archive_producers_before_releasing_lease(session_f
     assert released == ([True] if collection_ok and events_ok else [])
 
 
+@pytest.mark.parametrize("failed_stage", [None, "events", "connections"])
+def test_http_shutdown_drains_once_but_holds_lease_until_lifespan(session_factory, monkeypatch, failed_stage):
+    from app import main, shutdown
+    from app.services import market_archive, market_archive_collector, market_archive_decisions, market_archive_events
+    from app.services.topbot_reclaim_log import writer
+
+    runtime = _runtime(session_factory)
+    assert runtime._acquire_or_renew_lease()
+    monkeypatch.setattr(main, "_bot_worker_runtime", runtime)
+    monkeypatch.setattr(main, "_shutdown_deadline", None)
+    calls = []
+
+    def finish(stage):
+        calls.append(stage)
+        return failed_stage != stage
+
+    monkeypatch.setattr(writer, "close", lambda: True)
+    monkeypatch.setattr(market_archive_collector, "drain", lambda: True)
+    monkeypatch.setattr(market_archive_decisions, "drain", lambda: True)
+    monkeypatch.setattr(market_archive_events, "drain", lambda: finish("events"))
+    monkeypatch.setattr(market_archive, "close_writers", lambda: finish("connections"))
+
+    def owns_lease():
+        with session_factory() as db:
+            return db.query(BotRuntimeLease).filter_by(owner_id=runtime.owner_id).count() == 1
+
+    async def exercise():
+        runner_done = asyncio.Event()
+        runtime._runner_task = asyncio.create_task(runner_done.wait())
+        main.request_shutdown()
+        deadline = main._shutdown_deadline
+        assert runtime._shutdown_requested.is_set()
+        await asyncio.sleep(0)
+        assert not calls and owns_lease()
+        runner_done.set()
+        # Simulate a viewer holding HTTP open until after the worker finishes.
+        task = runtime._shutdown_drain
+        await asyncio.wait_for(asyncio.shield(task), 5)
+        assert calls == (["events"] if failed_stage == "events" else ["events", "connections"])
+        assert owns_lease()
+        main.request_shutdown()
+        assert main._shutdown_deadline == deadline and runtime._shutdown_drain is task
+        stopped = await shutdown.drain(runtime, {}, deadline - 5)
+        assert ("bot_worker" in stopped) is (failed_stage is None)
+        assert owns_lease() is (failed_stage is not None)
+        assert calls.count("events") == 1
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("cancel_stop", [False, True])
+def test_lifespan_joins_pending_cleanup_and_never_releases_on_cancellation(session_factory, monkeypatch, cancel_stop):
+    runtime = _runtime(session_factory)
+    calls = []
+
+    async def exercise():
+        entered, finish = asyncio.Event(), asyncio.Event()
+
+        async def cleanup():
+            calls.append("drain")
+            entered.set()
+            await finish.wait()
+            return True
+
+        monkeypatch.setattr(runtime, "_drain_before_release", cleanup)
+        monkeypatch.setattr(runtime, "_release_lease", lambda: calls.append("release"))
+        runtime.begin_shutdown()
+        await asyncio.wait_for(entered.wait(), 5)
+        stopping = asyncio.create_task(runtime.stop())
+        await asyncio.sleep(0)
+        assert not stopping.done() and calls == ["drain"]
+        if cancel_stop:
+            stopping.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await stopping
+            finish.set()
+            assert await runtime._shutdown_drain
+            assert calls == ["drain"]
+        else:
+            finish.set()
+            assert await stopping
+            assert calls == ["drain", "release"]
+
+    asyncio.run(exercise())
+
+
 def test_unexpected_cycle_cancellation_revokes_routing_before_draining_thread(session_factory, monkeypatch):
     from threading import Event
 

@@ -295,6 +295,14 @@ on shutdown, retaining received bars and its old cursor for an idempotent retry.
 Both archive producers are asked to drain even if either one times out; a failed
 drain still prevents the worker from releasing its lease as a clean shutdown.
 
+The initial STOP fences broker mutations and starts worker cleanup while
+Uvicorn closes HTTP connections. Once the evaluator and streams stop, the
+worker drains its writers and closes retained archive connections. See
+`shutdown_timing` for `archive_connections`. App lifespan shutdown joins that
+same cleanup before releasing the database lease. An incomplete cleanup
+retains the lease and blocks continuation. The 40-second application budget
+and Uvicorn's 30-second grace period share the same start signal.
+
 On a production stop, the broker event and sampled quote writers pause new
 transfers from their durable queues into the market archive. They keep saving
 incoming events while the streams close. The final broker event pass saves
