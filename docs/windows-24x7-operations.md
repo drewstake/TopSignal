@@ -73,10 +73,12 @@ account search and journals the review. Check exposure and select **Start
 practice bot** separately. **Stop new entries** keeps position management
 available. Use **Revoke approval** while stopped before any scope change.
 
-The review lives only in the single API and worker process. It expires on
-restart or at today's earliest configured, equity or runner cutoff (normally
-2:30 PM New York). Manual order tests and automatic restart recovery cannot
-use it. Reviewing or revoking requires no service or recorder restart.
+The active review lives in the single API and worker process. It expires at
+the final approved cutoff or on an unplanned restart. The only transfer is
+the [verified full release](releasing.md) of an already-running pinned
+Practice bot with `practice_auto_resume` enabled. It carries only unexpired
+approved dates into a new run, with fresh checks before entries. Manual
+order tests cannot use it. Reviewing or revoking requires no restart.
 
 Host enrollment is a separate administrative operation. The protected
 TopSignal installation root above `runtime` holds `practice-scope.sha256`.
@@ -748,10 +750,8 @@ For each update:
 | Supervised minimum-size live routing | Only if provider policy permits that account and all safety behavior is verified. One minimum contract, one position, tight daily loss/trade limits, operator present with direct provider access. Non-simulated accounts are currently rejected: never bypass that check. |
 | Unattended operation | Retain all prior evidence; prove provider permission, alert delivery/off-laptop heartbeat, backup restore, boot recovery, reconciliation, and emergency drills. Any unknown order/account/data state or missing safety evidence means NO-GO. |
 
-Live arming never survives a restart. Automatic process recovery is supported;
-automatic resumption of provider-routing orders is deliberately not supported.
-If fully automatic trading after reboot is required, this deployment remains
-NO-GO for that requirement.
+Live arming never survives a restart. The controlled Practice transfer
+requires a successful deployment and cannot run after a reboot.
 
 ## 11. Distinguish collection health from forecast age
 

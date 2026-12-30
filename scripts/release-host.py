@@ -16,6 +16,7 @@ import subprocess
 import sys
 import time
 from urllib.request import Request, build_opener, ProxyHandler
+from zoneinfo import ZoneInfo
 
 from release_lib import companion_digest, extract_bundle, is_link, safe_name, sha256, verify_files, verify_bundle
 
@@ -390,13 +391,84 @@ def gate_client_factory(root: Path, previous: Path):
     return projectx_client_for_user
 
 
+def practice_candidate(db, configs):
+    """Single opted-in interactive runner only. Never infer consent from a config."""
+    from app.models import Account, BotRun, BotRuntimeLease
+    from app.bot_worker import _run_disarm_reason
+    from app.services import practice_accounts
+    from app.services.topbot_time_exit import pending_exits
+    runs = db.query(BotRun).filter_by(status="running", dry_run=False).all()
+    if len(runs) != 1:
+        return None
+    run, = runs
+    cfg = next((c for c in configs if c.id == run.bot_config_id), None)
+    if (not cfg or not practice_accounts.review_config(cfg) or cfg.strategy_params.get("practice_auto_resume") is not True
+            or cfg.user_id != run.user_id or cfg.account_id != run.account_id or _run_disarm_reason(run, cfg)
+            or run.last_error or run.raw_state.get("instrument_pause") or run.raw_state.get("practice_auto_resume_pending")
+            or pending_exits(db).filter_by(account_id=cfg.account_id).first()):
+        return None
+    account = db.query(Account).filter_by(user_id=cfg.user_id, provider="projectx", external_id=str(cfg.account_id),
+                                          provider_simulated=True, account_state="ACTIVE", is_visible=True,
+                                          can_trade=True, archived_at=None, trade_data_source="projectx").one_or_none()
+    now = datetime.now(timezone.utc)
+    lease = db.get(BotRuntimeLease, "recurring-bot-evaluator-v1")
+    if (not account or not re.fullmatch(r"PRAC-V2-[0-9]+-[0-9]+", account.name or "")
+            or not lease or not lease.acquired_at <= run.started_at <= now < lease.expires_at
+            or not run.last_heartbeat_at or not 0 <= (now - run.last_heartbeat_at).total_seconds() <= 45
+            or lease.details.get("state") != "running" or lease.details.get("provider_status") != "ok"
+            or lease.details.get("retrying_runs") != 0 or lease.details.get("unresolved_live_submissions") != 0):
+        return None
+    return dict(config_id=cfg.id, run_id=run.id, account_id=cfg.account_id, name=account.name,
+                scheduled=run.raw_state.get("practice_schedule") is True)
+
+
+def practice_read(path, headers):
+    with urlopen(Request("http://127.0.0.1:8000/api/" + path, headers=headers), timeout=10) as response:
+        return json.load(response)
+
+
+def capture_practice(candidate, observed, release):
+    """Read the serving process's actual review. Do not use audit history or offered dates."""
+    if not candidate:
+        return None
+    key = str(candidate["config_id"])
+    row = observed["configs"][key]
+    broker = next(a for a in observed["accounts"] if a["account_id"] == candidate["account_id"])
+    if broker["positions"] or broker["orders"] or observed["runs"][key]["id"] != candidate["run_id"]:
+        return None
+    headers = local_headers()
+    activity = practice_read(f"bots/{key}/activity?limit=1", headers)
+    guard, review = activity["profit_guard"], activity.get("practice_review")
+    run = activity["runs"][0]
+    if (not activity["config"]["enabled"] or run["id"] != candidate["run_id"] or run["status"] != "running"
+            or run["dry_run"] is not False or run.get("last_error") or activity.get("submission_warning")
+            or not guard["available"] or guard["error"] or guard["trigger"] or guard.get("has_open_position")):
+        return None
+    if candidate["scheduled"]:
+        if (not review or review["approved"] is not True or review["provider_name"] != candidate["name"]
+                or not review["session_ends"] or review["session_ends"][-1] != review["expires_at"]):
+            return None
+        ends = review["session_ends"]
+    else:
+        # The current-day review has no schedule. Only this live, scope-checked
+        # field exposes its actual expiration while the single-day bot is on.
+        stats = practice_read(f"accounts/{candidate['account_id']}/topbot/statistics", headers)
+        future = stats["exit_settings"]["future_entries"]
+        if (stats["account_id"] != candidate["account_id"] or not future["bot_enabled"]
+                or stats["exit_settings"]["open_trades"] or not future["reviewed_entry_cutoff"]):
+            return None
+        ends = [future["reviewed_entry_cutoff"]]
+    return dict(candidate, ends=ends, release=release, captured=datetime.now(timezone.utc).isoformat(),
+                tick=time.monotonic(), settings={k: v for k, v in row.items() if k not in {"enabled", "updated_at"}})
+
+
 def gate(stage: Path, config: dict, root: Path, record: bool, require_flat: bool,
          allow_restart_disarm: bool = False, preview: bool = False, approved_commit: str | None = None,
          recover_market_session: bool = False) -> dict:
     load_release_environment(root)
     from sqlalchemy import text
     from app.db import SessionLocal
-    from app.models import BotConfig, BotRun, BotOrderAttempt
+    from app.models import BotConfig, BotRun, BotOrderAttempt, BotRuntimeLease
     client_for_user = gate_client_factory(root, Path(config["previous_release"]).resolve())
     ids = {int(n) for n in config["bot_config_ids"]}
     if not ids:
@@ -424,6 +496,13 @@ def gate(stage: Path, config: dict, root: Path, record: bool, require_flat: bool
                            BotOrderAttempt.status.in_(["pending", "submission_unknown"])).count()
         database_bytes = db.execute(text("select pg_database_size(current_database())")).scalar()
         research_windows = open_research_windows(db, BotOrderAttempt, datetime.now(timezone.utc)) if record else []
+        candidate = None
+        if record and not preview:
+            try:
+                candidate = practice_candidate(db, configs)
+            except Exception as exc:
+                print(f"Practice continuation unavailable ({type(exc).__name__})")
+        released = not record and db.get(BotRuntimeLease, "recurring-bot-evaluator-v1") is None
         db.rollback()
     if preview:
         check_research_windows({"open_research_windows": research_windows}, config, approved_commit)
@@ -468,7 +547,16 @@ def gate(stage: Path, config: dict, root: Path, record: bool, require_flat: bool
             write_json(stage / "recorder-session-interrupted.json", interrupted_market_session(config))
         else:
             write_json(stage / "recorder-before.json", independent_recording(config))
+        try:
+            observed["practice"] = capture_practice(candidate, observed, config["release_id"])
+        except Exception as exc:
+            print(f"Practice review unavailable ({type(exc).__name__}); leaving stopped")
+            observed["practice"] = None
         write_json(baseline_path, observed)
+    elif not allow_restart_disarm and require_flat and baseline.get("practice"):
+        # Only after graceful STOP, unchanged runner/settings and a second
+        # flat broker check. A killed worker leaves its lease behind.
+        write_json(stage / "practice-stopped.json", baseline["practice"] if released else None)
     write_json(stage / "broker-latest.json", observed)
     return observed
 
@@ -500,6 +588,55 @@ def local_headers() -> dict:
     with urlopen(Request(base + "/auth/local/device", data=b"{}", headers=headers), timeout=15) as response:
         headers["Authorization"] = "Bearer " + json.load(response)["access_token"]
     return headers
+
+
+def resume_practice(stage, config, nonce):
+    """One authenticated delivery, even if the reply is lost. Never replay a start."""
+    before = json.loads((stage / "broker-before.json").read_bytes())
+    latest = json.loads((stage / "broker-latest.json").read_bytes())
+    transfer = json.loads((stage / "practice-stopped.json").read_bytes())
+    if (not transfer or transfer != before["practice"] or transfer["release"] != config["release_id"]
+            or not re.fullmatch("[a-f0-9]{32}", nonce)
+            or not latest["restart_disarmed"] or not expected_restart_disarm(latest, before)
+            or latest["runs"][str(transfer["config_id"])]["stop_reason"] != "worker_restart_requires_rearm"
+            or not (stage / "task-after.xml").is_file()
+            or json.loads((stage / "recording-verification.json").read_bytes())["verified"] is not True):
+        raise ValueError("No matching verified Practice switch")
+    check_gate_snapshot(latest, before, require_flat=True, allow_restart_disarm=True)
+    headers = local_headers()
+    with (stage / "practice-attempt.json").open("x", encoding="utf-8") as attempt:
+        json.dump({"at": time.time(), "previous_id": transfer["run_id"]}, attempt)
+    request = Request("http://127.0.0.1:8000/api/bots/resume-practice-deployment",
+                      data=json.dumps({"nonce": nonce}).encode(), headers=headers)
+    with urlopen(request, timeout=60) as response:
+        reply = json.load(response)
+    if reply["previous_id"] != transfer["run_id"] or reply["status"] != "running":
+        raise ValueError("Practice continuation not confirmed")
+    # Require a worker heartbeat after Start and a fresh verified opening if
+    # already inside an entry window. Between dates the worker remains waiting.
+    acknowledged = datetime.now(timezone.utc)
+    end = time.monotonic() + 35
+    while time.monotonic() < end:
+        activity = practice_read(f"bots/{transfer['config_id']}/activity?limit=1", headers)
+        run, review = activity["runs"][0], activity["practice_review"]
+        if (run["id"] != reply["run_id"] or run["status"] != "running" or run["dry_run"] is not False
+                or run["account_id"] != transfer["account_id"] or not activity["config"]["enabled"]
+                or run.get("last_error") or activity.get("submission_warning")
+                or not review or not review["approved"] or not review["session_ends"]):
+            raise ValueError("Practice run or approved dates changed")
+        dates = [datetime.fromisoformat(d) for d in review["session_ends"]]
+        if dates != [datetime.fromisoformat(d) for d in transfer["ends"][-len(dates):]]:
+            raise ValueError("Practice session cutoffs changed")
+        local = datetime.now(ZoneInfo("America/New_York"))
+        first = dates[0].astimezone(local.tzinfo)
+        opening = first.replace(hour=9, minute=30) <= local and (first - local).total_seconds() >= 126
+        if (run["last_heartbeat_at"] and datetime.fromisoformat(run["last_heartbeat_at"]) > acknowledged
+                and (not opening or review["session_verified"])):
+            result = dict(reply, ends=review["session_ends"], session_verified=review["session_verified"])
+            write_json(stage / "practice-resumed.json", result)
+            return result
+        time.sleep(1)
+    raise ValueError("Practice worker progress was not confirmed")
 
 
 class StudyStarting(ValueError):
@@ -744,7 +881,8 @@ def migration_check(root: Path) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["prepare", "verify", "check-app", "gate", "window", "health", "recording",
-                                           "verify-recording", "recover-market", "migration-check"])
+                                           "verify-recording", "recover-market", "migration-check", "resume-practice"])
+    parser.add_argument("--nonce")
     parser.add_argument("--stage", required=True, type=Path)
     parser.add_argument("--previous", action="store_true")
     parser.add_argument("--record", action="store_true")
@@ -789,6 +927,8 @@ def main() -> None:
         print(json.dumps(health(config, root)))
     elif args.command == "migration-check":
         migration_check(root)
+    elif args.command == "resume-practice":
+        print(json.dumps(resume_practice(stage, config, args.nonce)))
     elif args.command == "verify-recording":
         monitor_recording(stage, lambda: verify(stage, candidate, previous))
     else:

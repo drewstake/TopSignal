@@ -1093,6 +1093,7 @@ export interface BotAnalysis {
 }
 
 export interface BotStrategyParams {
+  practice_auto_resume?: boolean;
   imbalance_direction?: "contrarian" | "following";
   daily_pnl_limit?: number;
   daily_loss_limit?: number;

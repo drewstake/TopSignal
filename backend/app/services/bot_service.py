@@ -1030,6 +1030,7 @@ def start_bot_run(
     confirm_live_order_routing: bool = False,
     continuous: bool = False,
     schedule_version: str | None = None,
+    deployment=None,
 ) -> EvaluationResult:
     from . import practice_session
     correlation_id = new_correlation_id()
@@ -1053,7 +1054,9 @@ def start_bot_run(
     )
     resolved_dry_run = effective_dry_run(requested_dry_run=dry_run)
     scheduled = None
-    if schedule_version and (resolved_dry_run or not continuous or not confirm_live_order_routing):
+    if (schedule_version or deployment is not None) and (
+        resolved_dry_run or not continuous or not confirm_live_order_routing
+    ):
         raise ValueError(practice_accounts.DENIED)
     if not resolved_dry_run:
         _require_strategy_available(str(config.strategy_type))
@@ -1069,7 +1072,9 @@ def start_bot_run(
             raise ValueError(shared_account_block.code)
         if account.archived_at is not None or _looks_like_live_funded_account(account):
             raise ValueError(practice_accounts.DENIED)
-        if schedule_version:
+        if deployment is not None:
+            scheduled = deployment.prepare(db, config)
+        elif schedule_version:
             scheduled = practice_session.prepare_start(db, config, client, schedule_version)
         else:
             if practice_session.has_schedule(config):
@@ -1166,7 +1171,7 @@ def start_bot_run(
     # The enabled config and running audit row must be durable before evaluation
     # releases its database connection for market-provider I/O.
     if scheduled:
-        practice_session.bind_start(scheduled, run)
+        practice_session.bind_start(scheduled, run, deployment=deployment)
     try:
         db.commit()
     except Exception:

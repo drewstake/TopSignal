@@ -14,7 +14,10 @@ Chromium and leaves the local app closed. See [the runbook](docs/releasing.md)
 for setup, safe OHLCV samples and the scope of the browser checks.
 Keep display edits separate from unrelated changes. Let `ship` compare both
 serving commits and select the lane. Never force a fast publication, bypass a
-gate, auto-approve a research gap or rearm trading. For a dashboard release,
+gate, auto-approve a research gap or manually rearm trading during a release.
+Only the verified full-switch workflow may continue an already-running,
+opted-in pinned Practice bot for its remaining owner-approved dates. Never
+invoke the continuation separately or retry an uncertain start. For a dashboard release,
 report when backend CI is still running and check its eventual result. Report
 push-to-verified time separately from waits, retries and measured downtime.
 

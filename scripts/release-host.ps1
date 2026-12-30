@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('Prepare', 'Activate', 'Verify')][string]$Phase = 'Prepare',
+    [ValidateSet('Prepare', 'Activate', 'Verify', 'ResumePractice')][string]$Phase = 'Prepare',
     [string]$Stage,
     [string]$CIReceiptHash,
     [string]$BundleHash,
@@ -191,11 +191,11 @@ $previousPython = Join-Path $previous 'backend\.venv\Scripts\python.exe'
 $python = Join-Path $release 'backend\.venv\Scripts\python.exe'
 $taskName = 'TopSignal Personal Device'
 $task = Get-ScheduledTask -TaskName $taskName
- $expectedTaskRelease = if ($Phase -eq 'Verify') { $release } else { $previous }
+$expectedTaskRelease = if ($Phase -in @('Verify','ResumePractice')) { $release } else { $previous }
 if ($task.Actions.Count -ne 1 -or -not $task.Actions[0].Arguments.Contains((Join-Path $expectedTaskRelease 'scripts\run-production.ps1'))) {
     throw 'Scheduled task no longer points to the expected previous release'
 }
-if ($Phase -ne 'Verify' -and $config.PSObject.Properties['expected_dashboard']) {
+if ($Phase -in @('Prepare','Activate') -and $config.PSObject.Properties['expected_dashboard']) {
     $pointer = Join-Path $previous 'frontend\dashboard.json'
     $active = if (Test-Path $pointer) { (Get-Content -Raw -LiteralPath $pointer | ConvertFrom-Json).active }
     if ($active -ne $config.expected_dashboard) { throw 'Dashboard changed since full release classification' }
@@ -246,6 +246,35 @@ if (-not $CIReceiptHash -or (Get-FileHash -LiteralPath (Join-Path $Stage 'ci.jso
 $ci = Get-Content -LiteralPath (Join-Path $Stage 'ci.json') -Raw | ConvertFrom-Json
 $age = ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [double]$ci.verified_at)
 if ($ci.commit -ne $config.git_commit -or $age -lt -30 -or $age -gt 900) { throw 'CI receipt is stale or belongs to another commit' }
+if ($Phase -eq 'ResumePractice') {
+    # Called only after ship verifies the new dashboard through the viewing PC.
+    # Never roll back a running release in response to an uncertain start.
+    $saved = Join-Path $Stage 'practice-stopped.json'
+    if (!(Test-Path -LiteralPath $saved) -or !(Get-Content -Raw -LiteralPath $saved | ConvertFrom-Json)) {
+        '{"status":"no eligible handoff"}'
+        return
+    }
+    if ((Test-Path -LiteralPath (Join-Path $Stage 'practice-attempt.json')) -or
+        (Test-Path -LiteralPath (Join-Path $release 'frontend\dashboard.json')) -or
+        $task.Actions[0].WorkingDirectory -ine $release -or $task.Settings.Priority -ne 4) {
+        throw 'Practice continuation already attempted or serving task changed'
+    }
+    Invoke-ReleaseTool $python $tool 'verify' $Stage
+    Invoke-ReleaseTool $python $tool 'health' $Stage
+    $parent = Split-Path $runtime
+    $pin = Join-Path $parent 'practice-scope.sha256'
+    $nonce = [guid]::NewGuid().ToString('N')
+    $handoff = Join-Path $parent "practice-deployment-$nonce.json"
+    # The service can read the pin but cannot create or replace files in its
+    # parent. Keep the independent admin receipts out of the writable runtime.
+    [IO.File]::Copy($saved, $handoff, $false)
+    try {
+        Set-Acl -LiteralPath $handoff -AclObject (Get-Acl -LiteralPath $pin)
+        & $python -B $tool resume-practice --stage $Stage --nonce $nonce
+        if ($LASTEXITCODE -ne 0) { throw 'Practice continuation unconfirmed. Inspect the active run before any action.' }
+    } finally { Remove-Item -LiteralPath $handoff }
+    return
+}
 $preflightArgs = @('--previous', '--record')
 $recoverMarket = [bool]$ci.PSObject.Properties['market_session_recovery_commit']
 if ($recoverMarket) {

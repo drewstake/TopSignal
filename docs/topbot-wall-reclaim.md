@@ -53,7 +53,9 @@ To schedule automatic Practice entries, choose up to five trading days under **E
 
 This uses one continuous run on the trading PC. The browser can close. At or after 09:30 New York on each selected date, the worker checks that the same Practice account is active, visible, eligible and flat with no working orders, unresolved submissions or pending exits. A fresh verified session enables detection of new setups. The worker still requires current regular-session quotes and all normal risk and order checks. Premarket collection cannot start the bot.
 
-**Stop new entries**, a service or worker restart, a daily stop, a failed opening check or a blocked run cancels the remaining dates. Review and Start again to resume. Revoke an unused approval with **Revoke approval**. Dates never renew automatically. Between windows, monitoring and independent position protection continue. At the final cutoff the scheduled run stops and any protected trade keeps its saved exits.
+A verified full deployment can continue an already-running Practice bot with automatic resume enabled. The new run keeps only the original dates that still have time for an entry. It checks the account, unchanged strategy and risk limits, and requires a flat account with no working orders. The worker verifies the session again before entries. **Today only** still ends today.
+
+**Stop new entries**, an unplanned service or worker restart, a daily stop, a failed opening check or a blocked run cancels the remaining dates. Review and Start again to resume. Revoke an unused approval with **Revoke approval**. Dates never renew automatically. Between windows, monitoring and independent position protection continue. At the final cutoff the scheduled run stops and any protected trade keeps its saved exits.
 
 Earlier account limits, the equity close and the buffered futures flat deadline can shorten the entry window. A 13:00 equity close moves the last possible entry to 12:57:54. The worker checks the window during detection and evaluation and again before dispatch, including broker retries.
 

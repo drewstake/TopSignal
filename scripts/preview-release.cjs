@@ -253,6 +253,19 @@ async function preview() {
           if (p === "/api/scanner") return json({ events: [], worker: "Running", sources: [
             {name:"Equity prices", status:"Live · Alpaca IEX (single exchange) · 0/8 eligible · Warm-up requires 21 regular minutes (earliest 09:51 ET)", success:Date.now()/1000}] });
           if (p === "/api/scanner/alerts") return json({cursor:0,events:[]});
+          if (p === "/api/accounts/101/topbot/statistics") return json({account_id:101,items:[],closed_trades:0,
+            net_pnl_usd:0,wins:0,losses:0,scope:"Practice preview"});
+          if (p === "/api/accounts/101/topbot/audit") return json({items:[],next_before:null,storage:"Fixture"});
+          if (practiceAccount && p.startsWith("/api/bots")) {
+            const config = {id:44,account_id:101,enabled:false,provider:"projectx",strategy_type:"topbot_adaptive",
+              contract_id:id,symbol:"MNQ",timeframe_unit:"minute",timeframe_unit_number:5,execution_mode:"live",
+              strategy_params:{revision:"qqq_wall_reclaim_v2",practice_auto_resume:true,exit_mode:"fixed"}};
+            if (p === "/api/bots") return json({items:[config]});
+            if (p === "/api/bots/runtime/status") return json({start_admission:{live:{allowed:true}}});
+            if (p === "/api/bots/44/activity") return json({config,runs:[],decisions:[],risk_events:[],order_attempts:[],
+              practice_review:{version:"a".repeat(32),provider_name:"PRAC-V2-111-101",approved:false,
+                expires_at:"2026-12-30T19:30:00Z",session_ends:["2026-12-30T19:30:00Z","2026-12-31T19:30:00Z"]}});
+          }
           if (p === "/api/accounts" && practiceAccount) return json([101,102].map(id=>({
             id,name:"Practice",provider_name:"Practice",trade_data_source:"projectx",
             balance:50000,account_state:"ACTIVE",status:"ACTIVE",provider_data_stale:false,
@@ -644,6 +657,14 @@ async function preview() {
     await page.getByLabel("Terminal account",{exact:true}).selectOption("102");
     await strip.getByText("Unavailable",{exact:true}).waitFor();
     assert.doesNotMatch(await strip.innerText(),/Short 2|540\.00/);
+    await page.goto(origin+"/bot?account=101");
+    await page.getByRole("button",{name:"Review practice account"}).click();
+    await page.getByText(/After a verified deployment/).waitFor();
+    await page.screenshot({path:path.join(folder,"practice-review.png"),animations:"disabled"});
+    await page.getByRole("combobox",{name:"Entry schedule"}).selectOption("2");
+    await page.getByRole("button",{name:"Approve 2 sessions"}).waitFor();
+    await page.screenshot({path:path.join(folder,"practice-schedule.png"),animations:"disabled"});
+    await page.getByRole("button",{name:"Cancel",exact:true}).click();
     assert.deepEqual(errors, []);
     console.log("Preview passed", captures.length, "captures");
   } finally {

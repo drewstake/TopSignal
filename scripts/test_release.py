@@ -320,6 +320,81 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             host.check_gate_snapshot(after, before, True, allow_restart_disarm=True)
 
+    def test_practice_capture_requires_live_review_and_uses_exact_dates(self):
+        candidate = dict(config_id=1, run_id=2, account_id=3, name="PRAC-V2-111-222", scheduled=True)
+        observed = dict(configs={"1": dict(enabled="True", order_size="1", updated_at="old")},
+                        runs={"1": dict(id=2)}, accounts=[dict(account_id=3, orders=0, positions=0)])
+        dates = ["2026-12-24T18:00:00Z", "2026-12-28T19:30:00Z"]
+        review = dict(approved=True, provider_name=candidate["name"], expires_at=dates[-1], session_ends=dates)
+        activity = dict(config=dict(enabled=True), runs=[dict(id=2, status="running", dry_run=False)],
+                        profit_guard=dict(available=True, trigger=None, error=None), practice_review=review)
+        with patch.object(host, "local_headers"), patch.object(host, "practice_read", return_value=activity) as read:
+            def capture():
+                return host.capture_practice(candidate, observed, "ship-1")
+            self.assertEqual(capture()["ends"], dates)
+            self.assertEqual(capture()["settings"], {"order_size": "1"})
+            for fields in ({"approved": False}, {"session_ends": []}, {"expires_at": dates[0]},
+                           {"provider_name": "EXPRESS-V2-111-222"}):
+                with patch.dict(review, fields):
+                    self.assertIsNone(capture())
+            with patch.dict(activity["profit_guard"], trigger="daily_loss_limit_reached"):
+                self.assertIsNone(capture())
+            with patch.dict(activity["runs"][0], id=4):
+                self.assertIsNone(capture())
+            with patch.dict(observed["accounts"][0], orders=1):
+                self.assertIsNone(capture())
+            activity["practice_review"] = None
+            self.assertIsNone(capture())
+            candidate["scheduled"] = False
+            stats = dict(account_id=3, exit_settings=dict(open_trades=[], future_entries=dict(
+                bot_enabled=True, reviewed_entry_cutoff=dates[0])))
+            read.side_effect = [activity, stats]
+            self.assertEqual(capture()["ends"], dates[:1])
+            stats["exit_settings"]["future_entries"]["reviewed_entry_cutoff"] = None
+            read.side_effect = [activity, stats]
+            self.assertIsNone(capture())
+
+    def test_practice_handoff_is_one_shot_and_requires_all_receipts(self):
+        dates = ["2030-01-02T19:30:00+00:00"]
+        transfer = dict(release="ship-1", config_id=1, run_id=2, account_id=3, ends=dates)
+        config = dict(release_id="ship-1")
+        before = dict(practice=transfer, configs={"1": {"enabled": "True"}}, config_sha256="old",
+                      runs={"1": dict(id=2, status="running", dry_run=False)})
+        after = dict(configs={"1": {"enabled": "False"}}, config_sha256="new", restart_disarmed=True,
+                     runs={"1": dict(id=2, status="stopped", dry_run=False, stop_reason="worker_restart_requires_rearm")},
+                     unresolved_attempts=0, accounts=[dict(positions=0, orders=0, simulated=True, can_trade=True)])
+        for name, obj in (("broker-before", before), ("broker-latest", after), ("practice-stopped", transfer),
+                          ("recording-verification", {"verified": False})):
+            host.write_json(self.root / (name + ".json"), obj)
+        def finish():
+            return host.resume_practice(self.root, config, "a" * 32)
+        with patch.object(host, "local_headers", return_value={}), patch.object(host, "urlopen") as send, \
+                patch.object(host, "practice_read") as read:
+            with self.assertRaises(ValueError):
+                finish()
+            (self.root / "task-after.xml").touch()
+            with self.assertRaises(ValueError):
+                finish()
+            host.write_json(self.root / "recording-verification.json", {"verified": True})
+            with patch.dict(after["accounts"][0], positions=1):
+                host.write_json(self.root / "broker-latest.json", after)
+                with self.assertRaises(ValueError):
+                    finish()
+            host.write_json(self.root / "broker-latest.json", after)
+            send.assert_not_called()
+            send.return_value.__enter__.return_value.read.return_value = json.dumps(
+                {"run_id": 3, "previous_id": 2, "status": "running"})
+            heartbeat = host.datetime.fromtimestamp(host.time.time() + 5, host.timezone.utc).isoformat()
+            read.return_value = dict(config={"enabled": True}, practice_review=dict(
+                approved=True, session_verified=False, session_ends=["2030-01-02T19:30:00Z"]),
+                runs=[dict(id=3, account_id=3, dry_run=False, status="running",
+                             last_heartbeat_at=heartbeat)])
+            self.assertEqual(finish()["run_id"], 3)
+            with self.assertRaises(FileExistsError):
+                finish()
+            self.assertEqual(send.call_count, 1)
+            self.assertEqual(json.loads(send.call_args.args[0].data), {"nonce": "a" * 32})
+
     def test_independent_recording_rejects_restart_loss_stale_status_and_regression(self):
         before = {"pid": 123, "capture_id": "capture", "rejected_events": 0, "errors": 0, "durable_events": 100}
         host.check_independent_recording(before, dict(before, durable_events=101))

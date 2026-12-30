@@ -151,6 +151,7 @@ function TopBotDashboard({ accountId, pending, unavailable, demoMode, emergency 
         </div>
         <BotRunControl accountId={reportAccount} stopId={monitor.stopId}
           configId={monitor.bot?.id} review={monitor.activity?.practice_review}
+          resumeAfterDeployment={monitor.bot?.strategy_params?.practice_auto_resume === true}
           startBlock={emergency && emergency.phase !== "confirmed" ? "Emergency flatten pending or unconfirmed." : monitor.startBlock}
           demoMode={demoMode} onChanged={monitor.refreshStatus} />
       </div>

@@ -236,8 +236,23 @@ diagnosis and separately reviewed transitions.
   stops a provider-routing run with `worker_restart_requires_rearm` and disables
   its configuration. It requires the same run ID and unchanged trading settings;
   only the enabled flag and update timestamp may change. This is never accepted
-  before the switch. Deployment never rearms trading: explicitly restart it from
-  the control UI after reconciling the account if that safeguard applies.
+  before the switch.
+- Only after a full switch passes host and viewing-PC verification can `ship`
+  continue the single running, opted-in, host-pinned Practice bot. It takes
+  the exact dates and cutoffs from the outgoing process's active review.
+  The clean stop must release the lease. The new worker must have stopped
+  the same run itself. The receiving API checks the unchanged settings, host
+  pin, account, delivery, exposure, pending orders, daily limits and worker
+  admission again. Each remaining window needs fresh opening checks.
+  Today-only approval never carries into tomorrow. Preparation, rollback,
+  dashboard publication and unrelated restarts cannot initiate a transfer.
+- The protected stage holds `practice-stopped.json` for an eligible stop,
+  `practice-attempt.json` before the single request and `practice-resumed.json`
+  after confirmation. The temporary service-readable copy is removed after
+  the request. The handoff expires five minutes after capture. If confirmation
+  fails, check Bot activity and reconcile the account. Never replay a start
+  or roll back a verified release because a response was lost. A stopped
+  bot needs a fresh owner review and Start from the dashboard.
 - Verify actual frontend bytes, API liveness/readiness, worker health, broker
   configuration, independent recorder PID, all other TopSignal task definitions,
   and three recording observations over 20 seconds. Missing recording, new

@@ -4,6 +4,7 @@ import type { BotActivity } from "../../lib/types";
 import { easternTime, lastWallEntry } from "./topBotPresentation";
 
 type Props = {
+  resumeAfterDeployment?: boolean;
   accountId: number; configId: number; review: NonNullable<BotActivity["practice_review"]>;
   busy: boolean; blocked: boolean;
   onChange: (body: Parameters<typeof botsApi.reviewTopBot>[1]) => Promise<void>;
@@ -20,7 +21,7 @@ export function PracticeSchedule({ review }: Pick<Props, "review">) {
     from 9:30 AM ET on {dates.map(day).join(" · ")}. Stopping cancels the schedule.</small>;
 }
 
-export function PracticeReview({ accountId, configId, review, busy, blocked, onChange }: Props) {
+export function PracticeReview({ accountId, configId, review, busy, blocked, onChange, resumeAfterDeployment }: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [owner, setOwner] = useState(false);
   const [direct, setDirect] = useState(false);
@@ -45,7 +46,7 @@ export function PracticeReview({ accountId, configId, review, busy, blocked, onC
     </button>
     <dialog className="practice-review" ref={dialog} aria-labelledby="practice-heading">
       <h2 id="practice-heading">Review practice account</h2>
-      <p>Check account {accountId} in TopstepX.{!count && " A service restart clears approval."}</p>
+      <p>Check account {accountId} in TopstepX.</p>
       {dates.length > 0 && <label className="practice-sessions">Entry schedule
         <select value={count} onChange={e => {
           setCount(Number(e.target.value)); setAutomatic(false); setOwner(false); setDirect(false); setNoCopy(false);
@@ -56,13 +57,16 @@ export function PracticeReview({ accountId, configId, review, busy, blocked, onC
         </select>
       </label>}
       {count > 0 ? <>
-        <p>Scanning starts at 9:30 AM ET after account checks. A manual stop, restart or safety block cancels the remaining dates.</p>
+        <p>Scanning starts at 9:30 AM ET after account checks.</p>
         <table><thead><tr><th>Session</th><th>Last entry</th><th>Cutoff</th></tr></thead>
           <tbody>{selected.map(date => <tr key={date}>
             <td>{day(date)}</td><td>{lastWallEntry(date)}</td><td>{easternTime(Date.parse(date))}</td>
           </tr>)}</tbody></table>
       </> : expires_at ? <p><strong>Last entry {lastWallEntry(expires_at)}.</strong> TopBot reserves the final 126 seconds.</p>
         : <p>Today’s entries are closed. Choose the dates you want to approve.</p>}
+      <p>{resumeAfterDeployment
+        ? "After a verified deployment, a running bot can resume on the remaining approved dates if all checks pass. A manual stop, safety block or unexpected restart cancels the schedule."
+        : "A manual stop, safety block or restart clears approval."}</p>
       <p>A trade with a verified stop and target stays open when entry approval ends. TopBot manages it until a stop, target, risk limit or the safety close at 4:07 PM ET on regular days. Short sessions close earlier.</p>
       <label><input type="checkbox" checked={owner} onChange={e => setOwner(e.target.checked)} />
         <span>I own {review.provider_name} and verified it is a Practice account.</span></label>

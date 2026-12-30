@@ -278,6 +278,14 @@ if ($LASTEXITCODE) {{exit $LASTEXITCODE}}
 """)
         return json.loads(result.splitlines()[-1])
 
+    def resume_practice(self, release, directory, bundle):
+        result = self.ps(self.identity + f"""
+if ($r -ine {ps_quote(release)}) {{throw 'Serving release changed after verification'}}
+& {ps_quote(directory + '/release-host.ps1')} -Phase ResumePractice -Stage {ps_quote(directory)} -CIReceiptHash {ps_quote(sha256(bundle / 'bootstrap/ci.json'))} -BundleHash {ps_quote(sha256(bundle / 'manifest.json'))}
+if (-not $?) {{exit 1}}
+""")
+        return json.loads(result.splitlines()[-1])
+
     def dashboard(self, action, state, folder, target, digest):
         directory = self.staging + "/" + folder
         args = " ".join(map(ps_quote, [action, state["release"], self.staging + "/" + Path(state["release"]).name,
@@ -747,4 +755,8 @@ $files=if (Test-Path -LiteralPath $receipt) {{Get-Content -Raw -LiteralPath $rec
                 raise ValueError("Unexpected serving identity after full switch")
             verify_page(after["files"], None)
     timing.verified()
+    if not fast:
+        with timing.step("confirm Practice continuation after verified full switch"):
+            timing.data["practice"] = host.resume_practice(after["release"], directory, bundle)
+            timing.report("Practice " + json.dumps(timing.data["practice"]))
     print(f"Refresh peteamdpc. Verified {revision}. Timing: {timing.path}")

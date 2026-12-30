@@ -216,6 +216,7 @@ it("requires all three confirmations and a separate Start after a new account po
   expect(screen.getByText(/verified stop and target stays open when entry approval ends/)).toBeTruthy();
   expect(screen.getByText(/safety close at 4:07 PM ET on regular days.*Short sessions close earlier/)).toBeTruthy();
   expect(screen.getByText(/Last entry 2:27:54 PM ET/)).toBeTruthy();
+  expect(screen.getByText(/restart clears approval/)).toBeTruthy();
   const approve = screen.getByRole("button", { name: "Approve until 2:30 PM ET" }) as HTMLButtonElement;
   expect(screen.queryByRole("button", { name: "Start practice bot" })).toBeNull();
   const boxes = screen.getAllByRole("checkbox");
@@ -265,12 +266,13 @@ it("requires exact dates and a separate versioned Start for automatic Practice e
   });
   const props = { accountId: 123, configId: 44, stopId: null, startBlock: null, demoMode: false, onChanged: vi.fn() };
   const session_ends = ["2026-12-24T18:00:00Z", review.expires_at];
-  const view = render(<BotRunControl {...props} review={{...review, expires_at: null, session_ends}} />);
+  const view = render(<BotRunControl {...props} resumeAfterDeployment review={{...review, expires_at: null, session_ends}} />);
   const dialog = view.container.querySelector("dialog")!;
   dialog.showModal = () => { dialog.open = true; };
   dialog.close = () => { dialog.open = false; };
   fireEvent.click(screen.getByRole("button", { name: "Review practice account" }));
   const select = screen.getByRole("combobox", { name: "Entry schedule" });
+  expect(screen.getByText(/verified deployment.*remaining approved dates.*unexpected restart/)).toBeTruthy();
   expect((screen.getByRole("button", { name: "Approve dates" }) as HTMLButtonElement).disabled).toBe(true);
   fireEvent.change(select, { target: { value: "1" } });
   for (const box of screen.getAllByRole("checkbox")) fireEvent.click(box);

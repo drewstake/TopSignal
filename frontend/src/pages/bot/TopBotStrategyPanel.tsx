@@ -54,12 +54,13 @@ const duration = (value: number | null | undefined) => value == null ? "—" : `
 const number = (value: number | undefined) => value == null ? "—" : value.toFixed(2);
 
 type RunProps = {
+  resumeAfterDeployment?: boolean;
   configId?: number; review?: BotActivity["practice_review"];
   accountId: number | null; stopId: number | null; startBlock: string | null;
   demoMode: boolean; onChanged: (confirmedStopId?: number | null) => void;
 };
 
-export function BotRunControl({ accountId, configId, review, stopId, startBlock, demoMode, onChanged }: RunProps) {
+export function BotRunControl({ accountId, configId, review, stopId, startBlock, demoMode, onChanged, resumeAfterDeployment }: RunProps) {
   const [actionError, setActionError] = useState<string | null>(null);
   const [pending, setPending] = useState<"start" | "stop" | "review" | null>(null);
   const action = useRef(0);
@@ -123,6 +124,7 @@ export function BotRunControl({ accountId, configId, review, stopId, startBlock,
     {stopId != null && review && <PracticeSchedule review={review} />}
     {reviewing && <PracticeReview key={`${accountId}:${configId}:${review.version}:${review.expires_at}:${review.session_ends}`}
       accountId={accountId} configId={configId} review={review} busy={busy} blocked={startBlock !== null}
+      resumeAfterDeployment={resumeAfterDeployment}
       onChange={changeReview} />}
     {controlNote && disabled && !busy && <small>{controlNote}</small>}
     {actionError && <p role="alert" className="text-sm text-app-negative">{actionError}</p>}

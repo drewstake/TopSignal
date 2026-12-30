@@ -1,7 +1,5 @@
-"""A stopped TopBot may be reviewed by its trusted owner in the single API process.
-
-The protected host pin identifies a candidate, never a grant. No restart recovery,
-manual tests or other strategies can consume this short-lived review.
+"""Owner reviews for the pinned Practice bot. Only a verified release may
+transfer the unexpired dates of an already-running, opted-in review.
 """
 from dataclasses import dataclass, replace
 from datetime import datetime, time, timedelta, timezone
@@ -307,16 +305,27 @@ def has_schedule(config):
         return bool(_review and _review.sessions and _review.scope.config_id == config.id)
 
 
-def bind_start(prepared, run):
+def bind_start(prepared, run, *, deployment=None):
     """Consume the review once. The database marker alone never permits an entry."""
-    global _review
+    global _review, _version
     review, started = prepared
     with _lock:
         now = _now()
-        if (_current(review.scope, now) is not review or not 0 <= monotonic() - started <= 10
+        if (not 0 <= monotonic() - started <= 10
                 or run.dry_run or not run.id or (str(run.user_id), run.account_id, run.bot_config_id)
                 != (review.scope.owner, review.scope.account_id, review.scope.config_id)):
             raise ValueError(practice.DENIED)
+        if deployment is None:
+            if _current(review.scope, now) is not review:
+                raise ValueError(practice.DENIED)
+        else:
+            # Never publish a transferable approval to the ordinary Start route.
+            deployment.check_binding(review, now, _version, _review)
+            topbot_audit.record(review.scope.owner, run.account_id, "practice_deployment_binding",
+                                run_id=run.id, previous_run_id=deployment.previous_id,
+                                config_id=run.bot_config_id, sessions=review.sessions)
+            run.raw_state = {**run.raw_state, "deployment_from_run": deployment.previous_id}
+            _version = uuid4().hex
         run.raw_state = {**run.raw_state, "practice_schedule": True}
         topbot_audit.record(review.scope.owner, run.account_id, "practice_schedule_started",
                             config_id=run.bot_config_id, run_id=run.id, sessions=review.sessions)

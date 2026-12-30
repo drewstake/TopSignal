@@ -3194,6 +3194,35 @@ def review_account_topbot(account_id: int, payload: PracticeReviewIn, db: Sessio
         db.rollback()
 
 
+@app.post("/api/bots/resume-practice-deployment")
+def resume_practice_deployment(payload: dict[str, str], db: Session = Depends(get_db)):
+    """Consume only the administrator's one-shot handoff for this worker."""
+    from .services import practice_accounts, practice_deployment
+    user = get_authenticated_user_or_default()
+    if user.claims.get("amr") != ["trusted_device"] or set(payload) != {"nonce"}:
+        raise HTTPException(status_code=403, detail=practice_accounts.DENIED)
+    try:
+        transfer = practice_deployment.claim(payload["nonce"], _bot_worker_runtime)
+        body = BotStartIn(dry_run=False, confirm_live_order_routing=True, continuous=True)
+        _validate_bot_start_admission(db, body)
+        client = _projectx_client_for_user_without_open_transaction(db, user_id=user.user_id)
+        transfer.probe(db, client)
+        _validate_bot_start_admission(db, body)
+        result = start_bot_run(db, user_id=user.user_id, bot_config_id=transfer.data["config_id"],
+                               client=client, dry_run=False, continuous=True,
+                               confirm_live_order_routing=True, deployment=transfer)
+        db.commit()
+        return {"run_id": result.run.id, "previous_id": transfer.previous_id, "status": result.run.status}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        # A lost response after commit must never prompt another start.
+        logger.warning("practice_deployment_not_confirmed", extra={"error_type": type(exc).__name__})
+        raise HTTPException(status_code=409, detail=practice_accounts.DENIED) from exc
+    finally:
+        db.rollback()
+
+
 @app.post("/api/accounts/{account_id}/topbot/start", response_model=BotEvaluationOut)
 def start_account_topbot(
     account_id: int,

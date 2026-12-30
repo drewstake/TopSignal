@@ -154,6 +154,7 @@ class BotWorkerRuntime:
         self.settings = settings or BotWorkerSettings.from_env()
         host = socket.gethostname()[:64] or "unknown-host"
         self.owner_id = f"{host}:{os.getpid()}:{uuid4()}"
+        self.deployment_stop = None
         self._stop_event = asyncio.Event()
         self._entry_event = asyncio.Event()
         self._wall_reads = WorkerReadConnection()
@@ -461,9 +462,13 @@ class BotWorkerRuntime:
 
         with self.session_factory() as db:
             if startup_recovery:
-                _disarm_recovered_live_runs(db, now=now)
+                self.deployment_stop = None
+                stopped = _disarm_recovered_live_runs(db, now=now)
             run_ids = _select_latest_running_run_ids(db, now=now)
             db.commit()
+            if startup_recovery:
+                # This is evidence of this worker's own stop, never permission to run.
+                self.deployment_stop = stopped
             unresolved = _unresolved_live_submission_count(db)
             active_users = {
                 str(user_id) for (user_id,) in db.query(BotRun.user_id).filter(
@@ -1999,7 +2004,7 @@ def _practice_auto_resume_authorized(run: BotRun, config: BotConfig) -> bool:
             and practice_accounts.reviewed_name(run.user_id, run.account_id) is not None)
 
 
-def _disarm_recovered_live_runs(db: Session, *, now: datetime) -> None:
+def _disarm_recovered_live_runs(db: Session, *, now: datetime) -> tuple | None:
     """Keep opted-in TopBot runs pending fresh practice verification; disarm others.
 
     Ordinary live confirmation alone never grants restart authorization.
@@ -2009,6 +2014,7 @@ def _disarm_recovered_live_runs(db: Session, *, now: datetime) -> None:
     """
 
     recovery_reason = "worker_restart_requires_rearm"
+    stopped = None
     # Only the live authorizations observed on entry belong to this recovery.
     # A new explicit start may finish while we wait for a config lock below.
     running_live_ids = [
@@ -2061,6 +2067,12 @@ def _disarm_recovered_live_runs(db: Session, *, now: datetime) -> None:
                 state["phase"] = "resume_validation"
                 run.raw_state = state
                 continue
+            if (len(running_live_ids) == 1 and latest_run.id == run.id
+                    and practice_accounts.review_config(config)
+                    and config.strategy_params.get("practice_auto_resume") is True
+                    and _run_disarm_reason(run, config) is None and not run.last_error
+                    and not run.raw_state.get("instrument_pause") and not run.raw_state.get("practice_auto_resume_pending")):
+                stopped = (run.id, config.id, now, practice_session._version)
             transition_bot_run(run, "stopped", reason=recovery_reason, now=now)
             state = dict(run.raw_state) if isinstance(run.raw_state, dict) else {}
             state["live_routing_confirmed"] = False
@@ -2078,6 +2090,7 @@ def _disarm_recovered_live_runs(db: Session, *, now: datetime) -> None:
             config.enabled = False
             config.updated_at = now
     db.flush()
+    return stopped
 
 
 def _select_latest_running_run_ids(db: Session, *, now: datetime) -> list[int]:
