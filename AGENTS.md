@@ -91,21 +91,25 @@ or deployment storage.
 
 # Trading clip editing style
 
-Use the final **Day 11 HD** edit as the default for recorded trades unless
+Use the final **Day 11 HD** chart edit as the default for recorded trades unless
 the user requests a change. The local reference is
 `~/Videos/TikTok Uploads/2026-12-21 MNQ Short/Day 11 - December 21 - 33s HD.mp4`.
 The music is added in TikTok Studio.
 
-## Ask for screenshots first
+## Capture the closing screenshots
 
-At the start of each new trade edit, ask for both current screenshots together.
-If the user already supplied one or both for this trade, ask only for what is missing.
+For each new trade edit, open https://topstepx.com/stats in the user's
+signed-in browser and capture two fresh, full-resolution PNGs yourself.
+If sign-in is required, let the user sign in and then resume capture.
 
-> Can you send the updated P&L calendar and the expanded five-XFA dropdown for this trade? Original full-resolution PNGs work best. Please include the monthly P&L, weekly totals and all five balances.
+1. Capture the P&L calendar for the trade's month with the correct trading
+   date, daily result, weekly totals and monthly P&L visible.
+2. Expand the account dropdown and capture all five XFA labels and balances
+   together without switching accounts.
 
-You can prepare the chart while waiting. Use the user's screenshots for the
-ending. Wait for both before finishing the video. Never reuse an earlier trade's
-screenshots or substitute browser captures unless the user asks.
+Verify both screenshots match the trade before finishing the video. Never
+reuse screenshots from a previous trade. Keep private originals outside
+the upload folder and mask every account number before scaling or export.
 
 ## Recording and 33-second edit
 
@@ -171,22 +175,22 @@ paths and remove Day 14's file replacement logic from the delivery step.
    that camera changes preserve candle values and execution timing. Adapt
    `day14_final.py`, `render_day14.py` and `verify_day14.py` for the new
    screenshots, masks and event times. Check the exported order changes and
-   fills at native size, the single voice cue at the exit (frame 1710 at
-   28.5 seconds), and all 180 ending frames.
+   fills at native size, the voice cues at each limit fill and the exit
+   (normally frame 1710 at 28.5 seconds), and all 180 ending frames.
    Save the verified MP4 and `Description.txt` in a new dated folder under
    `~/Videos/TikTok Uploads/`. Follow the ending, sound and draft rules below.
 
 ## Final three seconds
 
-- Match the layout in `~/Videos/Trade Editing/2026-12-20 18-35-34/Full trade/Day 11 - XFA and calendar.png`. Show both screenshots together, static and without added text. Preserve their aspect ratios and use the original PNGs directly to avoid compression blur.
-- Center the expanded five-XFA dropdown in the top 1,000 pixels on `#22262F`. Day 11 used a 972 × 927 image at x=54, y=20. Cover every account number with an opaque gray mask before scaling. Fit the masks to the new screenshot and keep all five balances and account labels visible.
-- Place the P&L calendar in the lower 920 pixels on `#2A292F`. Center the monthly P&L heading and the grid. Keep the grid at native resolution when it fits. Day 11 used a 994-pixel-wide grid. Remove the entire Sunday column if present and keep Monday through Friday and the weekly totals.
-- Inspect an exported frame at full size. Verify that all identifiers are covered, balances and calendar figures are legible, and the screenshots match this trade.
+- Use `~/Videos/Trade Editing/Ending layout/Approved ending.png` as the layout reference for every recorded or reconstructed trade. Always use fresh PNGs for the actual content. Hold the 1080 × 1920 frame static for the last three seconds (180 frames at 60 fps) with no added text.
+- Fill the top 1,000 pixels with `#22262F`. Place the 960 × 921 expanded five-XFA dropdown at x=60, y=20. Capture the 320 × 307 dropdown area at 3× resolution. Fit opaque `#4F525A` masks to the current account numbers before any resizing. Keep all five labels and balances visible.
+- Fill the lower 920 pixels with `#2A292F`. Place the 994 × 767 P&L calendar at x=43, y=1050. Center the monthly P&L heading above the native-resolution grid. Keep the month, Monday through Friday and weekly totals. Crop out Sunday and the Today button.
+- Compose the two prepared PNGs with `~/Videos/Trade Editing/Ending layout/compose.py` using the masked dropdown, cropped calendar and output PNG paths in that order. Match the reference framing with cropping or background padding and preserve aspect ratios. Inspect an exported frame at full size for alignment, legibility, correct figures and complete account masking.
 
 ## Sound and caption
 
 - For every recorded or reconstructed trade, use `~/Videos/Trade Editing/Order filled - Slower and softer.wav`. The file already has 0.9× speed, natural pitch and a 5 dB volume reduction. Use it as-is, including when adapting older editing scripts.
-- Check the source audio first. Replace any other fill announcements and verify that the new “Order filled” cue plays exactly once, starting on the frame where the position closes.
+- Check the source audio first and replace any existing fill announcements. Start “Order filled” on the first frame of each distinct limit fill, including entries and scale-ins, and on the frame where the position closes. Use one cue for contracts filled together and one for a limit that also closes the position. Skip pending orders, changes and cancellations. Verify each cue against the exported frames.
 - Keep the voice in the MP4. Use TikTok Sounds for the standard version of “snowfall” by Øneheart & reidenshi at −13 dB with no fade-in. Start the three-second fade-out on the first calendar frame and reach silence on the final frame. Check that the announcement is clear over the music.
 - Include a copy-ready caption with every trade video. Match `Day 11 | December 21, 2026 | +$1,298 | +108.75 points #daytrading #nq`. Continue from the last posted trading day. Use the calendar trade date, signed net dollars rounded to whole dollars with the sign before the dollar symbol, and signed points with any fractional points retained. Omit account count and size.
 
@@ -205,7 +209,7 @@ draft. Honor any request to keep the edit local.
    hashtags from `Description.txt`.
 3. Add the standard “snowfall” by Øneheart & reidenshi from the user's
    TikTok Sounds library. Apply the volume and fades in **Sound and caption**
-   and keep the slower, softer “Order filled” cue audible.
+   and keep each slower, softer “Order filled” cue audible.
 4. Save the edit and choose **Save draft**. Verify the saved clip, caption
    and sound settings before reporting it ready. Share the draft link when
    available and flag any unfinished steps.
