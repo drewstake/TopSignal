@@ -11,7 +11,7 @@ from urllib.parse import urlencode, urlparse, parse_qsl, urlunparse
 
 import websockets
 
-from .projectx_client import ProjectXClient, _retry_after_seconds, validate_projectx_url
+from .projectx_client import ProjectXClient, validate_projectx_url
 from .projectx_market_session import http_status, market_frame, market_token, reject_market_token
 
 if TYPE_CHECKING:
@@ -381,17 +381,7 @@ class ProjectXHubRunner:
                 # Match the depth stream's bounded auth recovery. A cached
                 # token must not trap a recorder in rejected reconnects all day.
                 # The client's compare-and-clear preserves any newer login.
-                status = http_status(exc)
-                delay = backoff_seconds
-                if status in {429, 503}:
-                    # A rate or availability response isn't a revoked login.
-                    headers = getattr(getattr(exc, "response", None), "headers", None)
-                    try:
-                        wait = _retry_after_seconds(headers.get("Retry-After")) if headers else None
-                    except (LookupError, ValueError):
-                        wait = None
-                    delay = max(delay, wait or 0.)
-                elif stream_kind == "market" and token is not None and status in {401, 403}:
+                if stream_kind == "market" and token is not None and http_status(exc) in {401, 403}:
                     await asyncio.to_thread(lambda: reject_market_token(self._client_factory(), token))
                 elif (failures_without_stable_connection == 3 and token is not None and
                       (stream_kind != "market" or not os.getenv("TOPSIGNAL_DEPTH_RECORDER_STATUS"))):
@@ -399,18 +389,14 @@ class ProjectXHubRunner:
                         await asyncio.to_thread(self._invalidate_access_token, token)
                     except Exception as refresh_error:
                         logger.warning("[hubs] token refresh unavailable error_type=%s", type(refresh_error).__name__)
-                # Only numeric protocol codes, never peer-provided reasons or URLs.
-                close = getattr(getattr(exc, "rcvd", None), "code", None)
                 logger.warning(
-                    "[hubs] disconnected kind=%s retry_in=%.1fs error_type=%s reason=%s status=%s close=%s",
+                    "[hubs] disconnected kind=%s retry_in=%.1fs error_type=%s reason=%s",
                     stream_kind,
-                    delay,
+                    backoff_seconds,
                     type(exc).__name__,
                     exc.reason_code if isinstance(exc, SignalRProtocolError) else "transport_or_dispatch",
-                    int(status) if isinstance(status, int) else None,
-                    int(close) if isinstance(close, int) else None,
                 )
-                await asyncio.sleep(delay)
+                await asyncio.sleep(backoff_seconds)
                 backoff_seconds = min(self._reconnect_max_seconds, backoff_seconds * 2.0)
 
     async def _send_keepalives(self, websocket: Any) -> None:

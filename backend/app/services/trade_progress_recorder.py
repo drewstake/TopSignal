@@ -141,11 +141,14 @@ class _RecorderStarts:
         self.next_start = 0.
         self.recovery_until = 0.
 
-    def slow_snapshots(self):
-        # One market disconnect wakes every account. Spread passive reads
-        # across recovery without holding up the worker or its protection reads.
+    def slow_snapshots(self, retry_after=None):
+        # Disconnects wake all affected accounts. Spread passive reads without
+        # holding up the worker or its protection reads. A shorter hint on a
+        # second failed read must not shorten the first cooldown.
         with self.lock:
-            self.recovery_until = monotonic()+15
+            now = monotonic()
+            self.next_start = max(self.next_start, now+(retry_after or 0.))
+            self.recovery_until = max(self.recovery_until, self.next_start+15)
 
     def wait(self, stopping, deadline=None):
         while not stopping.is_set():
@@ -250,6 +253,8 @@ class AccountRecorder:
         self.runtime = StreamingRuntime(tracker=self.tracker, runner=AccountRecordingHub(
             tracker=self.tracker, client_factory=client_factory, user_id=owner, account_id=account,
             market_hub_url="" if market else "https://rtc.topstepx.com/hubs/market", track_positions=True,
+            # The worker has the first reconnect. Keep per-owner spacing too.
+            reconnect_base_seconds=2. if market else 1.,
             on_connection=self.connection,
             on_archive_event=self.broker_event))
         self.thread = threading.Thread(target=self.run, name="trade-progress-writer", daemon=True)
@@ -279,6 +284,8 @@ class AccountRecorder:
             with self.metrics_lock:
                 self.metrics['reconnects'] += stream in self.seen_connections
                 self.seen_connections.add(stream)
+        elif stream == "user" and self.market is not None:
+            self.market.snapshot_starts.slow_snapshots()
         self.submit("connection", (stream, reason.startswith("connected")))
         self.refresh.set()
 
@@ -347,7 +354,7 @@ class AccountRecorder:
                 provider = isinstance(exc, ProjectXClientError)
                 status = exc.status_code if provider and type(exc.status_code) is int else None
                 if self.market is not None and status in (429, 502, 503, 504):
-                    self.market.snapshot_starts.slow_snapshots()
+                    self.market.snapshot_starts.slow_snapshots(exc.retry_after_seconds)
                 logger.warning("trade_progress_snapshot_failed error_type=%s status_code=%s "
                                "reason=%s reset=%s elapsed_ms=%d",
                                type(exc).__name__, status, projectx_error_reason_code(exc) if provider else "local",

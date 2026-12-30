@@ -217,6 +217,29 @@ def test_disconnect_paces_only_this_owners_passive_requests_then_expires(monkeyp
     assert market.snapshot_starts.next_start == 116.15
 
 
+def test_passive_reconnect_and_provider_delay_do_not_block_other_reads(monkeypatch):
+    now = [10.]
+    monkeypatch.setattr(progress, "monotonic", lambda: now[0])
+    class Limited:
+        def search_open_positions(self, *, account_id):
+            raise px.ProjectXClientError("limited", status_code=503, retry_after_seconds=25.)
+    market = progress.SharedRecorderMarket("owner", client)
+    worker = progress.AccountRecorder("owner", 1, {}, Limited, market=market)
+    assert worker.runtime.runner._reconnect_base_seconds == 2.
+    worker.connection("user", "disconnected_ConnectionClosedError")
+    assert market.snapshot_starts.wait(Event())
+    assert market.snapshot_starts.next_start == 10.75
+    monkeypatch.setattr(worker.refresh, "wait", lambda _: worker.request_stop())
+    worker.reconcile()
+    now[0] += 1
+    market.snapshot_starts.slow_snapshots(2.)
+    assert market.snapshot_starts.next_start == 35.
+    assert market.user_starts.wait(Event()) and market.user_starts.next_start == 12.
+    now[0] = 35.
+    assert market.snapshot_starts.wait(Event())
+    assert market.snapshot_starts.next_start == 35.75
+
+
 def test_only_broker_reads_reserve_connect_time_and_never_retry_http(monkeypatch):
     calls = []
     def send(req, *, deadline, **kwargs):
