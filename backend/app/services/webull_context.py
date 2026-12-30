@@ -13,7 +13,7 @@ import time
 from time import perf_counter
 import zlib
 
-from . import collection_host, context_feed, qqq_health
+from . import collection_host, collection_wal, context_feed, qqq_health
 from .collection_diagnostics import diagnostics
 from .context_options import ContextOptions
 from .context_participation import Participation, equity_session
@@ -71,7 +71,7 @@ class Archive:
         db = self.db
         if db.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
             raise OSError("WAL unavailable")
-        db.execute("PRAGMA synchronous=FULL")
+        collection_wal.configure(db)
         page = db.execute("PRAGMA page_size").fetchone()[0]
         if db.execute(f"PRAGMA max_page_count={LIMIT//page}").fetchone()[0] > LIMIT//page:
             raise OSError("Context capacity")

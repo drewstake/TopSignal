@@ -143,6 +143,31 @@ def test_rejected_reconnects_refresh_cached_token_once_without_resetting_backoff
     assert delays == [1, 2, 4, 8, 16, 30, 30]
 
 
+def test_service_backoff_respects_provider_delay_without_login_churn(monkeypatch, caplog):
+    from types import SimpleNamespace
+    client = Mock()
+    client.get_access_token.return_value = "sensitive-fixture"
+    waits = []
+    def denied(*_args, **_kwargs):
+        exc = ConnectionError("private-provider-message")
+        exc.response = SimpleNamespace(status_code=429, headers={"Retry-After": "45"})
+        raise exc
+    async def sleep(seconds):
+        waits.append(seconds)
+        if len(waits) == 4:
+            raise asyncio.CancelledError
+    monkeypatch.setattr(projectx_hubs_module, "_open_hub", denied)
+    monkeypatch.setattr(projectx_hubs_module.asyncio, "sleep", sleep)
+    runner = ProjectXHubRunner(tracker=StreamingPnlTracker(), client_factory=lambda: client,
+                              user_id="owner", account_id=1, user_hub_url="wss://example.test/hub")
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(runner._consume_hub("user", "wss://example.test/hub"))
+    assert waits == [45]*4
+    client.invalidate_access_token.assert_not_called()
+    assert "status=429" in caplog.text
+    assert "private-provider" not in caplog.text and "sensitive-fixture" not in caplog.text
+
+
 def test_cancelling_hub_reaps_receiver_refresh_and_keepalive_tasks(monkeypatch):
     class Client:
         def get_access_token(self):

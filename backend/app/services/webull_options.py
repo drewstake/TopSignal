@@ -12,7 +12,7 @@ import time
 
 import requests
 
-from . import context_feed, qqq_reconciliation
+from . import collection_wal, context_feed, qqq_reconciliation
 from .collection_diagnostics import diagnostics
 from .probabilistic_shadow import cache_root
 from .qqq_chain import book, midpoint
@@ -109,7 +109,7 @@ class Client:
 def prepare(db, folder):
     capacity(folder)
     db.execute("PRAGMA journal_mode=WAL")
-    db.execute("PRAGMA synchronous=FULL")
+    collection_wal.configure(db)
     page = db.execute("PRAGMA page_size").fetchone()[0]
     db.execute(f"PRAGMA max_page_count={MAX_BYTES//page}")
     db.execute("""CREATE TABLE IF NOT EXISTS prints(
@@ -263,6 +263,8 @@ class Schedule:
         self.repairing = set()
         self.catchup = set()
         self.busy = set()
+        self.recent = {}
+        self.spare = range(0)
         self.commit_ms = None
         self.last_ns = 0
         self.gap_start = self.gap_end = 0.
@@ -302,6 +304,7 @@ class Schedule:
             self.repaired += added
         if mode == "session":
             now = received/1e9
+            self.recent[code] = now, added
             if self.last_poll and now-self.last_poll > 5:
                 self.gap_start, self.gap_end = self.last_poll, now
                 self.gaps += 1
@@ -327,6 +330,8 @@ class Schedule:
     def batch(self, state, core, now, mode):
         self.repairing.clear()
         self.catchup.clear()
+        self.recent.clear()
+        self.spare = range(0)
         if mode == "backfill":
             excluded = self.completed | {c for c, n in self.retries.items() if n >= 3}
             queued = [code for code in core if code not in excluded]
@@ -355,6 +360,10 @@ class Schedule:
             used.update(recovery)
         urgent = repairs+recovery
         burst = urgent+state.select(10-len(urgent), used, now, burst=True)
+        # Only the last three ordinary burst slots may move. Preserve all
+        # repairs, gap recovery, cumulative-volume priority and fair turns.
+        end = len(core)+len(burst)
+        self.spare = range(max(end-3, len(core)+len(urgent)+3), end)
         used.update(burst)
         active = state.select(16-len(burst), used, now)
         used.update(active)
@@ -378,6 +387,51 @@ class Schedule:
             if code not in used:
                 wide.append(code)
         return [*core, *burst, *active, *wide]
+
+    def poll_order(self, codes, core, state, mode):
+        """Revisit hot front contracts before the next 1,200-print window rolls off."""
+        if mode != "session" or not self.spare:
+            yield from codes
+            return
+        spare_end = self.spare.stop
+        revisited = set()
+        next_check = max(1, len(core)//2)
+        for index, code in enumerate(codes):
+            if next_check <= index < spare_end and spare_end > self.spare.start:
+                repeat = self.revisit(core, state, revisited, time.time())
+                if repeat:
+                    spare_end -= 1
+                    # This symbol remains pending. If planning already passed
+                    # it on the fair rotation, give it a turn before resetting.
+                    skipped = codes[spare_end]
+                    if skipped not in self.rotation and skipped not in self.deferred:
+                        self.deferred.append(skipped)
+                    revisited.add(repeat)
+                    self.catchup.add(repeat)
+                    if repeat in self.repairs:
+                        self.repairing.add(repeat)
+                    diagnostics.event("trades", "early_revisit", repair=int(repeat in self.repairs))
+                    yield repeat
+                    next_check = index+6
+            if spare_end <= index < self.spare.stop:
+                continue
+            yield code
+
+    def revisit(self, core, state, revisited, now):
+        candidates = []
+        with state.lock:
+            for code in core:
+                if code in revisited or code in self.repairing or code not in self.recent:
+                    continue
+                at, added = self.recent[code]
+                age = now-at
+                due = self.repairs.get(code)
+                unread = state.unread_volume.get(code, 0)
+                if age < 0 or (due is not None and now < due):
+                    continue
+                if due is not None or (age >= 7 and (added >= 240 or unread >= 600)):
+                    candidates.append((due is not None, max(added, unread), age, code))
+        return max(candidates)[-1] if candidates else None
 
 
 def nearest(codes, spot, *, widths=CORE_WIDTHS):
@@ -491,7 +545,7 @@ def record(stop, path, root, *, scanning=False):
                     continue
                 with store.sweep(folder) as db:
                     failed = []
-                    for i, code in enumerate(codes):
+                    for i, code in enumerate(schedule.poll_order(codes, core, shared, mode)):
                         if stop.is_set():
                             return
                         if i % 12 == 0:

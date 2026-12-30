@@ -142,6 +142,61 @@ def test_webull_repair_uses_existing_inbox_no_public_start_and_new_receipt(monke
     assert s.public.total == 0
 
 
+def test_verified_auxiliary_quote_recovers_both_sides_without_an_extra_request(monkeypatch):
+    rows, failure = stale_rows()
+    code, old = next(iter(study.targets(rows, NOW, 731).items()))
+    inbox = study.context_feed.Inbox(OWNER)
+    monkeypatch.setattr(study.context_feed, "active", inbox)
+    monkeypatch.setattr(study.time, "time", lambda: NOW)
+    monkeypatch.setattr(study.diagnostics, "recovering", lambda: False)
+    client = SimpleNamespace(token="test", path="test/")
+    s = study.Study(OWNER)
+    s.spot = NOW, 731
+    inbox.spy_snapshots = {code: (int(NOW*1e9), replace(old, quoted=NOW-.5, source="webull"))}
+    levels, _, ns = asyncio.run(s.targeted(SimpleNamespace(public_client=client), client, DAY,
+                                          rows, NOW, s.spot, failure))
+    assert levels == (733, 729, NOW+29, 25, 26) and ns == int(NOW*1e9)
+    assert inbox.spy_requests.empty() and s.public.total == 0 and old.quoted == NOW-30
+    # A different owner, an observation arriving later or a stale provider
+    # clock cannot repair the old chain. Block all new requests in this test.
+    s.next_quotes = float("inf")
+    inbox.spy_requests.put_nowait("occupied")
+    for owner, receipt, quoted in (("other", NOW, NOW), (OWNER, NOW+.1, NOW), (OWNER, NOW, NOW-15.1)):
+        inbox.owner = owner
+        inbox.spy_snapshots = {code: (round(receipt*1e9), replace(old, quoted=quoted, source="webull"))}
+        with pytest.raises(study.Rejection, match="coverage_C"):
+            asyncio.run(s.targeted(SimpleNamespace(public_client=client), client, DAY,
+                                   rows, NOW, s.spot, failure))
+    # A session handoff while waiting on a midpoint invalidates the
+    # observation, even when the replacement inbox has the same owner.
+    async def handoff(day):
+        monkeypatch.setattr(study.context_feed, "active", study.context_feed.Inbox(OWNER))
+        return s.spot
+    inbox.spy_snapshots = {code: (int(NOW*1e9), replace(old, quoted=NOW-.5, source="webull"))}
+    monkeypatch.setattr(s, "fresh_spot", handoff)
+    with pytest.raises(study.Rejection, match="session_changed"):
+        asyncio.run(s.targeted(SimpleNamespace(public_client=client), client, DAY,
+                               rows, NOW, s.spot, failure))
+
+
+def test_spy_can_wait_for_a_valid_midpoint_but_never_uses_a_stale_one(monkeypatch):
+    clock = [NOW]
+    s = study.Study(OWNER)
+    s.spot = NOW-3, 731
+    monkeypatch.setattr(study.time, "time", lambda: clock[0])
+    async def advance(delay):
+        clock[0] += delay
+    async def publish(delay):
+        await advance(delay)
+        s.spot = clock[0], 732
+    monkeypatch.setattr(study.asyncio, "sleep", advance)
+    with pytest.raises(study.Rejection, match="missing_midpoint"):
+        asyncio.run(s.fresh_spot(DAY))
+    assert NOW+.6 < clock[0] < NOW+.8
+    monkeypatch.setattr(study.asyncio, "sleep", publish)
+    assert asyncio.run(s.fresh_spot(DAY)) == (clock[0], 732)
+
+
 def test_public_targeted_quotes_share_the_spy_budget_and_yield_at_handoff(monkeypatch):
     rows, failure = stale_rows()
     monkeypatch.setattr(study.context_feed, "active", study.context_feed.Inbox("different"))

@@ -13,7 +13,7 @@ import time
 
 import requests
 
-from . import context_feed
+from . import collection_wal, context_feed
 from .collection_diagnostics import diagnostics
 from .public_qqq import AccessError, FeedError, TransportError
 from .qqq_health import Endpoint, stock_depth
@@ -180,7 +180,7 @@ def open_store(folder):
     try:
         if db.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
             raise OSError("SPY study WAL unavailable")
-        db.execute("PRAGMA synchronous=FULL")
+        collection_wal.configure(db)
         db.execute(f"PRAGMA max_page_count={LIMIT//db.execute('PRAGMA page_size').fetchone()[0]}")
         db.executescript("""
             CREATE TABLE IF NOT EXISTS walls(
@@ -262,15 +262,39 @@ class Study:
             raise Rejection("missing_midpoint")
         return spot
 
-    async def targeted(self, collector, client, day, rows, received, spot, failure):
+    async def fresh_spot(self, day):
+        # A chain can arrive during a rejected quote. Wait for at most one
+        # normal quote interval plus jitter. Never fetch a competing quote.
+        for _ in range(7):
+            try:
+                return self.current_spot(day)
+            except Rejection:
+                if active_day(time.time()) != day or self.stop.is_set():
+                    raise
+                await asyncio.sleep(.1)
+        return self.current_spot(day)
+
+    async def targeted(self, collector, client, day, rows, received, spot, failure, *, chain_ns=None):
         wanted = targets(rows, received, spot[1])
         if diagnostics.recovering() or not wanted or any(r.quoted and r.quoted > received for r in rows):
             raise failure
         diagnostics.event("spy_refresh", failure.reason, requested=len(wanted), **failure.fields)
         inbox = context_feed.active
         token, path = client.token, client.path
-        for source in ("webull", "public"):
-            if source == "webull":
+        used_webull = False
+        for source in ("observed", "webull", "public"):
+            if source == "observed":
+                if not inbox or inbox.owner != self.owner:
+                    continue
+                # Only observations already received by the chain clock can
+                # contribute. replace_rows checks identity, age and expiry.
+                updates = {code: row for code, (seen, row) in inbox.spy_snapshots.items()
+                           if code in wanted and row.source == "webull" and row.quoted is not None
+                           and row.quoted <= seen/1e9 <= received}
+                if not updates:
+                    continue
+                ns = chain_ns if chain_ns is not None else round(received*1e9)
+            elif source == "webull":
                 if not inbox or inbox.owner != self.owner:
                     continue
                 result = Future()
@@ -303,17 +327,28 @@ class Study:
                 if not answer:
                     break
                 raw, ns = answer
-                updates = public_quotes(raw, wanted)
+                try:
+                    updates = public_quotes(raw, wanted)
+                except Rejection:
+                    # Leave slots for complete chains if this route supplies
+                    # incomplete or mismatched contracts. Keep the rejection.
+                    self.next_quotes = time.monotonic()+300
+                    diagnostics.event("spy_refresh", "invalid_public_quotes")
+                    raise
             rows, count = replace_rows(rows, wanted, updates, received, ns/1e9)
             diagnostics.event("spy_refresh", source, returned=len(updates), replaced=count)
             if count:
-                spot = self.current_spot(day)
+                used_webull |= source != "public"
+                spot = await self.fresh_spot(day)
+                if used_webull and (inbox is not context_feed.active or inbox.owner != self.owner):
+                    raise Rejection("session_changed")
                 try:
                     levels = rank_rows(rows, ns/1e9, spot[1])
                 except Rejection as exc:
                     failure = exc
                     continue
-                diagnostics.event("spy_refresh", "validated", webull=int(source == "webull"))
+                diagnostics.event("spy_refresh", "validated", webull=int(source != "public"),
+                                  observed=int(source == "observed"))
                 return levels, spot, ns
         raise failure
 
@@ -336,8 +371,8 @@ class Study:
                     await asyncio.sleep(.2)
                     continue
                 raw, ns = answer
-                spot = self.current_spot(day)
                 rows = await asyncio.to_thread(parse_rows, raw, ns/1e9)
+                spot = await self.fresh_spot(day)
                 try:
                     levels = rank_rows(rows, ns/1e9, spot[1])
                 except Rejection as exc:
@@ -345,7 +380,8 @@ class Study:
                         raise
                     if client is not collector.public_client or token != client.token or path != client.path:
                         raise Rejection("session_changed") from None
-                    levels, spot, ns = await self.targeted(collector, client, day, rows, ns/1e9, spot, exc)
+                    levels, spot, ns = await self.targeted(collector, client, day, rows, ns/1e9, spot, exc,
+                                                          chain_ns=ns)
                 now = time.time()
                 if (client is not collector.public_client or token != client.token or path != client.path
                         or client.paused):
@@ -358,7 +394,9 @@ class Study:
                 self.wall = (now, ns/1e9, spot[1], *levels)
                 self.chain_streak = 0
                 self.stats.update(chains=self.stats["chains"]+1, last_chain=now)
-                delay = 10
+                # Leave time for the targeted read and both bounded retries
+                # before the original expiry. The same rolling gate applies.
+                delay = max(1., min(10., levels[2]-now-8))
             except Exception as exc:
                 delay = self.failed_refresh(exc)
             self.next_chain = time.monotonic()+delay

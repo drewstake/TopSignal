@@ -14,6 +14,8 @@ class Inbox:
         self.basket = Queue(maxsize=128)
         # One owner-bound request for the next auxiliary option snapshot slot.
         self.spy_requests = Queue(maxsize=1)
+        # Single scanner writer replaces this bounded map in one assignment.
+        self.spy_snapshots = {}
         self.dropped = 0
 
     def push(self, item, *, auxiliary=False):

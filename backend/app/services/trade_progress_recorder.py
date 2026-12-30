@@ -139,6 +139,13 @@ class _RecorderStarts:
         self.interval = interval
         self.lock = threading.Lock()
         self.next_start = 0.
+        self.recovery_until = 0.
+
+    def slow_snapshots(self):
+        # One market disconnect wakes every account. Spread passive reads
+        # across recovery without holding up the worker or its protection reads.
+        with self.lock:
+            self.recovery_until = monotonic()+15
 
     def wait(self, stopping, deadline=None):
         while not stopping.is_set():
@@ -146,7 +153,8 @@ class _RecorderStarts:
                 now = monotonic()
                 delay = self.next_start - now
                 if delay <= 0:
-                    self.next_start = now + self.interval
+                    gap = max(.75, self.interval) if now < self.recovery_until else self.interval
+                    self.next_start = now + gap
                     return True
             stopping.wait(min(delay, deadline.remaining()) if deadline else delay)
         return False
@@ -338,6 +346,8 @@ class AccountRecorder:
                 reset = isinstance(getattr(cause, "reason", cause), ConnectionResetError)
                 provider = isinstance(exc, ProjectXClientError)
                 status = exc.status_code if provider and type(exc.status_code) is int else None
+                if self.market is not None and status in (429, 502, 503, 504):
+                    self.market.snapshot_starts.slow_snapshots()
                 logger.warning("trade_progress_snapshot_failed error_type=%s status_code=%s "
                                "reason=%s reset=%s elapsed_ms=%d",
                                type(exc).__name__, status, projectx_error_reason_code(exc) if provider else "local",
@@ -517,6 +527,8 @@ class SharedRecorderMarket:
         self.workers = ()  # Copy-on-write tuple: callbacks never hold manager locks.
         self.runtime = StreamingRuntime(tracker=self, runner=ProjectXHubRunner(
             tracker=self,client_factory=client_factory,user_id=owner,user_hub_url="",
+            # Leave the first reconnects to worker depth and the independent recorder.
+            reconnect_base_seconds=4.,
             market_hub_url="https://rtc.topstepx.com/hubs/market",track_positions=True,on_connection=self.connection))
 
     def add(self, worker):
@@ -539,6 +551,7 @@ class SharedRecorderMarket:
 
     def connection(self, stream, reason):
         if stream=="market" and not reason.startswith("connected"):
+            self.snapshot_starts.slow_snapshots()
             with self.book_lock:
                 self.books.clear()
         for worker in self.workers:

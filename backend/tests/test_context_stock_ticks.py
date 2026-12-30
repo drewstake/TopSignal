@@ -70,6 +70,32 @@ def test_opening_rotation_keeps_every_name_and_bounds_nvda_revisits(worker):
     assert [s for s in worker.calls if s != "NVDA"][:16] == list(feed.BASKET[1:])*2
 
 
+def test_priority_persists_through_third_minute_and_midday_bursts(worker, monkeypatch):
+    worker.clock.now = OPEN+175
+    turns = [ticks.next_stock(worker, worker.clock.now) for _ in range(22)]
+    assert turns.count("NVDA") == 6
+    assert [s for s in turns if s != "NVDA"] == list(feed.BASKET[1:])*2
+    worker.clock.now = OPEN+7200
+    worker.cursors.clear()
+    sizes = {}
+    def get(http, stop, gate, cfg, path, query):
+        name = query["symbol"]
+        sizes[name] = int(query["count"])
+        at = worker.clock.now
+        rows = [trade(at-i*.0015) for i in range(320)] if not worker.calls else []
+        worker.calls.append(name)
+        return dict(symbol=name, result=rows), int(at*1e9), at
+    monkeypatch.setattr(ticks, "get", get)
+    gen = ticks.collect(worker, None, {})
+    for _ in range(13):
+        next(gen)
+    assert worker.calls[::3] == ["NVDA"]*5
+    assert [s for s in worker.calls if s != "NVDA"] == list(feed.BASKET[1:])
+    assert all(sizes[name] == 1000 for name in ("NVDA", "GOOGL", "SPY", "META"))
+    worker.clock.now += 31
+    assert [ticks.next_stock(worker, worker.clock.now) for _ in range(9)] == [*feed.BASKET[1:], "NVDA"]
+
+
 def test_subsecond_full_opening_window_accelerates_briefly_and_keeps_the_cut(worker, monkeypatch):
     worker.clock.now = OPEN+60
     def fetch(http, stop, gate, cfg, path, query):
@@ -158,8 +184,8 @@ def test_adaptive_window_only_changes_the_next_request_for_the_busy_symbol(worke
         return dict(symbol=query["symbol"], result=rows), int(at*1e9), at
     monkeypatch.setattr(ticks, "get", get)
     gen = ticks.collect(worker, None, {})
-    for index, delta in [(3, 0), (4, 1), (3, 1), (3, 90)]:
-        worker.cursors["stock_ticks"] = index
+    for symbol, delta in [("AMZN", 0), ("TSLA", 1), ("AMZN", 1), ("AMZN", 90)]:
+        worker.cursors["stock_ticks"] = feed.BASKET.index(symbol)
         worker.clock.now += delta
         next(gen)
     assert sizes == ["500", "500", "1000", "500"]

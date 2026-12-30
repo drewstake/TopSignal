@@ -15,6 +15,7 @@ from .nasdaq_gex_import import timestamp
 from .probabilistic_shadow import cache_root, scope_hash
 from .qqq_levels import CONTRACT, READABLE_MODELS, TRADING_TZ, trading
 from .qqq_health import status_json
+from . import collection_wal
 from .topbot_storage import journal
 
 MAX_BYTES = 4 * 1024**3
@@ -35,7 +36,7 @@ def prepare(db, path):
         raise OSError("Capacity floor")
     if db.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
         db.execute("PRAGMA journal_mode=WAL")
-    db.execute("PRAGMA synchronous=FULL")
+    collection_wal.configure(db)
     size = db.execute("PRAGMA page_size").fetchone()[0]
     db.execute(f"PRAGMA max_page_count={MAX_BYTES//size}")
     db.execute("CREATE TABLE IF NOT EXISTS levels(available REAL PRIMARY KEY, payload BLOB NOT NULL)")
@@ -47,7 +48,7 @@ def record_availability(path, partition, calculated, published, committed, eligi
     if path is None:
         return
     path = Path(path)
-    with closing(sqlite3.connect(path.resolve().as_uri()+"?mode=rw", uri=True, timeout=.25)) as db, db:
+    with closing(sqlite3.connect(path.resolve().as_uri()+"?mode=rw", uri=True, timeout=.8)) as db, db:
         prepare(db, path)
         db.execute("""CREATE TABLE IF NOT EXISTS availability_v2(
             partition TEXT, calculated REAL, published REAL NOT NULL, committed REAL NOT NULL,

@@ -19,6 +19,7 @@ from ..bot_diagnostics import event as diagnostic
 from .nasdaq_gex_import import timestamp
 from .probabilistic_shadow import cache_root
 from .collection_diagnostics import diagnostics
+from .collection_wal import CollectionCheckpoints
 from .public_qqq import SPACING, ChainBatch, FeedError, PublicQQQ
 from .qqq_health import RELEASE, health, row_health, status_json
 from .qqq_intelligence import Intelligence
@@ -797,10 +798,12 @@ class Collector:
         except Exception:
             self.storage_warning = True
         handles = await asyncio.to_thread(hold_archives, (path, root/qqq_chain.STORE/owner/"public.sqlite3"))
-        study = None
+        study = maintenance = None
         try:
             if os.getenv("TOPSIGNAL_ENV") == "production":
                 from .spy_study import capture
+                maintenance = CollectionCheckpoints(root, owner)
+                maintenance.start()
                 study = asyncio.create_task(capture(self, root, owner, status), name="spy-wall-research")
             await self.collect(PublicQQQ(secret) if secret else None, status, root, path)
         finally:
@@ -814,6 +817,8 @@ class Collector:
                 if self.public_writes:
                     await asyncio.gather(*self.public_writes, return_exceptions=True)
             finally:
+                if maintenance:
+                    await asyncio.to_thread(maintenance.close)
                 for db in handles:
                     await asyncio.to_thread(db.close)
 

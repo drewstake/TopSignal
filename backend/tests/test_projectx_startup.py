@@ -202,6 +202,38 @@ def test_snapshot_wait_spends_original_deadline_without_dispatch(monkeypatch):
     assert not caught.value.submission_outcome_unknown
 
 
+def test_disconnect_paces_only_this_owners_passive_requests_then_expires(monkeypatch):
+    now = [100.]
+    monkeypatch.setattr(progress, "monotonic", lambda: now[0])
+    market = progress.SharedRecorderMarket("owner", client)
+    other = progress.SharedRecorderMarket("second", client)
+    market.connection("market", "disconnected_ConnectionClosedError")
+    assert market.runtime.runner._reconnect_base_seconds == 4.
+    assert market.snapshot_starts.wait(Event()) and other.snapshot_starts.wait(Event())
+    assert market.snapshot_starts.next_start == 100.75
+    assert other.snapshot_starts.next_start == 100.15
+    now[0] += 16
+    assert market.snapshot_starts.wait(Event())
+    assert market.snapshot_starts.next_start == 116.15
+
+
+def test_only_broker_reads_reserve_connect_time_and_never_retry_http(monkeypatch):
+    calls = []
+    def send(req, *, deadline, **kwargs):
+        calls.append((req.selector, deadline.read_connect_fallback))
+        raise TimeoutError()
+    monkeypatch.setattr(px.ProjectXClient, "_get_access_token", lambda self, **kwargs: "fixture")
+    monkeypatch.setattr(px, "_open_projectx_request", send)
+    for route, allowed in (("Position/searchOpen", True), ("Order/searchOpen", True),
+                           ("Order/place", False), ("Order/modify", False), ("Order/cancel", False),
+                           ("Position/closeContract", False), ("Auth/loginKey", False)):
+        path = "/api/"+route
+        with pytest.raises(px.ProjectXClientError) as exc:
+            client()._request("POST", path, payload={}, with_auth=route != "Auth/loginKey")
+        assert calls == [(path, allowed)] and exc.value.status_code == 504
+        calls.clear()
+
+
 def test_failed_snapshot_logs_only_safe_diagnostics(monkeypatch, caplog):
     from urllib.error import URLError
 

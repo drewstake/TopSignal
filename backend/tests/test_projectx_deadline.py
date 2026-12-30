@@ -288,6 +288,46 @@ def test_dns_timeouts_have_bounded_workers_and_never_connect_later(monkeypatch):
     assert connections == []
 
 
+@pytest.mark.parametrize("allow", [True, False])
+def test_tcp_connect_fallback_is_serial_and_retains_original_deadline(monkeypatch, allow):
+    attempts = []
+    class Socket:
+        def __init__(self, *_):
+            assert all(s.closed for s in attempts)
+            attempts.append(self)
+            self.closed = False
+            self.timeouts = []
+
+        def settimeout(self, value):
+            self.timeouts.append(value)
+
+        def connect(self, destination):
+            if len(attempts) == 1:
+                raise TimeoutError()
+
+        def shutdown(self, _):
+            pass
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(transport.socket, "socket", Socket)
+    with transport.RequestDeadline(12) as deadline:
+        deadline.read_connect_fallback = allow
+        monkeypatch.setattr(deadline, "resolve", lambda *_: [(2, 1, 6, "", ("127.0.0.1", 443))])
+        end = deadline.expires_at
+        if allow:
+            sock = deadline.connect(("example.invalid", 443))
+            assert sock is attempts[1] and attempts[0].timeouts == [3.]
+            assert 3 < sock.timeouts[-1] <= 12
+        else:
+            with pytest.raises(TimeoutError):
+                deadline.connect(("example.invalid", 443))
+            assert len(attempts) == 1
+        assert deadline.expires_at == end
+    assert all(s.closed for s in attempts)
+
+
 def test_stalled_tls_handshake_obeys_deadline():
     server = socket.socket()
     server.bind(("127.0.0.1", 0))

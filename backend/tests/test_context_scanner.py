@@ -112,6 +112,25 @@ def test_spy_target_requires_listing_and_current_request_and_only_uses_auxiliary
             assert worker.spy_refresh(None, {}) and attempt.result() is None
 
 
+def test_spy_memory_only_retains_current_verified_listings(worker):
+    code = "SPY261222C00740000"
+    row = dict(symbol=code, delay_minutes=0, strike_price="740", quote_time=int(AT*1000),
+               bid="1", ask="1.1", open_interest="300", gamma=".1")
+    ns = int(AT*1e9)
+    worker.remember_spy(DAY, [row], ns)
+    assert not worker.inbox.spy_snapshots
+    worker.rotation.inventory["SPY", DAY, DAY] = [(740, code, code.replace("C", "P"))]
+    for bad in (dict(delay_minutes=15), dict(multiplier=10), dict(gamma=None),
+                dict(bid=2), dict(quote_time=(AT+1)*1000), dict(strike_price=741)):
+        worker.remember_spy(DAY, [dict(row, **bad)], ns)
+        assert not worker.inbox.spy_snapshots
+    worker.remember_spy(DAY, [row], ns)
+    seen, saved = worker.inbox.spy_snapshots[code]
+    assert seen == ns and saved.quoted == AT and saved.source == "webull"
+    worker.remember_spy(DAY, [], ns+16*10**9)
+    assert not worker.inbox.spy_snapshots
+
+
 def test_primary_stall_defers_auxiliary_routes_without_consuming_turns(worker, monkeypatch):
     monkeypatch.setattr(scan.diagnostics, "recovering", lambda: True)
     assert next(worker.options(None, {})) == .5

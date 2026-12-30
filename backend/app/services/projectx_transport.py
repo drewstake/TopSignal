@@ -31,6 +31,7 @@ def _close_socket(sock: socket.socket) -> None:
 class RequestDeadline:
     def __init__(self, seconds: float):
         self.expires_at = monotonic() + seconds
+        self.read_connect_fallback = False
         self._lock = Lock()
         self._sockets: list[socket.socket] = []
         self._closed = False
@@ -119,16 +120,23 @@ class RequestDeadline:
     def connect(self, address, timeout=None, source_address=None) -> socket.socket:
         host, port = address
         last_error = None
-        for family, kind, protocol, _, destination in self.resolve(host, port):
-            self.remaining()
+        addresses = self.resolve(host, port)
+        # Only a scoped read can reserve time for a second TCP handshake.
+        # The first socket is closed before the next starts. No HTTP bytes
+        # have been sent and both attempts share the original deadline.
+        reserve = self.read_connect_fallback and self.remaining() >= 2
+        if reserve and len(addresses) == 1:
+            addresses = [addresses[0], addresses[0]]
+        for index, (family, kind, protocol, _, destination) in enumerate(addresses):
+            remaining = self.remaining()
             sock = socket.socket(family, kind, protocol)
             try:
                 self.register(sock)
-                sock.settimeout(self.remaining())
+                sock.settimeout(min(3., remaining/2) if reserve and index == 0 else self.remaining())
                 if source_address:
                     sock.bind(source_address)
                 sock.connect(destination)
-                self.remaining()
+                sock.settimeout(self.remaining())
                 return sock
             except OSError as exc:
                 last_error = exc

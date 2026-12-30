@@ -309,6 +309,27 @@ class Scanner:
             due[key] = time.time()+(1800 if codes else 300)
             yield .05
 
+    def remember_spy(self, day, rows, ns):
+        """Retain only verified same-day series from existing auxiliary reads."""
+        pairs_today = self.rotation.inventory.get(("SPY", day, day), ())
+        listed = {c for _, call, put in pairs_today for c in (call, put)}
+        at = ns/1e9
+        saved = {k: v for k, v in self.inbox.spy_snapshots.items()
+                 if k in listed and 0 <= at-v[1].quoted <= 15}
+        for item in rows:
+            code = item["symbol"]
+            if code not in listed:
+                continue
+            try:
+                row = _snapshot("SPY", code, item, at)
+            except (ValueError, KeyError, TypeError, ArithmeticError):
+                continue
+            if (row.gamma is None or row.oi is None or not 0 <= at-row.quoted <= 15
+                    or (code in saved and row.quoted <= saved[code][1].quoted)):
+                continue
+            saved[code] = ns, row
+        self.inbox.spy_snapshots = dict(sorted(saved.items(), key=lambda x: x[1][0])[-64:])
+
     def spy_refresh(self, http, cfg):
         """Use only the auxiliary gate and the verified same-day SPY directory."""
         try:
@@ -383,6 +404,8 @@ class Scanner:
                         raw, ns, _ = get(http, self.stop, gate, cfg, PATH,
                                          dict(category="US_OPTION", symbols=",".join(codes)))
                         rows = self.rotation.observe(symbol, day, codes, raw, ns/1e9)
+                        if symbol == "SPY":
+                            self.remember_spy(day, rows, ns)
                         name = symbol
                     else:
                         name = self.rotation.trade(symbol, day, now)

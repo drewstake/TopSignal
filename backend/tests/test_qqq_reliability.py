@@ -238,6 +238,54 @@ def test_cumulative_volume_uses_only_three_burst_slots_and_never_displaces_core(
     assert not state.select(0, set(), AT+10, burst=True)
 
 
+def test_hot_core_revisit_keeps_budget_first_reads_repairs_and_rotation(monkeypatch):
+    state, front, later = inventory()
+    core = sorted(front)[:44]
+    other = sorted(later)[:30]
+    state.pending.update({code: (AT, i) for i, code in enumerate(other)})
+    scheduler = Schedule()
+    scheduler.repairs[other[0]] = AT
+    clock = [AT]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    batch = scheduler.batch(state, core, AT, "session")
+    observed = []
+    for code in scheduler.poll_order(batch, core, state, "session"):
+        observed.append(code)
+        if code in core[:6] and observed.count(code) == 2:
+            assert code in scheduler.catchup
+        scheduler.committed(code, round(clock[0]*1e9), None, 0, 502 if code in core[:6] else 0,
+                            code in scheduler.repairing, "session")
+        clock[0] += .85
+    assert len(observed) == len(batch) == 66
+    assert [c for c in dict.fromkeys(observed) if c in core] == core
+    assert [c for c in observed if c not in core] == batch[44:51]+batch[54:]
+    assert other[0] in observed
+    assert all(observed.count(c) <= 2 for c in core)
+    assert observed.count(core[0]) == 2 and observed.index(core[0], 1) == 22
+    for code in batch[51:54]:
+        assert code in state.pending and (code in scheduler.rotation or code in scheduler.deferred)
+    assert list(scheduler.poll_order(batch, core, state, "backfill")) == batch
+
+
+def test_revisit_needs_fresh_pressure_or_a_due_repair_and_never_repeats_a_repair():
+    state, front, _ = inventory()
+    core = sorted(front)[:44]
+    s = Schedule()
+    code = core[0]
+    s.recent[code] = (AT, 239)
+    assert s.revisit(core, state, set(), AT+30) is None
+    state.unread_volume[code] = 600
+    assert s.revisit(core, state, set(), AT+6) is None
+    assert s.revisit(core, state, set(), AT+7) == code
+    s.repairs[code] = AT+10
+    assert s.revisit(core, state, set(), AT+9) is None
+    assert s.revisit(core, state, set(), AT+10) == code
+    s.repairing.add(code)
+    assert s.revisit(core, state, set(), AT+12) is None
+    s.batch(state, core, AT+15, "session")
+    assert not s.recent and not s.spare
+
+
 def test_successful_trade_poll_counts_only_for_current_rotation():
     state, _, _ = inventory()
     scheduler = Schedule()

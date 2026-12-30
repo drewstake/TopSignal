@@ -860,6 +860,8 @@ class ProjectXClient:
         if with_auth:
             token = self._get_access_token(deadline=deadline)
             headers["Authorization"] = f"Bearer {token}"
+        deadline.read_connect_fallback = (with_auth and method == "POST" and path in _WORKER_READ_PATHS
+                                          and submit_before is None)
 
         body = json.dumps(payload).encode("utf-8") if payload is not None else None
         req = request.Request(url=url, data=body, headers=headers, method=method.upper())

@@ -11,6 +11,7 @@ import threading
 import time
 import zlib
 
+from . import collection_wal
 from .qqq_levels import Option, Quote, TRADING_TZ, session, wall_window
 from .qqq_reconciliation import benchmark
 from .webull_tape import PURPOSE, capacity, quotes
@@ -45,7 +46,7 @@ def connect(folder, source):
     db = sqlite3.connect(folder/(source+".sqlite3"), timeout=1)
     try:
         db.execute("PRAGMA journal_mode=WAL")
-        db.execute("PRAGMA synchronous=FULL")
+        collection_wal.configure(db)
         page = db.execute("PRAGMA page_size").fetchone()[0]
         db.execute(f"PRAGMA max_page_count={MAX_BYTES//page}")
         db.execute("""CREATE TABLE IF NOT EXISTS batches(
